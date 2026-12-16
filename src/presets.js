@@ -1,0 +1,229 @@
+// App presets: the exact strings real apps write into a document's
+// metadata, so a file can say it was made by that app.
+//
+// Built from the metaset research notes of 2026-12-16 (presets.json and
+// app-presets.md). Only strings seen in real files or read in the app's
+// source code (high confidence), or seen in several public examples
+// (medium), are used here.
+//
+//   PRESETS                         -> the list, in display order
+//   resolvePreset(id, choices, kind) -> { fields, office, absent, dates, sameDates, expected, notes }
+//
+// kind is 'pdf', 'docx', 'xlsx' or 'pptx'.
+
+// macOS releases with their build numbers, newest first. 26.6.2 (25G83) is
+// the release on the machine this was built on; 26.6.1 (25G74) is in the
+// Producer of PDFs that ship with it.
+const MACOS = [
+  { value: '26.6.2|25G83', label: 'macOS 26.6.2' },
+  { value: '26.6.1|25G74', label: 'macOS 26.6.1' },
+];
+
+const quartzProducer = (v) => {
+  const [version, build] = v.split('|');
+  return `macOS Version ${version} (Build ${build}) Quartz PDFContext`;
+};
+
+// Chrome majors to pick from: the current one first.
+const CHROME_CURRENT = 159;
+const CHROME = [];
+for (let m = CHROME_CURRENT; m >= 100; m--) CHROME.push({ value: String(m), label: `Chrome ${m}` });
+
+const CHROME_PLATFORMS = [
+  { value: 'Macintosh; Intel Mac OS X 10_15_7', label: 'Mac' },
+  { value: 'Windows NT 10.0; Win64; x64', label: 'Windows' },
+  { value: 'X11; Linux x86_64', label: 'Linux' },
+];
+
+// LibreOffice: the PDF Producer changed form twice (7.3, 7.4 to 24.2, 24.8+).
+// The Office Application string needs the build's git hash, which is
+// only known for 26.8.3.1 on Mac.
+const LIBREOFFICE = [
+  {
+    value: '26.8.3.1-mac', label: 'LibreOffice 26.8 (Mac, Apple chip)',
+    producer: 'LibreOffice 26.8.3.1 (AARCH64)',
+    kinds: ['pdf', 'docx', 'xlsx', 'pptx'],
+    application: 'LibreOffice/26.8.3.1$MacOSX_AARCH64 LibreOffice_project/861effc5289d539f15c4c18d1ba8579ffd78728b',
+  },
+  { value: '26.8.3.1-x86', label: 'LibreOffice 26.8 (Windows or Linux, Intel/AMD)', producer: 'LibreOffice 26.8.3.1 (X86_64)' },
+  { value: '24.8.4.2', label: 'LibreOffice 24.8', producer: 'LibreOffice 24.8.4.2 (X86_64)' },
+  { value: '7.6.4.1', label: 'LibreOffice 7.6', producer: 'LibreOffice 7.6.4.1' },
+  { value: '7.3', label: 'LibreOffice 7.3', producer: 'LibreOffice 7.3' },
+];
+
+const SKIA_DOCS = [
+  { value: '159', label: 'Renderer m159 (recent)' },
+  { value: '128', label: 'Renderer m128 (2024)' },
+  { value: '95', label: 'Renderer m95 (older)' },
+];
+
+const PDFTEX = [
+  { value: '26', label: 'pdfTeX 1.40.26 (TeX Live 2024 and 2025)' },
+];
+
+const MAC_PRINT_APPS = [
+  { value: 'TextEdit', label: 'TextEdit' },
+  { value: 'Microsoft Word', label: 'Microsoft Word for Mac' },
+  { value: '', label: 'Safari (writes no app name)' },
+];
+
+const MS365 = 'Microsoft® Word for Microsoft 365';
+
+export const PRESETS = [
+  {
+    id: 'word-m365-win',
+    label: 'Microsoft Word for Microsoft 365 (Windows)',
+    research: 'word_win_m365',
+    kinds: ['pdf', 'docx', 'xlsx', 'pptx'],
+    options: [],
+    dates: 'local',
+    sameDates: true,
+    absent: [],
+    build: () => ({
+      fields: { Creator: MS365, Producer: MS365 },
+      office: {
+        docx: { Application: 'Microsoft Office Word', AppVersion: '16.0000' },
+        xlsx: { Application: 'Microsoft Excel', AppVersion: '16.0300' },
+        pptx: { Application: 'Microsoft Office PowerPoint', AppVersion: '16.0000' },
+      },
+    }),
+    notes: ['Word writes the same time for created and changed when it makes a PDF.'],
+  },
+  {
+    id: 'pages-mac',
+    label: 'Pages (Mac)',
+    research: 'apple_pages',
+    kinds: ['pdf'],
+    options: [{ id: 'macos', label: 'macOS version', choices: MACOS }],
+    dates: 'utc-z',
+    sameDates: true,
+    absent: [],
+    build: (c) => ({ fields: { Creator: 'Pages', Producer: quartzProducer(c.macos) } }),
+    notes: ['Pages writes both times in UTC. It sets the title to the document name and leaves the author empty unless you set one.'],
+  },
+  {
+    id: 'mac-print',
+    label: 'Mac Print to PDF',
+    research: 'quartz_print_to_pdf',
+    kinds: ['pdf'],
+    options: [
+      { id: 'macos', label: 'macOS version', choices: MACOS },
+      { id: 'app', label: 'Printed from', choices: MAC_PRINT_APPS },
+    ],
+    dates: 'utc-z',
+    sameDates: true,
+    absent: (c) => (c.app === '' ? ['Creator'] : []),
+    build: (c) => ({ fields: { Creator: c.app || null, Producer: quartzProducer(c.macos) } }),
+    notes: ['The Mac writes both times in UTC.'],
+  },
+  {
+    id: 'libreoffice-writer',
+    label: 'LibreOffice Writer',
+    research: 'libreoffice_writer',
+    kinds: ['pdf', 'docx', 'xlsx', 'pptx'],
+    options: [{ id: 'version', label: 'Version', choices: LIBREOFFICE, officeNeedsKinds: true }],
+    dates: 'local',
+    sameDates: false,
+    absent: ['ModDate'],
+    build: (c) => {
+      const v = LIBREOFFICE.find((x) => x.value === c.version) ?? LIBREOFFICE[0];
+      return {
+        fields: { Creator: 'Writer', Producer: v.producer },
+        office: v.application ? Object.fromEntries(['docx', 'xlsx', 'pptx'].map((k) => [k, { Application: v.application, AppVersion: '15.0000' }])) : {},
+      };
+    },
+    notes: ['LibreOffice writes when the PDF was created, but no changed date.'],
+  },
+  {
+    id: 'google-docs',
+    label: 'Google Docs',
+    research: 'google_docs',
+    kinds: ['pdf'],
+    options: [{ id: 'skia', label: 'Version', choices: SKIA_DOCS }],
+    dates: 'none',
+    sameDates: false,
+    absent: ['Creator', 'Author', 'CreationDate', 'ModDate'],
+    build: (c) => ({ fields: { Creator: null, Producer: `Skia/PDF m${c.skia} Google Docs Renderer` } }),
+    notes: ['A PDF downloaded from Google Docs holds only the title and the app name. It has no author and no dates.'],
+  },
+  {
+    id: 'chrome-pdf',
+    label: 'Chrome Save as PDF',
+    research: 'chrome_save_as_pdf',
+    kinds: ['pdf'],
+    options: [
+      { id: 'chrome', label: 'Chrome version', choices: CHROME },
+      { id: 'platform', label: 'Computer', choices: CHROME_PLATFORMS },
+    ],
+    dates: 'utc-offset',
+    sameDates: true,
+    absent: [],
+    build: (c) => ({
+      fields: {
+        Creator: `Mozilla/5.0 (${c.platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${c.chrome}.0.0.0 Safari/537.36`,
+        Producer: `Skia/PDF m${c.chrome}`,
+      },
+    }),
+    notes: ['Chrome writes both times in UTC, at the moment you saved.'],
+  },
+  {
+    id: 'latex',
+    label: 'LaTeX (pdfLaTeX with hyperref)',
+    research: 'pdftex_latex',
+    kinds: ['pdf'],
+    options: [{ id: 'pdftex', label: 'Version', choices: PDFTEX }],
+    dates: 'local',
+    sameDates: true,
+    absent: [],
+    build: (c) => ({ fields: { Creator: 'LaTeX with hyperref', Producer: `pdfTeX-1.40.${c.pdftex}` } }),
+    expected: (c) => ({ 'PTEX.Fullbanner': `This is pdfTeX, Version 3.141592653-2.6-1.40.${c.pdftex} (TeX Live 2025) kpathsea version 6.4.0` }),
+    notes: ['pdfLaTeX writes both times in your local time zone.'],
+  },
+];
+
+export const presetById = (id) => PRESETS.find((p) => p.id === id) ?? null;
+
+// The choices of an option that apply to a file kind (a choice without
+// kinds applies to PDF only when its preset has Office strings elsewhere).
+export function choicesFor(option, kind = 'pdf') {
+  return option.choices.filter((ch) => !ch.kinds && (kind === 'pdf' || !option.officeNeedsKinds) || ch.kinds?.includes(kind));
+}
+
+// The default choice for each option: the first one, which is the current release.
+export function defaultChoices(preset, kind = 'pdf') {
+  const out = {};
+  for (const o of preset.options) out[o.id] = choicesFor(o, kind)[0].value;
+  return out;
+}
+
+/**
+ * What a preset sets for the given choices and file kind.
+ * fields: PDF Creator/Producer (null = the app leaves it empty)
+ * office: { Application, AppVersion } for that Office kind, or null
+ * absent: fields the app normally leaves empty
+ * dates:  'local' | 'utc-z' (written as Z) | 'utc-offset' (+00:00) | 'none'
+ * expected: extra fields the app always writes
+ */
+export function resolvePreset(id, choices = {}, kind = 'pdf') {
+  const preset = presetById(id);
+  if (!preset) return null;
+  const c = { ...defaultChoices(preset, kind) };
+  for (const o of preset.options) {
+    if (choices[o.id] !== undefined && choicesFor(o, kind).some((ch) => ch.value === choices[o.id])) c[o.id] = choices[o.id];
+  }
+  const built = preset.build(c);
+  const absent = typeof preset.absent === 'function' ? preset.absent(c) : preset.absent;
+  return {
+    id: preset.id,
+    label: preset.label,
+    fields: built.fields,
+    office: kind === 'pdf' ? null : built.office?.[kind] ?? null,
+    absent,
+    dates: preset.dates,
+    sameDates: preset.sameDates,
+    expected: preset.expected ? preset.expected(c) : {},
+    notes: preset.notes,
+  };
+}
+
+export const presetsFor = (kind) => PRESETS.filter((p) => p.kinds.includes(kind));

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="See and change who, when and which app a PDF or Office file says made it. Runs in your browser; nothing is uploaded.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f7f6f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#18181b" media="(prefers-color-scheme: dark)">
+<title>metaset: set your document's metadata</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+<link rel="modulepreload" href="src/app.js">
+<script type="module" src="src/app.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="wordmark" href="./">metaset</a>
+  <span class="top-note">Nothing leaves this device</span>
+</header>
+
+<main class="page" id="main">
+  <section class="intro" id="intro" aria-labelledby="intro-title">
+    <h1 id="intro-title">See and change what your document says about itself.</h1>
+    <p class="lede">Every PDF and Office file carries hidden details: who wrote it, which app made it, and when. Open a file to see them, change what you want, and save a new copy. The file is read on this device and never uploaded.</p>
+    <button type="button" class="dropzone" id="dropzone" aria-describedby="drop-sub">
+      <span class="dropzone-title">Choose a file or drop it here</span>
+      <span class="dropzone-sub" id="drop-sub">PDF, Word, Excel or PowerPoint</span>
+    </button>
+    <input type="file" id="file-input" class="visually-hidden" tabindex="-1" aria-hidden="true"
+      accept=".pdf,application/pdf,.docx,.xlsx,.pptx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation">
+  </section>
+
+  <p class="message" id="message" role="alert" hidden></p>
+
+  <section class="file" id="file" hidden aria-labelledby="file-name">
+    <div class="filebar">
+      <div class="filebar-text">
+        <h1 class="file-name" id="file-name"></h1>
+        <p class="file-facts" id="file-facts"></p>
+      </div>
+      <button type="button" class="btn btn-quiet" id="open-another">Open another file</button>
+    </div>
+
+    <div id="flags"></div>
+
+    <section class="card" aria-labelledby="now-title">
+      <h2 id="now-title">What the file says now</h2>
+      <p class="card-sub" id="now-sub"></p>
+      <div id="now-card"></div>
+    </section>
+
+    <form class="card edit" id="edit-form" novalidate aria-labelledby="edit-title">
+      <h2 id="edit-title">Change it</h2>
+      <p class="card-sub">Leave a box empty to remove that detail. Fields you don't touch stay as they are.</p>
+
+      <div class="preset" id="preset">
+        <div class="field">
+          <label for="preset-select"><span class="plain">Make it look like it came from</span></label>
+          <select id="preset-select" aria-describedby="preset-note"></select>
+        </div>
+        <div class="preset-options" id="preset-options"></div>
+        <p class="hint" id="preset-note"></p>
+      </div>
+
+      <label class="check" for="remove-all">
+        <input type="checkbox" id="remove-all">
+        <span>Remove all metadata. The new copy will say nothing about who made it, with which app, or when.</span>
+      </label>
+
+      <div id="fields"></div>
+
+      <section class="warnings" id="warnings" aria-live="polite" aria-label="Things to check"></section>
+
+      <div class="save">
+        <div class="field">
+          <label for="out-name"><span class="plain">Save the new copy as</span></label>
+          <input type="text" id="out-name" autocomplete="off" spellcheck="false" aria-describedby="out-name-hint">
+          <p class="hint" id="out-name-hint">The same name as your file. Your original file is not changed.</p>
+        </div>
+        <button type="submit" class="btn btn-primary" id="save">Save a new copy</button>
+      </div>
+    </form>
+
+    <section class="card result" id="result" hidden tabindex="-1" aria-labelledby="result-title">
+      <h2 id="result-title">This is what someone who opens the file will see</h2>
+      <p class="card-sub" id="result-sub"></p>
+      <div id="after-card"></div>
+      <div class="verify" id="verify" role="status"></div>
+      <button type="button" class="btn btn-quiet" id="download-again">Download it again</button>
+    </section>
+  </section>
+</main>
+
+<footer class="foot">
+  <p>metaset reads and writes files on your device. It makes no network requests and keeps nothing. <a href="https://github.com/UnicornKiller42/metaset">Source code</a></p>
+</footer>
+</body>
+</html>

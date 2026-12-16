@@ -2,7 +2,9 @@
 
 Set a document's metadata yourself and get the file back with those values as its real metadata. It runs in your browser, so nothing is uploaded.
 
-Work in progress. The PDF core is done; the browser UI and Office formats (DOCX, XLSX, PPTX) come next.
+Open it at https://unicornkiller42.github.io/metaset/. Drop in a PDF, Word, Excel or PowerPoint file, see who and which app the file says made it and when, change any of it or pick an app preset such as Word or Pages, and save a new copy. metaset then reads the saved copy back, shows what someone opening it will see, and checks that the old values are gone from the whole file.
+
+It does not change names inside the document itself, such as the text of a letter, comment authors or tracked changes. For Office files it tells you when those are there.
 
 ## PDF core
 
