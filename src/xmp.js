@@ -1,0 +1,192 @@
+// XMP packets: reading the fields metaset cares about, and writing a fresh
+// packet that matches the Info dictionary.
+
+export const NS = {
+  x: 'adobe:ns:meta/',
+  rdf: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#',
+  dc: 'http://purl.org/dc/elements/1.1/',
+  pdf: 'http://ns.adobe.com/pdf/1.3/',
+  xmp: 'http://ns.adobe.com/xap/1.0/',
+  xmpMM: 'http://ns.adobe.com/xap/1.0/mm/',
+  pdfx: 'http://ns.adobe.com/pdfx/1.3/',
+  pdfaid: 'http://www.aiim.org/pdfa/ns/id/',
+};
+const PREFIX_OF = Object.fromEntries(Object.entries(NS).map(([p, u]) => [u, p]));
+
+// ---------------------------------------------------------------- tiny XML reader
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+function unescapeXml(s) {
+  return s.replace(/&(#x[0-9a-fA-F]+|#\d+|\w+);/g, (m, e) => {
+    if (e[0] === '#') {
+      const n = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      try {
+        return String.fromCodePoint(n);
+      } catch {
+        return m;
+      }
+    }
+    return ENTITIES[e] ?? m;
+  });
+}
+
+// Elements as { name, attrs: Map, children: [element | string] }.
+function parseXml(text) {
+  const root = { name: '#root', attrs: new Map(), children: [] };
+  const stack = [root];
+  const re = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[([\s\S]*?)\]\]>|<!DOCTYPE[^>]*>|<(\/?)([\w:.-]+)((?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const top = stack[stack.length - 1];
+    if (m[1] !== undefined) top.children.push(m[1]);
+    else if (m[3]) {
+      if (m[2]) {
+        // closing tag: pop to the matching element
+        for (let i = stack.length - 1; i > 0; i--) {
+          if (stack[i].name === m[3]) {
+            stack.length = i;
+            break;
+          }
+        }
+      } else {
+        const attrs = new Map();
+        for (const a of m[4].matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attrs.set(a[1], unescapeXml(a[2] ?? a[3]));
+        const el = { name: m[3], attrs, children: [] };
+        top.children.push(el);
+        if (!m[5]) stack.push(el);
+      }
+    } else if (m[6] !== undefined) top.children.push(unescapeXml(m[6]));
+  }
+  return root;
+}
+
+const elements = (el) => el.children.filter((c) => typeof c === 'object');
+const textOf = (el) => el.children.map((c) => (typeof c === 'string' ? c : textOf(c))).join('');
+
+function* walk(el) {
+  yield el;
+  for (const c of elements(el)) yield* walk(c);
+}
+
+// ---------------------------------------------------------------- reading
+
+// The fields of an XMP packet, keyed by standard prefix (dc:title,
+// xmp:CreateDate, ...). Language alternatives give the x-default (or first)
+// entry; dc:creator gives an array. Unknown namespaces are kept under their
+// namespace URI with the local name.
+export function parseXmp(text) {
+  const out = {};
+  if (!text) return out;
+  const root = parseXml(text);
+  // Prefix -> namespace, from every declaration in the packet.
+  const ns = new Map([['xml', 'http://www.w3.org/XML/1998/namespace']]);
+  for (const el of walk(root)) {
+    for (const [k, v] of el.attrs) if (k.startsWith('xmlns:')) ns.set(k.slice(6), v);
+  }
+  const qualify = (qname) => {
+    const i = qname.indexOf(':');
+    if (i < 0) return null;
+    const uri = ns.get(qname.slice(0, i));
+    if (!uri) return null;
+    const p = PREFIX_OF[uri];
+    return p ? `${p}:${qname.slice(i + 1)}` : `${uri}${qname.slice(i + 1)}`;
+  };
+  for (const el of walk(root)) {
+    if (qualify(el.name) !== 'rdf:Description') continue;
+    for (const [k, v] of el.attrs) {
+      if (k.startsWith('xmlns') || k.startsWith('rdf:') || k.startsWith('xml:')) continue;
+      const q = qualify(k);
+      if (q && !(q in out)) out[q] = v;
+    }
+    for (const prop of elements(el)) {
+      const q = qualify(prop.name);
+      if (!q || q in out) continue;
+      const kids = elements(prop);
+      const container = kids.find((k) => ['rdf:Alt', 'rdf:Seq', 'rdf:Bag'].includes(qualify(k.name)));
+      if (container) {
+        const items = elements(container).filter((k) => qualify(k.name) === 'rdf:li');
+        if (qualify(container.name) === 'rdf:Alt') {
+          const def = items.find((li) => li.attrs.get('xml:lang') === 'x-default') ?? items[0];
+          out[q] = def ? textOf(def) : '';
+        } else out[q] = items.map(textOf);
+      } else if (!kids.length) {
+        out[q] = prop.attrs.get('rdf:resource') ?? textOf(prop);
+      }
+    }
+  }
+  return out;
+}
+
+// Bytes of a metadata stream as text (UTF-8 unless a UTF-16 mark says otherwise).
+export function decodeXmpBytes(bytes) {
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+// ---------------------------------------------------------------- writing
+
+// XML 1.0 can't carry most control characters; drop them.
+function escapeXml(s) {
+  return String(s)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export const isXmlName = (s) => /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(s) && !/^xml/i.test(s);
+
+export function uuid() {
+  const b = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+// A complete XMP packet. f holds plain strings (dates already ISO 8601):
+// { title, author, subject, keywords, producer, creatorTool, createDate,
+//   modifyDate, metadataDate, trapped, documentId, instanceId,
+//   custom: { key: value }, pdfaid: { part, conformance } }.
+export function buildXmp(f) {
+  const props = [];
+  const simple = (q, v) => v != null && props.push(`   <${q}>${escapeXml(v)}</${q}>`);
+  const alt = (q, v) =>
+    v != null && props.push(`   <${q}>\n    <rdf:Alt>\n     <rdf:li xml:lang="x-default">${escapeXml(v)}</rdf:li>\n    </rdf:Alt>\n   </${q}>`);
+  simple('dc:format', 'application/pdf');
+  alt('dc:title', f.title);
+  if (f.author != null) props.push(`   <dc:creator>\n    <rdf:Seq>\n     <rdf:li>${escapeXml(f.author)}</rdf:li>\n    </rdf:Seq>\n   </dc:creator>`);
+  alt('dc:description', f.subject);
+  simple('pdf:Keywords', f.keywords);
+  simple('pdf:Producer', f.producer);
+  simple('pdf:Trapped', f.trapped);
+  simple('xmp:CreatorTool', f.creatorTool);
+  simple('xmp:CreateDate', f.createDate);
+  simple('xmp:ModifyDate', f.modifyDate);
+  simple('xmp:MetadataDate', f.metadataDate);
+  simple('xmpMM:DocumentID', f.documentId);
+  simple('xmpMM:InstanceID', f.instanceId);
+  for (const [k, v] of Object.entries(f.custom ?? {})) if (isXmlName(k)) simple(`pdfx:${k}`, v);
+  if (f.pdfaid?.part) {
+    simple('pdfaid:part', f.pdfaid.part);
+    simple('pdfaid:conformance', f.pdfaid.conformance);
+  }
+  const used = ['dc', 'pdf', 'xmp', 'xmpMM', 'pdfx', 'pdfaid'].filter((p) => props.some((l) => l.includes(`<${p}:`)));
+  const decls = used.map((p) => `\n    xmlns:${p}="${NS[p]}"`).join('');
+  const body = [
+    '<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+    ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+    `  <rdf:Description rdf:about=""${decls}>`,
+    ...props,
+    '  </rdf:Description>',
+    ' </rdf:RDF>',
+    '</x:xmpmeta>',
+  ].join('\n');
+  // Room to edit in place, as XMP writers leave.
+  const padding = `${' '.repeat(99)}\n`.repeat(20);
+  return `${body}\n${padding}<?xpacket end="w"?>`;
+}

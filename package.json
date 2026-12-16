@@ -1,0 +1,15 @@
+{
+  "name": "metaset",
+  "version": "0.1.0",
+  "description": "Set a document's metadata yourself and get a clean file back. Nothing is uploaded.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "main": "src/pdf.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
