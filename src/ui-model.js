@@ -171,6 +171,73 @@ export function formFromDate(date, offsetAt = deviceOffsetAt) {
   return { local: wallFromMs(ms + off * 60000), offset: offsetString(off) };
 }
 
+// ---------------------------------------------------------------- presets and dates
+
+// The zone a preset writes its dates in: 'Z' or '+00:00' for apps that
+// always write UTC, null for apps that write the computer's own zone.
+export function presetZone(preset) {
+  const style = preset?.write?.dateStyle;
+  if (style === 'quartz' || preset?.dates === 'utc-z') return 'Z';
+  if (style === 'skia' || preset?.dates === 'utc-offset') return '+00:00';
+  return null;
+}
+
+// The date fields moved to the zone the preset's app writes, the same
+// moment kept: UTC for the Mac and Chrome, this device's zone otherwise
+// (as Word, LibreOffice and pdfTeX take it from the computer). Empty and
+// unreadable dates are left as they are.
+export function datesForPreset(fields, form, preset, offsetAt = deviceOffsetAt) {
+  const out = { ...form };
+  const utc = presetZone(preset);
+  for (const f of fields) {
+    if (f.type !== 'date') continue;
+    const d = form[f.key];
+    const iso = formToIso(d);
+    if (!iso) continue;
+    out[f.key] = reZone(d, utc ?? offsetString(offsetAt(instantOf(iso))));
+  }
+  return out;
+}
+
+// The PDF form after choosing a preset: its Creator/Producer (null: the
+// app leaves it empty) and the dates moved to the app's zone.
+export function formWithPreset(fields, form, preset, offsetAt = deviceOffsetAt) {
+  const out = { ...form };
+  for (const [k, v] of Object.entries(preset.fields ?? {})) out[k] = v ?? '';
+  return datesForPreset(fields, out, preset, offsetAt);
+}
+
+const pdfOffsetExample = (minutes, style) => {
+  const o = offsetString(minutes);
+  if (style === 'libreoffice') return minutes === 0 ? "Z'" : `${o.slice(0, 3)}'${o.slice(4)}`;
+  if (style === 'standard' && minutes === 0) return 'Z';
+  return `${o.slice(0, 3)}'${o.slice(4)}'`;
+};
+
+// One plain line on what the saved PDF will share with a real file from
+// the preset's app: header, XMP and how the dates are written. null when
+// the preset has no file-level traits.
+export function presetMatchLine(preset, offsetAt = deviceOffsetAt, now = new Date()) {
+  const w = preset?.write;
+  if (!w) return null;
+  const parts = [];
+  if (w.pdfVersion) parts.push(`PDF version ${w.pdfVersion} in the header`);
+  if (w.xmp === false) parts.push('no XMP block');
+  else if (w.xmpIds === 'word') parts.push('an XMP block with one ID in capitals, as Word writes it');
+  else if (w.xmpIds === 'none') parts.push('an XMP block without document IDs');
+  else parts.push('an XMP block');
+  const absent = new Set(preset.absent ?? []);
+  const which = absent.has('CreationDate') && absent.has('ModDate') ? null
+    : absent.has('ModDate') ? 'only a created time' : 'both times';
+  const local = pdfOffsetExample(offsetAt(now.getTime()), w.dateStyle);
+  if (!which) parts.push('no dates');
+  else if (w.dateStyle === 'quartz') parts.push(`${which} in UTC, written as Z00'00'`);
+  else if (w.dateStyle === 'skia') parts.push(`${which} in UTC, written as +00'00'`);
+  else if (w.dateStyle === 'libreoffice') parts.push(`${which} in your time zone, written as ${local}${local === "Z'" ? '' : ' with no closing apostrophe'}`);
+  else parts.push(`${which} in your time zone, written as ${local}`);
+  return `Matches a real ${preset.label.replace(/ \(.*\)$/, '')} file: ${parts.join(', ')}.`;
+}
+
 // ---------------------------------------------------------------- form <-> changes
 
 // Form state from stored values: text as is, dates as { local, offset }.
@@ -214,6 +281,22 @@ export function buildChanges(fields, initial, current, { removeAll = false } = {
     }
   }
   return { removeAll: false, info, invalid };
+}
+
+// The changes the Save button hands to the writer. With a preset, they
+// also carry its file-level options (header, XMP, date style...) as
+// `write`, and both dates, touched or not, so they are written in the
+// app's style and zone. Without a preset this is buildChanges.
+export function changesForSave(fields, initial, current, { removeAll = false, preset = null } = {}) {
+  const changes = buildChanges(fields, initial, current, { removeAll });
+  if (removeAll || !preset?.write) return changes;
+  changes.write = { ...preset.write };
+  for (const f of fields) {
+    if (f.type !== 'date' || f.key in changes.info) continue;
+    const iso = formToIso(current[f.key]);
+    if (iso) changes.info[f.key] = iso;
+  }
+  return changes;
 }
 
 // The values a reader would see after these changes (for the warnings).

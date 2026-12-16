@@ -12,11 +12,11 @@ import { PDFDocument, PDFError } from './document.js';
 import {
   PDFDict, PDFName, PDFRef, PDFStream, PDFString, binaryToBytes, isName, serialize,
 } from './objects.js';
-import { decodeText, encodeText, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
+import { DATE_STYLES, decodeText, encodeText, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
 
 export { PDFError };
-export { decodeText, encodeText, parsePdfDate, pdfDateToIso, partsToIso, partsToPdf, toDateParts } from './text.js';
+export { DATE_STYLES, decodeText, encodeText, parsePdfDate, pdfDateToIso, partsToIso, partsToPdf, toDateParts } from './text.js';
 export { parseXmp, buildXmp } from './xmp.js';
 
 export class EncryptedPDFError extends PDFError {
@@ -155,16 +155,26 @@ function readFromDocument(doc) {
 // ---------------------------------------------------------------- writing
 
 // The Info value to write for key, from what the caller passed.
-function encodeInfoValue(key, v) {
+function encodeInfoValue(key, v, dateStyle = 'standard') {
   if (DATE_KEYS.has(key)) {
     const parts = toDateParts(v);
     if (!parts) throw new TypeError(`${key}: not a date: ${v}`);
-    return new PDFString(binaryToBytes(partsToPdf(parts)), false);
+    return new PDFString(binaryToBytes(partsToPdf(parts, dateStyle)), false);
   }
   if (key === 'Trapped' && /^(True|False|Unknown)$/.test(String(v))) return new PDFName(String(v));
   if (typeof v === 'boolean' || typeof v === 'number') v = String(v);
   if (typeof v !== 'string') throw new TypeError(`${key}: expected a string`);
   return encodeText(v);
+}
+
+// xmpMM:DocumentID and InstanceID as each app writes them.
+function xmpIdsFor(style) {
+  if (style === 'none') return {};
+  if (style === 'word') {
+    const id = `uuid:${uuid().toUpperCase()}`;
+    return { documentId: id, instanceId: id };
+  }
+  return { documentId: `uuid:${uuid()}`, instanceId: `uuid:${uuid()}` };
 }
 
 const randomHex = (n) => {
@@ -183,13 +193,28 @@ const randomHex = (n) => {
  *   keepNestedXmp: false,  // keep /Metadata streams on pages, images, fonts...
  *   keepPieceInfo: false,  // keep /PieceInfo (app private data, e.g. Illustrator's
  *                          // editing copy) and /LastModified on pages and forms
- *   xmp: true,             // write an XMP packet that matches Info
+ *   xmp: true,             // write an XMP packet that matches Info; false: no /Metadata at all
+ *   xmpIds: 'random',      // xmpMM IDs: 'random' (two lowercase uuids), 'word' (one
+ *                          // uppercase GUID for both, as Word writes) or 'none'
+ *   pdfVersion: '1.3',     // the %PDF- header (default: the file's own); a higher
+ *                          // catalog /Version is dropped so readers see this one
+ *   dateStyle: 'standard', // how dates are written, see DATE_STYLES in text.js;
+ *                          // applied to every date in Info, kept ones included
+ *   binaryComment: '%\xc4\xe5…', // the second line, as latin1 (default %\xe2\xe3\xcf\xd3)
+ *   infoOrder: ['Title', 'Producer', ...], // these Info keys first, in this order
+ *   trailerId: true,       // the trailer /ID: true (upper hex), 'lower', or false (none)
  * }
  */
 export function writeMetadata(bytes, changes = {}) {
   const doc = new PDFDocument(toBytes(bytes));
   if (doc.encrypted) throw new EncryptedPDFError();
-  const { info: set = {}, removeAll = false, keepNestedXmp = false, keepPieceInfo = false, xmp: wantXmp = true } = changes;
+  const {
+    info: set = {}, removeAll = false, keepNestedXmp = false, keepPieceInfo = false, xmp: wantXmp = true,
+    xmpIds = 'random', pdfVersion, dateStyle = 'standard', binaryComment, infoOrder, trailerId = true,
+  } = changes;
+  if (!DATE_STYLES.includes(dateStyle)) throw new TypeError(`dateStyle: unknown style ${dateStyle}`);
+  if (pdfVersion !== undefined && !/^[12]\.\d$/.test(String(pdfVersion))) throw new TypeError(`pdfVersion: not a PDF version: ${pdfVersion}`);
+  if (binaryComment !== undefined && !/^%[^\r\n]*$/.test(binaryComment)) throw new TypeError('binaryComment: one line starting with %');
   const catalog = doc.catalog;
   if (!(catalog instanceof PDFDict)) throw new PDFError('the document catalog is missing');
 
@@ -205,7 +230,22 @@ export function writeMetadata(bytes, changes = {}) {
   for (const [key, v] of Object.entries(set)) {
     if (v === undefined) continue;
     if (v === null || v === '') info.delete(key);
-    else info.set(key, encodeInfoValue(key, v));
+    else info.set(key, encodeInfoValue(key, v, dateStyle));
+  }
+  // Dates kept from the file are written in the same style as new ones.
+  if (dateStyle !== 'standard') {
+    for (const key of DATE_KEYS) {
+      const v = info.get(key);
+      const parts = v instanceof PDFString ? parsePdfDate(decodeText(v.bytes)) : null;
+      if (parts) info.set(key, new PDFString(binaryToBytes(partsToPdf(parts, dateStyle)), false));
+    }
+  }
+  if (Array.isArray(infoOrder)) {
+    const ordered = new Map();
+    for (const key of infoOrder) if (info.has(key)) ordered.set(key, info.get(key));
+    for (const [key, v] of info) if (!ordered.has(key)) ordered.set(key, v);
+    info.clear();
+    for (const [key, v] of ordered) info.set(key, v);
   }
 
   // ---- the new XMP packet, from the new Info
@@ -230,8 +270,7 @@ export function writeMetadata(bytes, changes = {}) {
         createDate: iso('CreationDate'),
         modifyDate: iso('ModDate'),
         metadataDate: iso('ModDate'),
-        documentId: `uuid:${uuid()}`,
-        instanceId: `uuid:${uuid()}`,
+        ...xmpIdsFor(xmpIds),
         custom,
         pdfaid,
       })
@@ -290,6 +329,10 @@ export function writeMetadata(bytes, changes = {}) {
   const values = new Map();
   const newCatalog = prune(catalog);
   newCatalog.delete('Metadata');
+  if (pdfVersion !== undefined) {
+    const cv = doc.resolve(newCatalog.get('Version'));
+    if (cv instanceof PDFName && +cv.name > +pdfVersion) newCatalog.delete('Version');
+  }
   values.set(rootKey, newCatalog);
   while (queue.length) {
     const [key, target] = queue.shift();
@@ -325,8 +368,8 @@ export function writeMetadata(bytes, changes = {}) {
     chunks.push(b);
     size += b.length;
   };
-  const version = doc.headerVersion ?? '1.7';
-  push(`%PDF-${version}\n%\xe2\xe3\xcf\xd3\n`);
+  const version = pdfVersion ?? doc.headerVersion ?? '1.7';
+  push(`%PDF-${version}\n${binaryComment ?? '%\xe2\xe3\xcf\xd3'}\n`);
   const offsets = [];
   for (const [key] of order) {
     const num = key === '#info' ? infoNum : newNum.get(key);
@@ -342,11 +385,16 @@ export function writeMetadata(bytes, changes = {}) {
   const count = next;
   let xref = `xref\n0 ${count}\n0000000000 65535 f\r\n`;
   for (let n = 1; n < count; n++) xref += `${String(offsets[n]).padStart(10, '0')} 00000 n\r\n`;
-  const id = new PDFString(randomHex(16), true);
   const trailer = new PDFDict().set('Size', count).set('Root', new NewRef(newNum.get(rootKey), 0));
   if (infoNum) trailer.set('Info', new NewRef(infoNum, 0));
-  trailer.set('ID', [id, new PDFString(id.bytes, true)]);
-  push(`${xref}trailer\n${serialize(trailer, mapOut)}\nstartxref\n${xrefAt}\n%%EOF\n`);
+  let trailerText = serialize(trailer, mapOut);
+  if (trailerId) {
+    // Both halves the same, as a freshly made file has (Quartz writes lowercase hex).
+    let hex = [...randomHex(16)].map((x) => x.toString(16).padStart(2, '0')).join('');
+    hex = trailerId === 'lower' ? hex : hex.toUpperCase();
+    trailerText = trailerText.replace(/>>\s*$/, ` /ID [<${hex}> <${hex}>] >>`);
+  }
+  push(`${xref}trailer\n${trailerText}\nstartxref\n${xrefAt}\n%%EOF\n`);
 
   const out = new Uint8Array(size);
   let p = 0;

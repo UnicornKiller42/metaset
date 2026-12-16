@@ -256,6 +256,8 @@ input:disabled, select:disabled { opacity: 0.55; }
 
 .field-actions { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .hint { color: var(--ink-3); font-size: 13px; }
+.preset-match { font-size: 12px; margin-top: 4px; }
+.result-note { margin-top: 12px; }
 
 .link {
   padding: 4px 0;

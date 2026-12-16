@@ -66,7 +66,7 @@ const pad = (n, w = 2) => String(n).padStart(w, '0');
 // about the apostrophes and a missing D:). null when it isn't a date.
 export function parsePdfDate(str) {
   if (typeof str !== 'string') return null;
-  const m = /^\s*(?:D:)?\s*(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?\s*(?:([Zz+-])\s*(?:(\d{1,2})'?\s*(?:(\d{2})'?)?)?)?\s*$/.exec(str);
+  const m = /^\s*(?:D:)?\s*(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?\s*(?:([Zz+-])\s*'?\s*(?:(\d{1,2})'?\s*(?:(\d{2})'?)?)?)?\s*$/.exec(str);
   if (!m) return null;
   const [, y, mo = '01', d = '01', h = '00', mi = '00', s = '00', sign, oh, om] = m;
   const parts = { y: +y, mo: +mo, d: +d, h: +h, mi: +mi, s: +s, tz: null };
@@ -124,11 +124,49 @@ export function partsToIso(p) {
   return p.tz ? base + p.tz : base;
 }
 
-export function partsToPdf(p) {
+// How apps write a PDF date (all read back by parsePdfDate and pdf.js):
+//   standard     D:20240203101112+01'00', UTC as D:20240203101112Z (the spec's form)
+//   quartz       macOS Quartz: always UTC, as D:20240203091112Z00'00'
+//   skia         Chrome (Skia): always UTC, as D:20240203091112+00'00'
+//   word         Microsoft Word: local offset +01'00', UTC as +00'00'
+//   libreoffice  LibreOffice: offset without the last apostrophe, +01'00;
+//                at offset zero it writes the stray form Z'
+export const DATE_STYLES = ['standard', 'quartz', 'skia', 'word', 'libreoffice'];
+
+const offsetMinutes = (tz) => (tz === 'Z' ? 0 : (tz[0] === '-' ? -1 : 1) * (+tz.slice(1, 3) * 60 + +tz.slice(4, 6)));
+
+// The same moment as UTC parts (a date without a zone keeps its clock time).
+export function partsToUtc(p) {
+  if (!p.tz) return { ...p, tz: 'Z' };
+  const ms = Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - offsetMinutes(p.tz) * 60000;
+  const d = new Date(ms);
+  return {
+    y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(),
+    h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds(), tz: 'Z',
+  };
+}
+
+export function partsToPdf(p, style = 'standard') {
+  if (style === 'quartz' || style === 'skia') p = partsToUtc(p);
   const base = `D:${pad(p.y, 4)}${pad(p.mo)}${pad(p.d)}${pad(p.h)}${pad(p.mi)}${pad(p.s)}`;
   if (!p.tz) return base;
-  if (p.tz === 'Z') return `${base}Z`;
-  return `${base}${p.tz[0]}${p.tz.slice(1, 3)}'${p.tz.slice(4, 6)}'`;
+  const zero = p.tz === 'Z' || offsetMinutes(p.tz) === 0;
+  const hh = p.tz === 'Z' ? '00' : p.tz.slice(1, 3);
+  const mm = p.tz === 'Z' ? '00' : p.tz.slice(4, 6);
+  const sign = p.tz === 'Z' ? '+' : p.tz[0];
+  switch (style) {
+    case 'quartz':
+      return `${base}Z00'00'`;
+    case 'skia':
+      return `${base}+00'00'`;
+    case 'word':
+      return zero ? `${base}+00'00'` : `${base}${sign}${hh}'${mm}'`;
+    case 'libreoffice':
+      return zero ? `${base}Z'` : `${base}${sign}${hh}'${mm}`;
+    default:
+      if (p.tz === 'Z') return `${base}Z`;
+      return `${base}${sign}${hh}'${mm}'`;
+  }
 }
 
 // A PDF date string as ISO 8601 with its offset, or null.

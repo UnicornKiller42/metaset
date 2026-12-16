@@ -219,6 +219,7 @@ function renderPreset() {
   sel.value = state.presetId;
   const opts = $('preset-options');
   opts.replaceChildren();
+  $('preset-match').hidden = true;
   const preset = presetById(state.presetId);
   $('preset-note').textContent = state.kind === 'pdf'
     ? 'This fills in the app details with the exact words that app writes.'
@@ -233,17 +234,18 @@ function renderPreset() {
   }
   const r = resolvePreset(state.presetId, state.choices, state.kind);
   $('preset-note').textContent = r.notes.join(' ');
+  const match = model.presetMatchLine(r);
+  $('preset-match').textContent = match ?? '';
+  $('preset-match').hidden = !match;
 }
 
 function applyPreset() {
   const r = resolvePreset(state.presetId, state.choices, state.kind);
   if (!r) return;
   if (state.kind === 'pdf') {
-    for (const [k, v] of Object.entries(r.fields)) state.form[k] = v ?? '';
-    const zone = r.dates === 'utc-z' ? 'Z' : r.dates === 'utc-offset' ? '+00:00' : null;
-    if (zone) {
-      for (const f of state.fields) if (f.type === 'date' && state.form[f.key]?.local) state.form[f.key] = model.reZone(state.form[f.key], zone);
-    }
+    // The app's strings, and both dates in the zone the app writes (UTC for
+    // the Mac and Chrome), shown converted so the form says what the file will say.
+    state.form = model.formWithPreset(state.fields, state.form, r);
   } else if (r.office) {
     for (const [k, v] of Object.entries(r.office)) state.form[k] = v;
   }
@@ -299,7 +301,8 @@ function download(bytes, name) {
 function save(e) {
   e.preventDefault();
   if (state.doc.flags.encrypted) return;
-  const changes = model.buildChanges(state.fields, state.initial, state.form, { removeAll: state.removeAll });
+  const preset = state.presetId ? resolvePreset(state.presetId, state.choices, state.kind) : null;
+  const changes = model.changesForSave(state.fields, state.initial, state.form, { removeAll: state.removeAll, preset });
   let out;
   try {
     out = state.doc.write(changes);
@@ -313,6 +316,13 @@ function save(e) {
   showResult(changes, out);
 }
 
+// A Mac (not an iPad, which also says Macintosh).
+function isMac() {
+  const p = navigator.userAgentData?.platform;
+  if (p) return p === 'macOS';
+  return /Macintosh/.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1);
+}
+
 function showResultError(text) {
   const box = $('result');
   box.hidden = false;
@@ -321,6 +331,7 @@ function showResultError(text) {
   $('verify').replaceChildren();
   $('verify').className = 'verify found';
   $('download-again').hidden = true;
+  $('mac-note').hidden = true;
   box.focus();
 }
 
@@ -349,6 +360,7 @@ function showResult(changes, out) {
       : nChanged === 1 ? 'One detail changed.' : `${nChanged} details changed.`;
   $('result-sub').textContent = `Saved as “${state.saved.name}” to your downloads. ${summary}`;
   $('after-card').replaceChildren(metaCard(allFields, after.values, { changed }));
+  $('mac-note').hidden = !isMac();
 
   const v = $('verify');
   v.className = 'verify busy';

@@ -50,7 +50,10 @@ function openPdf(bytes) {
   return {
     kind: 'pdf',
     ...pdfView(meta),
-    write: (changes) => writeMetadata(bytes, changes.removeAll ? { removeAll: true, info: changes.info } : { info: changes.info }),
+    // changes.write: a preset's file-level options (header, XMP, date style...).
+    write: (changes) => writeMetadata(bytes, changes.removeAll
+      ? { removeAll: true, info: changes.info }
+      : { ...(changes.write ?? {}), info: changes.info }),
     reread: (out) => pdfView(readMetadata(out)),
   };
 }

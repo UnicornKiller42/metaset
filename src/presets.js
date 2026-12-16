@@ -7,7 +7,11 @@
 // (medium), are used here.
 //
 //   PRESETS                         -> the list, in display order
-//   resolvePreset(id, choices, kind) -> { fields, office, absent, dates, sameDates, expected, notes }
+//   resolvePreset(id, choices, kind) -> { fields, office, absent, dates, sameDates, expected, write, match, notes }
+//
+// write: the file-level options for writeMetadata (PDF only): the %PDF-
+// header, whether there is an XMP packet, how dates are written, the
+// second (binary) line, the Info key order and the trailer /ID.
 //
 // kind is 'pdf', 'docx', 'xlsx' or 'pptx'.
 
@@ -41,14 +45,14 @@ const CHROME_PLATFORMS = [
 const LIBREOFFICE = [
   {
     value: '26.8.3.1-mac', label: 'LibreOffice 26.8 (Mac, Apple chip)',
-    producer: 'LibreOffice 26.8.3.1 (AARCH64)',
+    producer: 'LibreOffice 26.8.3.1 (AARCH64)', header: '1.7', xmp: true,
     kinds: ['pdf', 'docx', 'xlsx', 'pptx'],
     application: 'LibreOffice/26.8.3.1$MacOSX_AARCH64 LibreOffice_project/861effc5289d539f15c4c18d1ba8579ffd78728b',
   },
-  { value: '26.8.3.1-x86', label: 'LibreOffice 26.8 (Windows or Linux, Intel/AMD)', producer: 'LibreOffice 26.8.3.1 (X86_64)' },
-  { value: '24.8.4.2', label: 'LibreOffice 24.8', producer: 'LibreOffice 24.8.4.2 (X86_64)' },
-  { value: '7.6.4.1', label: 'LibreOffice 7.6', producer: 'LibreOffice 7.6.4.1' },
-  { value: '7.3', label: 'LibreOffice 7.3', producer: 'LibreOffice 7.3' },
+  { value: '26.8.3.1-x86', label: 'LibreOffice 26.8 (Windows or Linux, Intel/AMD)', producer: 'LibreOffice 26.8.3.1 (X86_64)', header: '1.7', xmp: true },
+  { value: '24.8.4.2', label: 'LibreOffice 24.8', producer: 'LibreOffice 24.8.4.2 (X86_64)', header: '1.7', xmp: false },
+  { value: '7.6.4.1', label: 'LibreOffice 7.6', producer: 'LibreOffice 7.6.4.1', header: '1.7', xmp: false },
+  { value: '7.3', label: 'LibreOffice 7.3', producer: 'LibreOffice 7.3', header: '1.6', xmp: false },
 ];
 
 const SKIA_DOCS = [
@@ -57,9 +61,29 @@ const SKIA_DOCS = [
   { value: '95', label: 'Renderer m95 (older)' },
 ];
 
+// TeX Live 2010 to 2024 writes %PDF-1.5; 2025 switched to 1.7.
 const PDFTEX = [
-  { value: '26', label: 'pdfTeX 1.40.26 (TeX Live 2024 and 2025)' },
+  { value: '26', label: 'pdfTeX 1.40.26 (TeX Live 2024)', texlive: '2024', header: '1.5' },
+  { value: '26-tl2025', label: 'pdfTeX 1.40.26 (TeX Live 2025)', texlive: '2025', header: '1.7' },
 ];
+const pdftexOf = (c) => PDFTEX.find((x) => x.value === c.pdftex) ?? PDFTEX[0];
+
+// File-level traits from the research (high confidence unless noted).
+// Quartz: %PDF-1.3, its own binary line, no XMP, UTC dates as Z00'00',
+// /ID as two identical lowercase hex strings.
+const QUARTZ_WRITE = {
+  pdfVersion: '1.3', xmp: false, dateStyle: 'quartz',
+  binaryComment: '%\xc4\xe5\xf2\xe5\xeb\xa7\xf3\xa0\xd0\xc4\xc6',
+  infoOrder: ['Title', 'Producer', 'Creator', 'CreationDate', 'ModDate'],
+  trailerId: 'lower',
+};
+// Skia (Chrome, Google Docs): %PDF-1.4, no XMP, no /ID, UTC dates as +00'00'.
+const SKIA_WRITE = {
+  pdfVersion: '1.4', xmp: false, dateStyle: 'skia',
+  binaryComment: '%\xd3\xeb\xe9\xe1',
+  infoOrder: ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer', 'CreationDate', 'ModDate'],
+  trailerId: false,
+};
 
 const MAC_PRINT_APPS = [
   { value: 'TextEdit', label: 'TextEdit' },
@@ -81,6 +105,11 @@ export const PRESETS = [
     absent: [],
     build: () => ({
       fields: { Creator: MS365, Producer: MS365 },
+      // %PDF-1.7 with XMP whose DocumentID and InstanceID are one uppercase GUID.
+      write: {
+        pdfVersion: '1.7', xmp: true, xmpIds: 'word', dateStyle: 'word',
+        infoOrder: ['Title', 'Author', 'Creator', 'CreationDate', 'ModDate', 'Producer'],
+      },
       office: {
         docx: { Application: 'Microsoft Office Word', AppVersion: '16.0000' },
         xlsx: { Application: 'Microsoft Excel', AppVersion: '16.0300' },
@@ -98,7 +127,7 @@ export const PRESETS = [
     dates: 'utc-z',
     sameDates: true,
     absent: [],
-    build: (c) => ({ fields: { Creator: 'Pages', Producer: quartzProducer(c.macos) } }),
+    build: (c) => ({ fields: { Creator: 'Pages', Producer: quartzProducer(c.macos) }, write: QUARTZ_WRITE }),
     notes: ['Pages writes both times in UTC. It sets the title to the document name and leaves the author empty unless you set one.'],
   },
   {
@@ -113,7 +142,7 @@ export const PRESETS = [
     dates: 'utc-z',
     sameDates: true,
     absent: (c) => (c.app === '' ? ['Creator'] : []),
-    build: (c) => ({ fields: { Creator: c.app || null, Producer: quartzProducer(c.macos) } }),
+    build: (c) => ({ fields: { Creator: c.app || null, Producer: quartzProducer(c.macos) }, write: QUARTZ_WRITE }),
     notes: ['The Mac writes both times in UTC.'],
   },
   {
@@ -129,6 +158,12 @@ export const PRESETS = [
       const v = LIBREOFFICE.find((x) => x.value === c.version) ?? LIBREOFFICE[0];
       return {
         fields: { Creator: 'Writer', Producer: v.producer },
+        // XMP from 25.2 on, without xmpMM IDs; dates as +01'00 (Z' at UTC).
+        write: {
+          pdfVersion: v.header, xmp: v.xmp, xmpIds: 'none', dateStyle: 'libreoffice',
+          binaryComment: '%\xc3\xa4\xc3\xbc\xc3\xb6\xc3\x9f',
+          infoOrder: ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer', 'CreationDate'],
+        },
         office: v.application ? Object.fromEntries(['docx', 'xlsx', 'pptx'].map((k) => [k, { Application: v.application, AppVersion: '15.0000' }])) : {},
       };
     },
@@ -143,7 +178,7 @@ export const PRESETS = [
     dates: 'none',
     sameDates: false,
     absent: ['Creator', 'Author', 'CreationDate', 'ModDate'],
-    build: (c) => ({ fields: { Creator: null, Producer: `Skia/PDF m${c.skia} Google Docs Renderer` } }),
+    build: (c) => ({ fields: { Creator: null, Producer: `Skia/PDF m${c.skia} Google Docs Renderer` }, write: SKIA_WRITE }),
     notes: ['A PDF downloaded from Google Docs holds only the title and the app name. It has no author and no dates.'],
   },
   {
@@ -163,6 +198,7 @@ export const PRESETS = [
         Creator: `Mozilla/5.0 (${c.platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${c.chrome}.0.0.0 Safari/537.36`,
         Producer: `Skia/PDF m${c.chrome}`,
       },
+      write: SKIA_WRITE,
     }),
     notes: ['Chrome writes both times in UTC, at the moment you saved.'],
   },
@@ -175,8 +211,14 @@ export const PRESETS = [
     dates: 'local',
     sameDates: true,
     absent: [],
-    build: (c) => ({ fields: { Creator: 'LaTeX with hyperref', Producer: `pdfTeX-1.40.${c.pdftex}` } }),
-    expected: (c) => ({ 'PTEX.Fullbanner': `This is pdfTeX, Version 3.141592653-2.6-1.40.${c.pdftex} (TeX Live 2025) kpathsea version 6.4.0` }),
+    build: (c) => ({
+      fields: { Creator: 'LaTeX with hyperref', Producer: 'pdfTeX-1.40.26' },
+      write: {
+        pdfVersion: pdftexOf(c).header, xmp: false, dateStyle: 'standard',
+        infoOrder: ['Producer', 'Author', 'Title', 'Subject', 'Creator', 'Keywords', 'CreationDate', 'ModDate', 'Trapped', 'PTEX.Fullbanner'],
+      },
+    }),
+    expected: (c) => ({ 'PTEX.Fullbanner': `This is pdfTeX, Version 3.141592653-2.6-1.40.26 (TeX Live ${pdftexOf(c).texlive}) kpathsea version 6.4.0` }),
     notes: ['pdfLaTeX writes both times in your local time zone.'],
   },
 ];
@@ -222,6 +264,7 @@ export function resolvePreset(id, choices = {}, kind = 'pdf') {
     dates: preset.dates,
     sameDates: preset.sameDates,
     expected: preset.expected ? preset.expected(c) : {},
+    write: kind === 'pdf' && built.write ? { ...built.write } : null,
     notes: preset.notes,
   };
 }

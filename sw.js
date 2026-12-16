@@ -2,7 +2,7 @@
 // the app's own files; the documents you open never pass through here.
 // Bump CACHE_VERSION whenever a precached file changes.
 
-const CACHE_VERSION = 'v1';
+const CACHE_VERSION = 'v2';
 const CACHE_NAME = `metaset-${CACHE_VERSION}`;
 
 const PRECACHE = [
