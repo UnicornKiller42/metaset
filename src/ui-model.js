@@ -254,7 +254,8 @@ const pdfOffsetExample = (minutes, style) => {
 const OFFICE_ABSENT_TEXT = { revision: 'no revision number', category: 'no category' };
 
 // The Office version of presetMatchLine: the app.xml strings, the core
-// fields the app leaves out, and how it writes the dates (when known).
+// fields the app leaves out, how it writes the dates (when known), and
+// for Microsoft's apps the zip headers of the rewritten parts.
 function officeMatchLine(preset, now) {
   const w = preset.write;
   const o = preset.office ?? {};
@@ -269,12 +270,19 @@ function officeMatchLine(preset, now) {
     else parts.push(`both times in UTC to the second, as in ${iso}`);
   }
   const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
-  return `Matches a real ${preset.appName} file: ${list}.`;
+  let zip = '';
+  if (w.zip) {
+    zip = preset.appName === 'Word'
+      ? ' The rewritten parts get the zip headers Office writes, worked out from Excel and PowerPoint files because no Word file was at hand.'
+      : ' The rewritten parts get the zip headers Office writes.';
+  }
+  return `Matches a real ${preset.appName} file: ${list}.${zip}`;
 }
 
 // One plain line on what the saved file will share with a real file from
-// the preset's app: for a PDF the header, XMP and how the dates are
-// written; for an Office file the app strings and the dates. null when the
+// the preset's app: for a PDF the header, XMP, how the dates are written
+// and, for Quartz, the file layout; for an Office file the app strings,
+// the dates and Office's zip headers. null when the
 // preset has no file-level traits.
 export function presetMatchLine(preset, offsetAt = deviceOffsetAt, now = new Date()) {
   const w = preset?.write;
@@ -295,7 +303,8 @@ export function presetMatchLine(preset, offsetAt = deviceOffsetAt, now = new Dat
   else if (w.dateStyle === 'skia') parts.push(`${which} in UTC, written as +00'00'`);
   else if (w.dateStyle === 'libreoffice') parts.push(`${which} in your time zone, written as ${local}${local === "Z'" ? '' : ' with no closing apostrophe'}`);
   else parts.push(`${which} in your time zone, written as ${local}`);
-  return `Matches a real ${preset.label.replace(/ \(.*\)$/, '')} file: ${parts.join(', ')}.`;
+  const layout = w.syntax === 'quartz' ? ' The objects, cross-reference table and trailer are laid out as Quartz writes them.' : '';
+  return `Matches a real ${preset.label.replace(/ \(.*\)$/, '')} file: ${parts.join(', ')}.${layout}`;
 }
 
 // ---------------------------------------------------------------- form <-> changes

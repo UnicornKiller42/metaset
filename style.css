@@ -9,15 +9,15 @@
   --sheet: #ffffff;
   --ink: #000000;
   --ink-2: #55554f;
-  --ink-3: #8a8a83;
+  --ink-3: #6b6b64;
   --hair: #d7d7d1;
   --rule: #000000;
   --acid: #d4f53c;
   --on-acid: #000000;
-  --leak: #e0301e;
+  --leak: #d02c1c;
   --leak-wash: #fde9e6;
   --field: #ffffff;
-  --field-line: #b9b9b2;
+  --field-line: #86867f;
 
   --grotesk: "Helvetica Neue", Helvetica, "Nimbus Sans", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -43,13 +43,13 @@
     --sheet: #1b1b19;
     --ink: #f1f1ec;
     --ink-2: #b0b0a8;
-    --ink-3: #7a7a73;
+    --ink-3: #8e8e87;
     --hair: #2f2f2c;
     --rule: #f1f1ec;
     --leak: #ff5c47;
     --leak-wash: #3a1712;
     --field: #121211;
-    --field-line: #4a4a45;
+    --field-line: #6e6e68;
   }
 }
 
@@ -174,7 +174,7 @@ select, input[type="text"], input[type="datetime-local"] {
   font-size: var(--t-15);
   line-height: 1.4;
   min-width: 0;
-  min-height: 42px;
+  min-height: 44px;
 }
 select {
   appearance: none;
@@ -385,6 +385,7 @@ h2 { font-size: var(--t-18); font-weight: 700; letter-spacing: -0.01em; }
 .tile .name { font-size: var(--t-12); line-height: 1.25; font-weight: 600; }
 .tile .os { position: absolute; top: 10px; right: 10px; font-size: 11px; color: var(--ink-3); }
 .tile[aria-checked="true"], .tile-none.on { background: var(--ink); color: var(--paper); }
+.tile[aria-checked="true"] .os { color: inherit; }
 .tile[aria-checked="true"]::after, .tile-none.on::after {
   content: "";
   position: absolute; left: 0; right: 0; bottom: 0; height: 6px;
@@ -694,6 +695,13 @@ mark .empty { color: var(--on-acid); }
   }
   .save-count { flex: 1; font-size: var(--t-12); }
   .save-actions .btn-primary { padding: 12px 18px; flex: none; }
+  /* Touch targets of at least 44px. Padding with a matching negative
+     margin grows the tap area of small text controls without moving them. */
+  .btn { min-height: 44px; }
+  .wordmark { padding-block: 11px; margin-block: -11px; }
+  .foot a { display: inline-block; padding-block: 13px; margin-block: -13px; }
+  .check { padding-block: 11px; margin-block: -11px; }
+  .field-actions .link { display: inline-flex; align-items: center; min-height: 44px; margin-block: -8px; }
   /* 16px inputs keep iOS from zooming in on focus. */
   input[type="text"], input[type="datetime-local"], select { font-size: 16px; }
 

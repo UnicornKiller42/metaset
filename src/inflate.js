@@ -11,6 +11,25 @@ const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 
 
 class Truncated extends Error {}
 
+// Thrown when the output would grow past the caller's limit. A few hundred
+// bytes of deflate data can unpack to gigabytes, so every caller sets one.
+export class InflateLimitError extends Error {
+  constructor(limit) {
+    super(`The compressed data unpacks to more than ${sizeText(limit)}, more than metaset will hold in memory.`);
+    this.name = 'InflateLimitError';
+    this.limit = limit;
+  }
+}
+
+// 256 MB by default: far above any metadata, object or cross-reference stream.
+export const MAX_INFLATE = 256 * 1024 * 1024;
+
+export function sizeText(n) {
+  if (n >= 1024 * 1024) return `${+(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${+(n / 1024).toFixed(1)} KB`;
+  return n === 1 ? '1 byte' : `${n} bytes`;
+}
+
 // Canonical Huffman table: counts per length and symbols sorted by code.
 function huffman(lengths, n) {
   const counts = new Uint16Array(16);
@@ -39,14 +58,17 @@ function fixedTables() {
 }
 
 class Output {
-  constructor(size) {
-    this.buf = new Uint8Array(Math.max(1024, size));
+  constructor(size, max) {
+    this.max = max;
+    this.buf = new Uint8Array(Math.min(max, Math.max(1024, size)));
     this.len = 0;
   }
   ensure(n) {
     if (this.len + n <= this.buf.length) return;
+    if (this.len + n > this.max) throw new InflateLimitError(this.max);
     let cap = this.buf.length * 2;
     while (cap < this.len + n) cap *= 2;
+    cap = Math.min(cap, this.max);
     const b = new Uint8Array(cap);
     b.set(this.buf.subarray(0, this.len));
     this.buf = b;
@@ -156,15 +178,21 @@ function inflateRaw(src, start, out) {
 }
 
 // Inflate zlib data (or raw deflate when there is no valid zlib header).
-// Throws only when nothing at all could be decoded.
-export function inflate(src) {
+// Throws only when nothing at all could be decoded, or with
+// InflateLimitError when the output would pass `max` bytes. `size` is the
+// expected output size, when known, so the buffer is allocated once.
+// partial: at the limit, return what was unpacked so far instead of throwing
+// (to look at the first bytes of a part without unpacking all of it).
+export function inflate(src, { max = MAX_INFLATE, size = 0, partial = false } = {}) {
   if (!(src instanceof Uint8Array)) src = new Uint8Array(src);
-  const out = new Output(src.length * 4);
+  const out = new Output(size || src.length * 4, max);
   const zlib = src.length >= 2 && (src[0] & 0x0f) === 8 && ((src[0] << 8) | src[1]) % 31 === 0;
   try {
     inflateRaw(src, zlib ? 2 : 0, out);
   } catch (err) {
+    if (err instanceof InflateLimitError && !partial) throw err;
     if (!(err instanceof Truncated) && out.len === 0) throw err;
   }
+  if (out.len === out.buf.length) return out.buf;
   return out.buf.slice(0, out.len);
 }

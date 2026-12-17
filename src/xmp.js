@@ -30,11 +30,16 @@ function unescapeXml(s) {
   });
 }
 
+export const XMP_MAX_DEPTH = 256;
+
 // Elements as { name, attrs: Map, children: [element | string] }.
+// A comment, processing instruction, CDATA section or DOCTYPE that is never
+// closed runs to the end of the text: matched once, not retried from every
+// later '<' (which made a packet of 100,000 '<!--' take seconds).
 function parseXml(text) {
   const root = { name: '#root', attrs: new Map(), children: [] };
   const stack = [root];
-  const re = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[([\s\S]*?)\]\]>|<!DOCTYPE[^>]*>|<(\/?)([\w:.-]+)((?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
+  const re = /<!--[\s\S]*?(?:-->|$)|<\?[\s\S]*?(?:\?>|$)|<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)|<!DOCTYPE[^>]*(?:>|$)|<(\/?)([\w:.-]+)((?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
   let m;
   while ((m = re.exec(text))) {
     const top = stack[stack.length - 1];
@@ -53,7 +58,10 @@ function parseXml(text) {
         for (const a of m[4].matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attrs.set(a[1], unescapeXml(a[2] ?? a[3]));
         const el = { name: m[3], attrs, children: [] };
         top.children.push(el);
-        if (!m[5]) stack.push(el);
+        if (!m[5]) {
+          stack.push(el);
+          if (stack.length > XMP_MAX_DEPTH + 1) throw new Error(`The XMP metadata has elements nested more than ${XMP_MAX_DEPTH} levels deep, far more than real metadata has.`);
+        }
       }
     } else if (m[6] !== undefined) top.children.push(unescapeXml(m[6]));
   }

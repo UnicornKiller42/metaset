@@ -9,11 +9,13 @@ import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync } from 'no
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openFile } from '../src/ui-formats.js';
+import { openFile, hiddenGone } from '../src/ui-formats.js';
+import { checkGone } from '../src/verify.js';
+import { readZip } from '../src/zip.js';
 import { readOfficeMetadata, packageTexts } from '../src/office.js';
 import { resolvePreset } from '../src/presets.js';
 import * as m from '../src/ui-model.js';
-import { makeSampleDocx, SAMPLE_DOCX } from '../scripts/make-sample.mjs';
+import { makeSampleDocx, SAMPLE_DOCX, PHOTO } from '../scripts/make-sample.mjs';
 
 const root = new URL('../', import.meta.url);
 const NAME = 'examples/jane-doe-cover-letter.docx';
@@ -50,6 +52,11 @@ async function savedWithWord() {
   return doc.write(m.changesForSave(fields, initial, form, { preset: r }));
 }
 
+async function savedRemovingAll() {
+  const doc = await openFile('jane-doe-cover-letter.docx', sampleBytes());
+  return doc.write({ removeAll: true, info: {} });
+}
+
 describe('Word sample file', () => {
   test(`${NAME} is what scripts/make-sample.mjs writes`, () => {
     assert.deepEqual(Buffer.from(sampleBytes()), makeSampleDocx());
@@ -75,8 +82,38 @@ describe('Word sample file', () => {
   test('opens like a dropped file and shows the comment-author note', async () => {
     const doc = await openFile('jane-doe-cover-letter.docx', sampleBytes());
     assert.equal(doc.kind, 'docx');
-    assert.equal(doc.notes.length, 1);
+    assert.equal(doc.notes.length, 3);
     assert.match(doc.notes[0], /^Comments in this file name the people who wrote them: Jane Doe\./);
+  });
+
+  test('the photo carries camera data and the portfolio link points to Jane\'s computer; both notes show', async () => {
+    const meta = readOfficeMetadata(sampleBytes());
+    const w = Object.fromEntries(meta.warnings.map((x) => [x.type, x]));
+    assert.deepEqual(w['image-camera-data'].parts, ['word/media/image1.jpeg']);
+    assert.deepEqual(w['image-camera-data'].kinds, ['EXIF']);
+    assert.deepEqual(w['local-file-links'].targets, ['C:/Users/jdoe/Documents/portfolio.pdf']);
+    const doc = await openFile('jane-doe-cover-letter.docx', sampleBytes());
+    const notes = Object.fromEntries(doc.hidden.map((n) => [n.type, n.text]));
+    assert.match(notes['local-file-links'], /^A link in this document points to files on the computer it was made on, such as C:\/Users\/jdoe\/Documents\/portfolio\.pdf/);
+    assert.match(notes['image-camera-data'], /^A picture in this document carries camera data inside the picture file/);
+    for (const n of doc.notes) assert.doesNotMatch(n, /safe/i);
+    for (const r of checkGone(sampleBytes(), [PHOTO.make, PHOTO.serial, PHOTO.software, 'jdoe'])) assert.notDeepEqual(r.found, [], r.value);
+  });
+
+  test('"Remove everything" leaves out the camera data, shortens the link and keeps the comment and the photo', async () => {
+    const doc = await openFile('jane-doe-cover-letter.docx', sampleBytes());
+    const out = await savedRemovingAll();
+    const after = doc.reread(out);
+    assert.deepEqual(after.hidden.map((n) => n.type), ['comment-authors']);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['links to files on this computer', 'camera data in images']);
+    const values = [PHOTO.make, PHOTO.model, PHOTO.serial, PHOTO.software, PHOTO.taken, 'jdoe', 'C:/Users'];
+    for (const r of checkGone(out, values)) assert.deepEqual(r.found, [], r.value);
+    const zip = readZip(out);
+    const rels = new TextDecoder().decode(zip.entries.find((e) => e.name === 'word/_rels/document.xml.rels').read());
+    assert.match(rels, /Target="portfolio\.pdf" TargetMode="External"/);
+    const photo = zip.entries.find((e) => e.name === 'word/media/image1.jpeg').read();
+    assert.deepEqual([...photo.subarray(0, 2)], [0xff, 0xd8]);
+    assert.ok(photo.length > 100);
   });
 
   test('its dates have seconds, so picking Word visibly changes them', () => {
@@ -85,16 +122,17 @@ describe('Word sample file', () => {
   });
 
   test('unzip finds no errors, before and after a save with the Word preset', { skip: !HAVE_UNZIP && 'unzip missing' }, async () => {
-    for (const bytes of [sampleBytes(), await savedWithWord()]) {
+    for (const bytes of [sampleBytes(), await savedWithWord(), await savedRemovingAll()]) {
       assert.match(withTemp(bytes, (f) => execFileSync('unzip', ['-t', f], { encoding: 'utf8' })), /No errors detected/);
     }
   });
 
   test('textutil reads the letter, before and after a save with the Word preset', { skip: !HAVE_TEXTUTIL && '/usr/bin/textutil missing' }, async () => {
-    for (const bytes of [sampleBytes(), await savedWithWord()]) {
+    for (const bytes of [sampleBytes(), await savedWithWord(), await savedRemovingAll()]) {
       const text = withTemp(bytes, (f) => execFileSync('/usr/bin/textutil', ['-convert', 'txt', '-stdout', f], { encoding: 'utf8' }));
       assert.match(text, /Dear hiring team,/);
       assert.match(text, /booking tools used by 40,000 people a week/);
+      assert.match(text, /My portfolio is attached as portfolio\.pdf\./);
     }
   });
 });
@@ -108,7 +146,7 @@ describe('the Word sample in the app', () => {
   test('precached, under a new cache version', () => {
     assert.ok(list.includes(NAME));
     assert.ok(list.includes('examples/jane-doe-cv.pdf'));
-    assert.match(sw, /const CACHE_VERSION = 'v10';/);
+    assert.match(sw, /const CACHE_VERSION = 'v29';/);
   });
 
   test('a second button opens it', () => {

@@ -11,13 +11,14 @@
 // holding only the objects reachable from the new trailer, so earlier
 // revisions, the old Info dictionary and the old XMP packet are not in it.
 
-import { PDFDocument, PDFError } from './document.js';
+import { PDFDocument, PDFError, isLimitError } from './document.js';
 import {
-  PDFDict, PDFName, PDFRef, PDFStream, PDFString, binaryToBytes, isName, serialize,
+  PDFDict, PDFName, PDFRef, PDFStream, PDFString, binaryToBytes, isName, nameToString, numberToString, serialize,
 } from './objects.js';
 import { DATE_STYLES, decodeText, encodeText, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
 import { MARKUP, pdfWarnings } from './pdf-warnings.js';
+import { imageCodec, stripImageData } from './image-meta.js';
 
 export { PDFError };
 export { DATE_STYLES, decodeText, encodeText, parsePdfDate, pdfDateToIso, partsToIso, partsToPdf, toDateParts } from './text.js';
@@ -73,7 +74,8 @@ function olderInfo(doc, current) {
     let dict;
     try {
       dict = doc.parseIndirectAt(entry.offset)?.value;
-    } catch {
+    } catch (err) {
+      if (isLimitError(err)) throw err;
       continue;
     }
     if (!(dict instanceof PDFDict)) continue;
@@ -94,7 +96,8 @@ function readXmpText(doc) {
   if (!(m instanceof PDFStream)) return null;
   try {
     return decodeXmpBytes(doc.decodeStream(m));
-  } catch {
+  } catch (err) {
+    if (isLimitError(err)) throw err;
     return null;
   }
 }
@@ -134,7 +137,8 @@ function isSigned(doc) {
   };
   try {
     return visit(doc.resolve(form.get('Fields')), undefined, 0);
-  } catch {
+  } catch (err) {
+    if (isLimitError(err)) throw err;
     return false;
   }
 }
@@ -172,13 +176,15 @@ function readFromDocument(doc) {
   try {
     signed = isSigned(doc);
     pageCount = pageCountOf(doc);
-  } catch {
+  } catch (err) {
+    if (isLimitError(err)) throw err;
     // encrypted or damaged: leave the defaults
   }
   if (!encrypted) {
     try {
       warnings = pdfWarnings(doc);
-    } catch {
+    } catch (err) {
+      if (isLimitError(err)) throw err;
       // damaged: report nothing rather than fail to open the file
     }
   }
@@ -223,6 +229,189 @@ function xmpIdsFor(style) {
   return { documentId: `uuid:${uuid()}`, instanceId: `uuid:${uuid()}` };
 }
 
+// A value laid out as macOS Quartz PDFContext writes it: "<< /Key value >>"
+// and "[ a b ]" with spaces around every token, but a newline instead of the
+// space once the line is 73 bytes or longer (seen in system PDFs from Mac OS X
+// 10.8 to macOS 26; 10.3/10.4 wrapped earlier). A reference ("8 0 R") is one
+// token, a rectangle is one compact token ("/MediaBox [0 0 612 792]"), reals
+// keep their leading zero ("0.5"); { raw } is written as is.
+const QUARTZ_RECTS = new Set(['MediaBox', 'CropBox', 'BleedBox', 'TrimBox', 'ArtBox', 'Rect', 'FontBBox', 'BBox']);
+const quartzNumber = (n) => numberToString(n).replace(/^(-?)\./, (_, sign) => `${sign}0.`);
+// Quartz's key order for these dictionaries, as every fresh Quartz file on
+// this Mac has it (macOS 10.15 to 26.6.1); keys not listed follow in the
+// source's order. Fonts only for the TrueType and Type1 fonts seen there.
+const QUARTZ_KEYS = {
+  Page: ['Type', 'Parent', 'Resources', 'Contents', 'MediaBox', 'Annots'],
+  Pages: ['Type', 'Parent', 'MediaBox', 'Count', 'Kids'],
+  Catalog: ['Type', 'Pages', 'Version', 'MarkInfo', 'StructTreeRoot'],
+  Resources: ['ProcSet', 'ColorSpace', 'ExtGState', 'Font'],
+  Font: ['Type', 'Subtype', 'BaseFont', 'FontDescriptor', 'Encoding', 'ToUnicode', 'FirstChar', 'LastChar', 'Widths'],
+};
+function quartzKind(d) {
+  const type = d.nameOf('Type');
+  if (type === 'Font') return ['TrueType', 'Type1'].includes(d.nameOf('Subtype')) ? 'Font' : null;
+  return type === 'Page' || type === 'Pages' || type === 'Catalog' ? type : null;
+}
+function quartzEntries(d, kind = quartzKind(d)) {
+  const keys = QUARTZ_KEYS[kind];
+  if (!keys) return [...d.map];
+  return [...keys.filter((k) => d.map.has(k)).map((k) => [k, d.map.get(k)]), ...[...d.map].filter(([k]) => !keys.includes(k))];
+}
+
+// kind: 'Resources' for an indirect Resources dictionary (others are found
+// from their /Type).
+function serializeQuartz(v, mapRef, kind) {
+  const tokens = [];
+  const walk = (x, as) => {
+    if (x instanceof PDFDict) {
+      tokens.push('<<');
+      const k0 = as ?? quartzKind(x);
+      for (const [k, y] of quartzEntries(x, k0)) {
+        if (y === null || y === undefined) continue;
+        tokens.push(nameToString(k));
+        if (QUARTZ_RECTS.has(k) && Array.isArray(y) && y.length === 4 && y.every((n) => typeof n === 'number')) {
+          tokens.push(`[${y.map(quartzNumber).join(' ')}]`);
+        } else walk(y, k === 'Resources' && (k0 === 'Page' || k0 === 'Pages') ? 'Resources' : undefined);
+      }
+      tokens.push('>>');
+    } else if (typeof x === 'number') tokens.push(quartzNumber(x));
+    else if (Array.isArray(x)) {
+      tokens.push('[');
+      x.forEach((y) => walk(y));
+      tokens.push(']');
+    } else tokens.push(typeof x?.raw === 'string' ? x.raw : serialize(x, mapRef));
+  };
+  walk(v, kind);
+  let out = tokens[0];
+  let col = out.length;
+  for (const t of tokens.slice(1)) {
+    const sep = col >= 73 ? '\n' : ' ';
+    out += sep + t;
+    col = sep === '\n' ? t.length : col + 1 + t.length;
+  }
+  return out;
+}
+
+// Object numbers and write order as Quartz PDFContext has them in the fresh
+// system files (one page and many): the first Page is 1 and Pages 2; each
+// page numbers itself, its content stream(s), its Resources and what those
+// name directly (fonts too), and is written as content, Page, Resources and
+// the page's other objects. Then the rest reachable from the catalog, the
+// Pages tree, the catalog, and last the fonts with their descriptors and font
+// files. Info (not part of the plan) comes after all of it. values: key ->
+// value, references still under their old keys; '#xmp' is the new XMP.
+function quartzPlan(values, rootKey) {
+  const keyOf = (r) => (r instanceof PDFRef && !(r instanceof NewRef) && values.has(r.key) ? r.key : null);
+  const refs = (v, out = []) => {
+    if (v instanceof PDFStream) return refs(v.dict, out);
+    if (v instanceof PDFDict) for (const [, x] of quartzEntries(v)) refs(x, out);
+    else if (Array.isArray(v)) for (const x of v) refs(x, out);
+    else if (keyOf(v)) out.push(keyOf(v));
+    return out;
+  };
+  const deref = (v) => (keyOf(v) ? values.get(keyOf(v)) : v);
+
+  const pages = [];
+  const nodes = [];
+  const seen = new Set();
+  const visit = (key) => {
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    const d = values.get(key);
+    if (!(d instanceof PDFDict)) return;
+    if (d.nameOf('Type') === 'Pages' || (d.nameOf('Type') !== 'Page' && d.has('Kids'))) {
+      nodes.push(key);
+      const kids = deref(d.get('Kids'));
+      if (Array.isArray(kids)) for (const k of kids) visit(keyOf(k));
+    } else pages.push(key);
+  };
+  const catalog = values.get(rootKey);
+  if (catalog instanceof PDFDict) visit(keyOf(catalog.get('Pages')));
+
+  const numbered = [];
+  const isNumbered = new Set();
+  const number = (key) => {
+    if (key && !isNumbered.has(key)) {
+      isNumbered.add(key);
+      numbered.push(key);
+    }
+  };
+  const written = [];
+  const done = new Set();
+  const emit = (key) => {
+    if (key && !done.has(key)) {
+      done.add(key);
+      number(key);
+      written.push(key);
+    }
+  };
+  const fonts = [];
+  const fenced = new Set([rootKey, '#xmp', '#info', ...pages, ...nodes]);
+  const expanded = new Set();
+  // Write what start reaches, breadth first, without passing a fenced object.
+  const emitReachable = (start) => {
+    const queue = [start];
+    for (let qi = 0; qi < queue.length; qi++) {
+      const key = queue[qi];
+      if (expanded.has(key)) continue;
+      expanded.add(key);
+      for (const k of refs(values.get(key))) {
+        if (fenced.has(k)) continue;
+        emit(k);
+        queue.push(k);
+      }
+    }
+  };
+
+  const resources = [];
+  pages.forEach((key, i) => {
+    const page = values.get(key);
+    number(key);
+    if (i === 0) number(nodes[0]);
+    const contents = page.get('Contents');
+    const streams = (Array.isArray(contents) ? contents : [contents]).map(keyOf).filter(Boolean);
+    streams.forEach(number);
+    const resKey = keyOf(page.get('Resources'));
+    if (resKey) {
+      number(resKey);
+      resources.push(resKey);
+    }
+    const res = deref(page.get('Resources'));
+    if (res instanceof PDFDict) {
+      for (const [name, sub] of quartzEntries(res, 'Resources')) {
+        number(keyOf(sub));
+        const d = deref(sub);
+        if (!(d instanceof PDFDict)) continue;
+        for (const [, r] of d.map) {
+          const k = keyOf(r);
+          number(k);
+          if (name === 'Font' && k && !fenced.has(k)) {
+            fenced.add(k);
+            fonts.push(k);
+          }
+        }
+      }
+    }
+    streams.forEach(emit);
+    emit(key);
+    emit(resKey);
+    emitReachable(key);
+  });
+  emitReachable(rootKey);
+  for (const key of nodes) {
+    emit(key);
+    emitReachable(key);
+  }
+  if (values.has('#xmp')) emit('#xmp');
+  emit(rootKey);
+  for (const key of fonts) {
+    emit(key);
+    emitReachable(key);
+  }
+  for (const key of values.keys()) if (key !== '#info') emit(key);
+  return { numbered, written, resources };
+}
+
 const randomHex = (n) => {
   const b = new Uint8Array(n);
   globalThis.crypto.getRandomValues(b);
@@ -236,9 +425,15 @@ const randomHex = (n) => {
  *   info: { Title: 'x', Author: null, CreationDate: Date|ISO|'D:...', MyKey: 'v' },
  *          // a string sets the key, null or '' removes it, undefined leaves it
  *   removeAll: false,      // start from no metadata at all (Info and XMP)
- *   keepNestedXmp: false,  // keep /Metadata streams on pages, images, fonts...
+ *   keepNestedXmp: false,  // keep /Metadata streams on pages, images, fonts...,
+ *                          // the /PTEX.InfoDict, /PTEX.FileName pdfTeX and
+ *                          // LuaTeX copy from an included PDF figure, and the
+ *                          // EXIF, XMP, Photoshop and comment segments inside
+ *                          // JPEG images (XML and UUID boxes in JPEG 2000)
  *   keepPieceInfo: false,  // keep /PieceInfo (app private data, e.g. Illustrator's
- *                          // editing copy) and /LastModified on pages and forms
+ *                          // editing copy) and /LastModified on pages and forms,
+ *                          // and the file links of placed images and forms
+ *                          // (/OPI, /Ref, /ID), which can hold folder paths
  *   xmp: true,             // write an XMP packet that matches Info; false: no /Metadata at all
  *   xmpIds: 'random',      // xmpMM IDs: 'random' (two lowercase uuids), 'word' (one
  *                          // uppercase GUID for both, as Word writes) or 'none'
@@ -249,6 +444,10 @@ const randomHex = (n) => {
  *   binaryComment: '%\xc4\xe5…', // the second line, as latin1 (default %\xe2\xe3\xcf\xd3)
  *   infoOrder: ['Title', 'Producer', ...], // these Info keys first, in this order
  *   trailerId: true,       // the trailer /ID: true (upper hex), 'lower', or false (none)
+ *   syntax: 'standard',    // 'quartz': lay out every object, the xref and trailer as
+ *                          // macOS Quartz PDFContext does (spaces, line breaks at 73
+ *                          // columns, compact rectangles, "/ID [ <a>\n<a> ]", xref
+ *                          // lines ending " \n", catalog and Info last)
  *
  *   // Opt-in fixes for what pdf-warnings.js reports (all off by default):
  *   annotationAuthors: 'replace' | 'remove', // the author (/T) of comments, markups and
@@ -268,13 +467,15 @@ export function writeMetadata(bytes, changes = {}) {
   if (doc.encrypted) throw new EncryptedPDFError();
   const {
     info: set = {}, removeAll = false, keepNestedXmp = false, keepPieceInfo = false, xmp: wantXmp = true,
-    xmpIds = 'random', pdfVersion, dateStyle = 'standard', binaryComment, infoOrder, trailerId = true,
+    xmpIds = 'random', pdfVersion, dateStyle = 'standard', binaryComment, infoOrder, trailerId = true, syntax = 'standard',
     annotationAuthors, annotationAuthorName, removeEmbeddedFiles = false, removeJavaScript = false,
   } = changes;
   if (annotationAuthors != null && annotationAuthors !== 'replace' && annotationAuthors !== 'remove') {
     throw new TypeError(`annotationAuthors: 'replace' or 'remove', not ${annotationAuthors}`);
   }
   if (annotationAuthorName != null && typeof annotationAuthorName !== 'string') throw new TypeError('annotationAuthorName: expected a string');
+  if (syntax !== 'standard' && syntax !== 'quartz') throw new TypeError(`syntax: 'standard' or 'quartz', not ${syntax}`);
+  const quartz = syntax === 'quartz';
   if (!DATE_STYLES.includes(dateStyle)) throw new TypeError(`dateStyle: unknown style ${dateStyle}`);
   if (pdfVersion !== undefined && !/^[12]\.\d$/.test(String(pdfVersion))) throw new TypeError(`pdfVersion: not a PDF version: ${pdfVersion}`);
   if (binaryComment !== undefined && !/^%[^\r\n]*$/.test(binaryComment)) throw new TypeError('binaryComment: one line starting with %');
@@ -375,10 +576,11 @@ export function writeMetadata(bytes, changes = {}) {
   newNum.set(rootKey, next++);
   order.push([rootKey, null]);
 
-  // Copy a value, dropping nested /Metadata (and /PieceInfo, /LastModified)
-  // and noting the references it makes.
+  // Copy a value, dropping nested /Metadata (and /PieceInfo, /LastModified,
+  // metadata inside images) and noting the references it makes. xobject: v
+  // is the dictionary of an image or form XObject.
   const queue = [];
-  const prune = (v, depth = 0) => {
+  const prune = (v, depth = 0, xobject = false) => {
     if (depth > 256) throw new PDFError('object graph too deep');
     if (v instanceof PDFRef) {
       if (dropped.has(v.key) || v.key === rootKey) return v;
@@ -399,7 +601,12 @@ export function writeMetadata(bytes, changes = {}) {
       const markup = annotationAuthors && isMarkup(v);
       for (const [k, x] of v.map) {
         if (k === 'Metadata' && !keepNestedXmp) continue;
+        // pdfTeX/LuaTeX: an included PDF figure's own Info and file name
+        if (k.startsWith('PTEX.') && !keepNestedXmp) continue;
         if ((k === 'PieceInfo' || k === 'LastModified') && !keepPieceInfo) continue;
+        // Links to the files an image or form was placed from (OPI, reference
+        // XObjects, Web Capture IDs): not drawn, often a folder path.
+        if (xobject && (k === 'OPI' || k === 'Ref' || k === 'ID') && !keepPieceInfo) continue;
         if (removeEmbeddedFiles) {
           if (k === 'EF' || k === 'AF') continue;
           if (k === 'Annots') {
@@ -438,9 +645,18 @@ export function writeMetadata(bytes, changes = {}) {
       return out;
     }
     if (v instanceof PDFStream) {
-      const d = prune(v.dict, depth + 1);
-      d.set('Length', v.data.length);
-      return new PDFStream(d, v.data);
+      const sub = v.dict.nameOf('Subtype');
+      // /Length is set below; an indirect one would leave its number object behind.
+      const dict = new PDFDict(new Map([...v.dict.map].filter(([k]) => k !== 'Length')));
+      const d = prune(dict, depth + 1, sub === 'Image' || sub === 'Form');
+      let data = v.data;
+      if (!keepNestedXmp) {
+        // EXIF and the like inside JPEG and JPEG 2000 data; thumbnails have no /Subtype.
+        const codec = sub === undefined || sub === 'Image' ? imageCodec(doc.resolve(v.dict.get('Filter'))) : null;
+        if (codec) data = stripImageData(codec, data) ?? data;
+      }
+      d.set('Length', data.length);
+      return new PDFStream(d, data);
     }
     return v;
   };
@@ -464,8 +680,10 @@ export function writeMetadata(bytes, changes = {}) {
     if (cv instanceof PDFName && +cv.name > +pdfVersion) newCatalog.delete('Version');
   }
   values.set(rootKey, newCatalog);
-  while (queue.length) {
-    const [key, target] = queue.shift();
+  // An index, not queue.shift(): shifting a long array is linear, and a file
+  // with 100,000 objects would take seconds.
+  for (let qi = 0; qi < queue.length; qi++) {
+    const [key, target] = queue[qi];
     values.set(key, prune(target));
   }
 
@@ -490,6 +708,20 @@ export function writeMetadata(bytes, changes = {}) {
     return n && !dropped.has(r.key) ? new PDFRef(n, 0) : null;
   };
 
+  const resourceKeys = new Set(); // indirect Resources dictionaries of pages
+  if (quartz) {
+    const plan = quartzPlan(values, rootKey);
+    plan.numbered.forEach((key, i) => newNum.set(key, i + 1));
+    if (infoNum) infoNum = plan.numbered.length + 1;
+    if (newNum.has('#xmp')) newCatalog.set('Metadata', new NewRef(newNum.get('#xmp'), 0));
+    // Not splice(...list): a spread of 100,000 objects overflows the stack.
+    order.length = 0;
+    for (const key of plan.written) order.push([key, null]);
+    if (infoNum) order.push(['#info', null]);
+    plan.resources.forEach((key) => resourceKeys.add(key));
+  }
+  const write = (v, key) => (quartz ? serializeQuartz(v, mapOut, resourceKeys.has(key) ? 'Resources' : undefined) : serialize(v, mapOut));
+
   // ---- serialize
   const chunks = [];
   let size = 0;
@@ -506,24 +738,26 @@ export function writeMetadata(bytes, changes = {}) {
     const v = values.get(key);
     offsets[num] = size;
     if (v instanceof PDFStream) {
-      push(`${num} 0 obj\n${serialize(v.dict, mapOut)}\nstream\n`);
+      push(`${num} 0 obj\n${write(v.dict)}\nstream\n`);
       push(v.data);
       push('\nendstream\nendobj\n');
-    } else push(`${num} 0 obj\n${serialize(v, mapOut)}\nendobj\n`);
+    } else push(`${num} 0 obj\n${write(v, key)}\nendobj\n`);
   }
   const xrefAt = size;
   const count = next;
-  let xref = `xref\n0 ${count}\n0000000000 65535 f\r\n`;
-  for (let n = 1; n < count; n++) xref += `${String(offsets[n]).padStart(10, '0')} 00000 n\r\n`;
+  const eol = quartz ? ' \n' : '\r\n'; // both two bytes, as the xref table needs
+  let xref = `xref\n0 ${count}\n0000000000 65535 f${eol}`;
+  for (let n = 1; n < count; n++) xref += `${String(offsets[n]).padStart(10, '0')} 00000 n${eol}`;
   const trailer = new PDFDict().set('Size', count).set('Root', new NewRef(newNum.get(rootKey), 0));
   if (infoNum) trailer.set('Info', new NewRef(infoNum, 0));
-  let trailerText = serialize(trailer, mapOut);
+  let trailerText;
   if (trailerId) {
     // Both halves the same, as a freshly made file has (Quartz writes lowercase hex).
     let hex = [...randomHex(16)].map((x) => x.toString(16).padStart(2, '0')).join('');
     hex = trailerId === 'lower' ? hex : hex.toUpperCase();
-    trailerText = trailerText.replace(/>>\s*$/, ` /ID [<${hex}> <${hex}>] >>`);
-  }
+    if (quartz) trailerText = serializeQuartz(trailer.set('ID', [{ raw: `<${hex}>` }, { raw: `<${hex}>` }]), mapOut);
+    else trailerText = serialize(trailer, mapOut).replace(/>>\s*$/, ` /ID [<${hex}> <${hex}>] >>`);
+  } else trailerText = write(trailer);
   push(`${xref}trailer\n${trailerText}\nstartxref\n${xrefAt}\n%%EOF\n`);
 
   const out = new Uint8Array(size);

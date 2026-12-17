@@ -66,7 +66,9 @@ const pad = (n, w = 2) => String(n).padStart(w, '0');
 // about the apostrophes and a missing D:). null when it isn't a date.
 export function parsePdfDate(str) {
   if (typeof str !== 'string') return null;
-  const m = /^\s*(?:D:)?\s*(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?\s*(?:([Zz+-])\s*'?\s*(?:(\d{1,2})'?\s*(?:(\d{2})'?)?)?)?\s*$/.exec(str);
+  // Trimmed first, and no two whitespace runs side by side in the pattern:
+  // they made a date followed by 100,000 spaces take seconds to reject.
+  const m = /^(?:D:)?\s*(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?(?:\s*([Zz+-])\s*(?:'\s*)?(?:(\d{1,2})'?\s*(?:(\d{2})'?)?)?)?$/.exec(str.trim());
   if (!m) return null;
   const [, y, mo = '01', d = '01', h = '00', mi = '00', s = '00', sign, oh, om] = m;
   const parts = { y: +y, mo: +mo, d: +d, h: +h, mi: +mi, s: +s, tz: null };
@@ -84,7 +86,7 @@ export function parsePdfDate(str) {
 // ISO 8601 (also what XMP uses): YYYY[-MM[-DD[THH:MM[:SS[.fff]][zone]]]].
 export function parseIsoDate(str) {
   if (typeof str !== 'string') return null;
-  const m = /^\s*(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?)?)?)?\s*$/i.exec(str);
+  const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,]\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?)?)?)?$/i.exec(str.trim());
   if (!m) return null;
   const [, y, mo = '01', d = '01', h = '00', mi = '00', s = '00', zone] = m;
   const parts = { y: +y, mo: +mo, d: +d, h: +h, mi: +mi, s: +s, tz: null };

@@ -70,6 +70,11 @@ describe('verify', () => {
     for (const v of ['Zoë Secret', 'Jürg', 'Nobody Here']) assert.equal(findValue(pdf, v).length > 0, helperFind(pdf, v).length > 0, v);
   });
 
+  test('finds values in UTF-16LE text, as Office parts may be written', () => {
+    const part = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('<x Target="C:\\Users\\jane.doe\\a.docx"/>', 'utf16le')]);
+    assert.notDeepEqual(findValue(part, 'jane.doe'), []);
+  });
+
   test('zip entries, stored and deflated', () => {
     const zip = makeZip([['docProps/core.xml', '<dc:creator>Alice &amp; Bob</dc:creator>', true], ['a.txt', 'plain Stored Value', false]]);
     assert.equal(zipEntries(zip).length, 2);

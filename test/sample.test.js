@@ -5,10 +5,10 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { readMetadata, writeMetadata } from '../src/pdf.js';
-import { openFile, olderNote } from '../src/ui-formats.js';
+import { openFile, olderNote, hiddenGone } from '../src/ui-formats.js';
 import { checkGone } from '../src/verify.js';
 import * as m from '../src/ui-model.js';
-import { makeSamplePdf, SAMPLE } from '../scripts/make-sample.mjs';
+import { makeSamplePdf, SAMPLE, PHOTO, FIGURE } from '../scripts/make-sample.mjs';
 import { FIXTURES } from './fixtures.js';
 import { pdfjsRead } from './helpers.js';
 
@@ -33,8 +33,41 @@ describe('sample file', () => {
   test('opens like a dropped file and says an earlier version is inside', async () => {
     const doc = await openFile('jane-doe-cv.pdf', sampleBytes());
     assert.equal(doc.kind, 'pdf');
-    assert.equal(doc.notes.length, 1);
+    assert.equal(doc.notes.length, 3);
     assert.match(doc.notes[0], /Author “J\. Doe \(draft\)” and an older date/);
+  });
+
+  test('the photo carries camera data and the skills chart its own Info; both notes show', async () => {
+    const meta = readMetadata(sampleBytes());
+    const w = Object.fromEntries(meta.warnings.map((x) => [x.type, x]));
+    assert.deepEqual(Object.keys(w), ['image-camera-data', 'figure-info']);
+    assert.deepEqual(w['image-camera-data'].kinds, ['EXIF']);
+    assert.equal(w['figure-info'].count, 1);
+    assert.deepEqual(w['figure-info'].names, [FIGURE.author]);
+    assert.deepEqual(w['figure-info'].files, [FIGURE.file]);
+    const doc = await openFile('jane-doe-cv.pdf', sampleBytes());
+    assert.match(doc.notes[1], /^An image in this PDF carries camera data inside the picture file/);
+    assert.match(doc.notes[2], /^A figure in this PDF keeps the author, dates and file name of the PDF it was made from/);
+    assert.ok(doc.notes[2].includes(FIGURE.file));
+    for (const n of doc.notes) assert.doesNotMatch(n, /safe/i);
+    const found = checkGone(sampleBytes(), [PHOTO.make, PHOTO.serial, PHOTO.software, FIGURE.creator, 'jdoe']);
+    for (const r of found) assert.notDeepEqual(r.found, [], r.value);
+  });
+
+  test('"Remove everything" leaves out the camera data and the figure Info, and keeps the pictures', async () => {
+    const doc = await openFile('jane-doe-cv.pdf', sampleBytes());
+    const out = doc.write({ removeAll: true, info: {} });
+    const after = doc.reread(out);
+    assert.deepEqual(after.notes, []);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['camera data in images', 'details of included figures']);
+    const values = [PHOTO.make, PHOTO.model, PHOTO.serial, PHOTO.software, PHOTO.taken, FIGURE.creator, FIGURE.file, 'jdoe', 'skills-chart'];
+    for (const r of checkGone(out, values)) assert.deepEqual(r.found, [], r.value);
+    const text = Buffer.from(out).toString('latin1');
+    assert.match(text, /\/Filter \/DCTDecode/);
+    assert.match(text, /\/Subtype \/Form/);
+    const r = await pdfjsRead(out);
+    assert.equal(r.pages, 1);
+    assert.match(r.text[0], /Senior product designer/);
   });
 
   test('pdf.js opens it and reads the page', async () => {

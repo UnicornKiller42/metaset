@@ -7,10 +7,14 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PRESETS, resolvePreset, presetsFor, presetLabel } from '../src/presets.js';
 import { readOfficeMetadata, writeOfficeMetadata, styleW3cdtf, packageTexts } from '../src/office.js';
+import { readZip, writeZip, growthHint } from '../src/zip.js';
 import { openFile } from '../src/ui-formats.js';
 import { checkGone } from '../src/verify.js';
 import * as m from '../src/ui-model.js';
@@ -26,6 +30,17 @@ const at = (minutes) => () => minutes;
 const KINDS = ['docx', 'xlsx', 'pptx'];
 const word = () => resolvePreset('word-m365-win', {}, 'docx');
 const part = (bytes, name) => packageTexts(bytes).find((p) => p.name === name).text;
+const HAVE_UNZIP = existsSync('/usr/bin/unzip');
+function withTempFile(bytes, ext, fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'metaset-'));
+  try {
+    const p = join(dir, `out.${ext}`);
+    writeFileSync(p, bytes);
+    return fn(p);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 describe('which presets Office files get', () => {
   test('only Word (with Excel and PowerPoint) and LibreOffice; the PDF-only apps are not offered', () => {
@@ -52,7 +67,7 @@ describe('what each Office preset writes', () => {
     const r = word();
     assert.deepEqual(r.office, { Application: 'Microsoft Office Word', AppVersion: '16.0000', Template: 'Normal.dotm' });
     assert.deepEqual(r.fields, r.office);
-    assert.deepEqual(r.write, { officeDates: 'minute', datesResearched: true });
+    assert.deepEqual(r.write, { officeDates: 'minute', datesResearched: true, zip: { versionMadeBy: 45, flags: 6, dosEpoch: true } });
     assert.deepEqual(r.absent, []);
     assert.equal(r.sameDates, false);
   });
@@ -60,7 +75,7 @@ describe('what each Office preset writes', () => {
   test('Excel: app strings, no template, no revision number, seconds kept', () => {
     const r = resolvePreset('word-m365-win', {}, 'xlsx');
     assert.deepEqual(r.office, { Application: 'Microsoft Excel', AppVersion: '16.0300' });
-    assert.deepEqual(r.write, { officeDates: 'second', datesResearched: true });
+    assert.deepEqual({ ...r.write, zip: undefined, appOrder: undefined }, { officeDates: 'second', datesResearched: true, zip: undefined, appOrder: undefined }); // zip, appOrder: below
     assert.deepEqual(r.absent, ['revision']);
   });
 
@@ -214,7 +229,7 @@ describe('the form with an Office preset', () => {
     const c = m.changesForSave(fields, initial, m.formWithPreset(fields, initial, r, at(60)), { preset: r });
     assert.equal(c.info.created, '2026-11-03T09:15:00Z');
     assert.equal(c.info.modified, '2026-11-10T17:42:00Z');
-    assert.deepEqual(c.write, { officeDates: 'minute', datesResearched: true });
+    assert.deepEqual(c.write, { officeDates: 'minute', datesResearched: true, zip: { versionMadeBy: 45, flags: 6, dosEpoch: true } });
     // untouched, and no preset: nothing about dates
     assert.deepEqual(m.changesForSave(fields, initial, initial).info, {});
   });
@@ -258,16 +273,16 @@ describe('"Matches a real ... file" for Office presets', () => {
 
   test('Word', () => {
     assert.equal(line('word-m365-win', 'docx'),
-      'Matches a real Word file: Application “Microsoft Office Word”, AppVersion 16.0000, template Normal.dotm and both times in UTC with the seconds set to 00, as in 2026-12-16T12:34:00Z.');
+      'Matches a real Word file: Application “Microsoft Office Word”, AppVersion 16.0000, template Normal.dotm and both times in UTC with the seconds set to 00, as in 2026-12-16T12:34:00Z. The rewritten parts get the zip headers Office writes, worked out from Excel and PowerPoint files because no Word file was at hand.');
   });
 
   test('Excel', () => {
     assert.equal(line('word-m365-win', 'xlsx'),
-      'Matches a real Excel file: Application “Microsoft Excel”, AppVersion 16.0300, no revision number and both times in UTC to the second, as in 2026-12-16T12:34:56Z.');
+      'Matches a real Excel file: Application “Microsoft Excel”, AppVersion 16.0300, no revision number and both times in UTC to the second, as in 2026-12-16T12:34:56Z. The rewritten parts get the zip headers Office writes.');
   });
 
   test('PowerPoint and LibreOffice say nothing about dates', () => {
-    assert.equal(line('word-m365-win', 'pptx'), 'Matches a real PowerPoint file: Application “Microsoft Office PowerPoint” and AppVersion 16.0000.');
+    assert.equal(line('word-m365-win', 'pptx'), 'Matches a real PowerPoint file: Application “Microsoft Office PowerPoint” and AppVersion 16.0000. The rewritten parts get the zip headers Office writes.');
     assert.equal(line('libreoffice-writer', 'docx'), `Matches a real LibreOffice file: Application “${SAMPLE_DOCX.application}”, AppVersion 15.0000 and no category.`);
   });
 
@@ -312,5 +327,155 @@ describe('end to end: the Word sample saved with the Word preset', () => {
     for (const g of checkGone(out, items.flatMap((i) => i.terms))) assert.deepEqual(g.found, [], g.value);
     // the matching line says what the file now holds
     assert.match(m.presetMatchLine(r, at(60)), /seconds set to 00/);
+  });
+});
+
+// The zip container and app.xml layout of the Microsoft presets, checked
+// against Office files that ship inside the Mac apps (Dec 2026, Excel
+// 16.115.2 / PowerPoint 16.115.3): Solver.xlam, ATPVBAEN.XLAM, FUNCRES.XLAM
+// and PROCDB.XLAM in Excel.app, FontTemplate.xlsx (Excel 2011 for Mac) in
+// Pages/Numbers/Keynote.app, and the .thmx themes in PowerPoint.app.
+// Every part Office writes there has version made by 45 (MS-DOS), version
+// needed 20, general-purpose flags 6 (deflate, superfast), method 8, the
+// time 1980-01-01 00:00, no data descriptor and no central extra field.
+// Excel also puts a 0xA220 growth-hint extra field in the local header of
+// [Content_Types].xml and _rels/.rels (512 bytes of padding) and of
+// docProps/core.xml and docProps/app.xml (256), and lays out app.xml as
+// Application, DocSecurity, ScaleCrop, HeadingPairs, TitlesOfParts,
+// Company, LinksUpToDate, SharedDoc, HyperlinksChanged, AppVersion.
+describe('the zip container and app.xml layout of the Microsoft presets', () => {
+  const u16 = (b, o) => b[o] | (b[o + 1] << 8);
+  const hex = (b) => Buffer.from(b).toString('hex');
+  // Every entry: its central record (readZip) and its local header fields.
+  const entries = (bytes) => readZip(bytes).entries.map((e) => {
+    const lo = e.localOffset;
+    const nameLen = u16(bytes, lo + 26);
+    const extraLen = u16(bytes, lo + 28);
+    return {
+      ...e,
+      local: {
+        version: u16(bytes, lo + 4), flags: u16(bytes, lo + 6), method: u16(bytes, lo + 8),
+        time: u16(bytes, lo + 10), date: u16(bytes, lo + 12),
+        extra: bytes.slice(lo + 30 + nameLen, lo + 30 + nameLen + extraLen),
+      },
+    };
+  });
+  const entry = (bytes, name) => entries(bytes).find((e) => e.name === name);
+  const raw = (bytes, e) => hex(bytes.subarray(e.localOffset, e.rawEnd));
+  const XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
+  const SOURCE_TIME = { time: 0x6000, date: 0x5a21 }; // 2025-01-01 12:00
+  // An .xlsx whose app.xml has the vectors but no Application, Company or AppVersion.
+  const xlsx = () => writeZip([
+    { name: '[Content_Types].xml', ...SOURCE_TIME, data: `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>` },
+    { name: '_rels/.rels', ...SOURCE_TIME, data: `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>` },
+    { name: 'xl/workbook.xml', ...SOURCE_TIME, data: `${XML}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>` },
+    { name: 'docProps/core.xml', ...SOURCE_TIME, data: `${XML}<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:creator>A</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">2026-01-02T03:04:05Z</dcterms:created></cp:coreProperties>` },
+    { name: 'docProps/app.xml', ...SOURCE_TIME, data: `${XML}<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><DocSecurity>0</DocSecurity><ScaleCrop>false</ScaleCrop><HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant><vt:variant><vt:i4>1</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>Sheet1</vt:lpstr></vt:vector></TitlesOfParts><LinksUpToDate>false</LinksUpToDate><SharedDoc>false</SharedDoc><HyperlinksChanged>false</HyperlinksChanged></Properties>` },
+  ]);
+  const excel = () => resolvePreset('word-m365-win', {}, 'xlsx');
+  const options = (r) => ({ dates: r.write.officeDates, zip: r.write.zip, appOrder: r.write.appOrder });
+  // The header fields of a part Office wrote, from the files above.
+  const assertOfficeHeaders = (e) => {
+    assert.equal(e.versionMadeBy, 45, e.name);
+    assert.equal(e.versionNeeded, 20, e.name);
+    assert.equal(e.flags, 6, e.name);
+    assert.equal(e.method, 8, e.name);
+    assert.deepEqual([e.time, e.date], [0, 0x21], e.name);
+    assert.equal(e.extra.length, 0, `${e.name}: no central extra field`);
+    assert.deepEqual([e.local.version, e.local.flags, e.local.method, e.local.time, e.local.date], [20, 6, 8, 0, 0x21], e.name);
+  };
+
+  test('the presets carry the container style: Excel with growth hints and its app.xml order, Word and PowerPoint without', () => {
+    assert.deepEqual(excel().write.zip, {
+      versionMadeBy: 45, flags: 6, dosEpoch: true,
+      growthHint: { '[Content_Types].xml': 512, '_rels/.rels': 512, 'docProps/core.xml': 256, 'docProps/app.xml': 256 },
+    });
+    assert.deepEqual(excel().write.appOrder, ['Application', 'DocSecurity', 'ScaleCrop', 'HeadingPairs', 'TitlesOfParts', 'Company', 'LinksUpToDate', 'SharedDoc', 'HyperlinksChanged', 'AppVersion']);
+    for (const kind of ['docx', 'pptx']) {
+      const r = resolvePreset('word-m365-win', {}, kind);
+      assert.deepEqual(r.write.zip, { versionMadeBy: 45, flags: 6, dosEpoch: true }, kind);
+      assert.equal(r.write.appOrder, undefined, kind);
+    }
+    for (const kind of KINDS) assert.equal(resolvePreset('libreoffice-writer', {}, kind).write.zip, undefined, kind);
+  });
+
+  test('growthHint builds the 0xA220 field byte for byte as Excel writes it', () => {
+    assert.equal(growthHint(256).length, 264);
+    assert.equal(hex(growthHint(256).subarray(0, 8)), '20a2040128a00001');
+    assert.equal(growthHint(512).length, 520);
+    assert.equal(hex(growthHint(512).subarray(0, 8)), '20a2040228a00002');
+    assert.ok(growthHint(512).subarray(8).every((x) => x === 0));
+  });
+
+  test('Excel preset: the rewritten parts get Office headers and growth hints; the others are copied byte for byte', () => {
+    const src = xlsx();
+    const r = excel();
+    const out = writeOfficeMetadata(src, { app: { ...r.office, Company: 'Acme' }, core: { title: 'Budget' } }, options(r));
+    for (const name of ['docProps/core.xml', 'docProps/app.xml']) {
+      const e = entry(out, name);
+      assertOfficeHeaders(e);
+      assert.equal(e.local.extra.length, 264, name);
+      assert.equal(hex(e.local.extra), hex(growthHint(256)), name);
+    }
+    for (const name of ['[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml']) {
+      assert.equal(raw(out, entry(out, name)), raw(src, entry(src, name)), `${name} copied`);
+    }
+    assert.deepEqual(entries(out).map((e) => e.name), entries(src).map((e) => e.name));
+    if (HAVE_UNZIP) assert.doesNotThrow(() => withTempFile(out, 'xlsx', (p) => execFileSync('unzip', ['-tqq', p])));
+  });
+
+  test('Excel preset: app.xml in Excel\'s order, Application first, Company before LinksUpToDate, AppVersion last', () => {
+    const r = excel();
+    const out = writeOfficeMetadata(xlsx(), { app: { ...r.office, Company: 'Acme' } }, options(r));
+    const app = part(out, 'docProps/app.xml');
+    const names = [...app.matchAll(/<([A-Za-z]+)[ >]/g)].map((x) => x[1]).filter((n) => n !== 'Properties');
+    assert.deepEqual(names, ['Application', 'DocSecurity', 'ScaleCrop', 'HeadingPairs', 'TitlesOfParts', 'Company', 'LinksUpToDate', 'SharedDoc', 'HyperlinksChanged', 'AppVersion']);
+    assert.ok(app.startsWith(`${XML}<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>Microsoft Excel</Application><DocSecurity>0</DocSecurity>`));
+    assert.ok(app.endsWith('<HyperlinksChanged>false</HyperlinksChanged><AppVersion>16.0300</AppVersion></Properties>'));
+  });
+
+  test('Excel preset: core.xml as Excel writes it (declaration, namespaces, order, seconds kept)', () => {
+    const r = excel();
+    const out = writeOfficeMetadata(xlsx(), { core: { title: 'Budget', lastModifiedBy: 'B', modified: '2026-02-03T04:05:06Z' } }, options(r));
+    assert.equal(part(out, 'docProps/core.xml'), `${XML}<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>Budget</dc:title><dc:creator>A</dc:creator><cp:lastModifiedBy>B</cp:lastModifiedBy><dcterms:created xsi:type="dcterms:W3CDTF">2026-01-02T03:04:05Z</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">2026-02-03T04:05:06Z</dcterms:modified></cp:coreProperties>`);
+  });
+
+  test('Excel preset: a rewritten [Content_Types].xml and _rels/.rels get 512 bytes of padding; a new custom.xml none', () => {
+    const r = excel();
+    const out = writeOfficeMetadata(xlsx(), { custom: { Project: 'X' } }, options(r));
+    for (const name of ['[Content_Types].xml', '_rels/.rels']) {
+      const e = entry(out, name);
+      assertOfficeHeaders(e);
+      assert.equal(hex(e.local.extra), hex(growthHint(512)), name);
+    }
+    const c = entry(out, 'docProps/custom.xml');
+    assertOfficeHeaders(c);
+    assert.equal(c.local.extra.length, 0);
+  });
+
+  test('Word preset on the sample: Office headers on the rewritten parts, no growth hint, through the app', async () => {
+    const bytes = new Uint8Array(makeSampleDocx());
+    const doc = await openFile('jane-doe-cover-letter.docx', bytes);
+    const fields = m.fieldList(doc.kind, doc.values);
+    const initial = m.formFromValues(fields, doc.values, at(60));
+    const r = word();
+    const out = doc.write(m.changesForSave(fields, initial, m.formWithPreset(fields, initial, r, at(60)), { preset: r }));
+    // The sample's photo carries camera data, so it is rewritten too.
+    for (const name of ['docProps/core.xml', 'docProps/app.xml', 'word/media/image1.jpeg']) {
+      const e = entry(out, name);
+      assertOfficeHeaders(e);
+      assert.equal(e.local.extra.length, 0, name);
+    }
+    for (const e of entries(bytes).filter((x) => !/^(docProps\/(core|app)\.xml|word\/media\/image1\.jpeg)$/.test(x.name))) {
+      assert.equal(raw(out, entry(out, e.name)), raw(bytes, e), `${e.name} copied`);
+    }
+  });
+
+  test('without a preset nothing changes: zip 2.0 headers, the part\'s own time, new fields at the end', () => {
+    const src = xlsx();
+    const out = writeOfficeMetadata(src, { app: { Application: 'Microsoft Excel', Company: 'Acme' } });
+    const e = entry(out, 'docProps/app.xml');
+    assert.deepEqual([e.versionMadeBy, e.flags, e.time, e.date, e.local.extra.length], [20, 0, SOURCE_TIME.time, SOURCE_TIME.date, 0]);
+    assert.ok(part(out, 'docProps/app.xml').endsWith('<HyperlinksChanged>false</HyperlinksChanged><Application>Microsoft Excel</Application><Company>Acme</Company></Properties>'));
   });
 });

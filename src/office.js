@@ -9,7 +9,8 @@
 // writer puts another name on comments and tracked changes, editing only
 // those attributes in the parts that hold them, and drops the thumbnail.
 
-import { readZip, writeZip, ZipError } from './zip.js';
+import { readZip, writeZip, growthHint, DOS_EPOCH, ZipError, ZipLimitError } from './zip.js';
+import { fileMetadata, stripFile, pictureType } from './image-meta.js';
 
 export { ZipError };
 export class OfficeError extends Error {}
@@ -77,6 +78,25 @@ export const APP_PERSONAL = ['Application', 'AppVersion', 'Company', 'Manager', 
 const utf8 = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8');
 
+// Text back into the encoding `like` has: UTF-16 (LE or BE, with its BOM)
+// stays UTF-16, anything else becomes UTF-8 (with the BOM if it had one).
+function encodeLike(like, text) {
+  const le = like[0] === 0xff && like[1] === 0xfe;
+  if (le || (like[0] === 0xfe && like[1] === 0xff)) {
+    const out = new Uint8Array(2 + text.length * 2);
+    out[0] = like[0];
+    out[1] = like[1];
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      out[2 + 2 * i + (le ? 0 : 1)] = c & 0xff;
+      out[2 + 2 * i + (le ? 1 : 0)] = c >> 8;
+    }
+    return out;
+  }
+  const bom = like[0] === 0xef && like[1] === 0xbb && like[2] === 0xbf;
+  return utf8.encode(bom ? `\ufeff${text}` : text);
+}
+
 function decodeXmlBytes(bytes) {
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2));
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2));
@@ -98,10 +118,17 @@ const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\r/g, '&#13;'
 // XML 1.0 cannot carry most control characters at all.
 const cleanText = (s) => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, '');
 
+// Far beyond the props, relationships and content-types parts parsed into
+// trees here; the walks over a tree are recursive, so depth needs a bound.
+export const XML_MAX_DEPTH = 256;
+export const XML_MAX_ELEMENTS = 1000000;
+
 // Element: { name, attrs: [[name, value]], children: [Element | string], parent }
 export function parseXml(text) {
   const root = { name: '#document', attrs: [], children: [], parent: null };
   let cur = root;
+  let depth = 0;
+  let count = 0;
   let i = 0;
   const n = text.length;
   while (i < n) {
@@ -132,6 +159,7 @@ export function parseXml(text) {
       const name = text.slice(lt + 2, end).trim();
       if (cur === root || cur.name !== name) throw new OfficeError(`XML: unexpected </${name}>`);
       cur = cur.parent;
+      depth--;
       i = end + 1;
     } else {
       const m = /^<([^\s/>]+)/.exec(text.slice(lt, lt + 256));
@@ -151,8 +179,12 @@ export function parseXml(text) {
         }
         el.attrs.push([a[1], unescapeXml(a[3] ?? a[4])]);
       }
+      if (++count > XML_MAX_ELEMENTS) throw new OfficeError(`XML: more than ${XML_MAX_ELEMENTS} elements, far more than an Office metadata part holds.`);
       cur.children.push(el);
-      if (!closed) cur = el;
+      if (!closed) {
+        cur = el;
+        if (++depth > XML_MAX_DEPTH) throw new OfficeError(`XML: elements are nested more than ${XML_MAX_DEPTH} levels deep, far more than an Office metadata part holds.`);
+      }
       i = j;
     }
   }
@@ -352,6 +384,11 @@ function readCustom(root) {
 // ---------------------------------------------------------------- warnings
 
 const uniq = (a) => [...new Set(a.filter((x) => x != null && x !== ''))];
+// push(...list) passes every item as an argument, and a part with 200,000
+// comment authors overflows the stack.
+const pushAll = (to, list) => {
+  for (const x of list) to.push(x);
+};
 
 function xmlParts(pkg, re) {
   return pkg.zip.entries.filter((e) => re.test(e.name) && /\.xml$/i.test(e.name));
@@ -361,6 +398,7 @@ function safeText(pkg, entry, warnings) {
   try {
     return decodeXmlBytes(entry.read());
   } catch (err) {
+    if (err instanceof ZipLimitError) throw err;
     warnings.push({ type: 'unreadable-part', message: `could not read ${entry.name}: ${err.message}`, parts: [entry.name] });
     return '';
   }
@@ -369,13 +407,13 @@ function safeText(pkg, entry, warnings) {
 const attrValues = (text, re) => [...text.matchAll(re)].map((m) => unescapeXml(m[1]));
 
 const TRACK_TAGS = 'ins|del|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|trPrChange|tcPrChange|tblGridChange|numberingChange|cellIns|cellDel|cellMerge|customXmlInsRangeStart|customXmlDelRangeStart|customXmlMoveFromRangeStart|customXmlMoveToRangeStart|moveFromRangeStart|moveToRangeStart';
-const TRACK_RE = new RegExp(`<\\w+:(?:${TRACK_TAGS})\\b[^>]*?\\s\\w+:author\\s*=\\s*"([^"]*)"`, 'g');
+const TRACK_RE = new RegExp(`<\\w+:(?:${TRACK_TAGS})\\b[^<>]*?\\s\\w+:author\\s*=\\s*"([^"]*)"`, 'g');
 // Word's XML parts at any depth (word/glossary/document.xml too), but not
 // the relationship parts.
 const WORD_TEXT_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$/i;
-const COMMENT_AUTHOR_RE = /<\w+:comment\b[^>]*?\s\w+:author\s*=\s*"([^"]*)"/g;
+const COMMENT_AUTHOR_RE = /<\w+:comment\b[^<>]*?\s\w+:author\s*=\s*"([^"]*)"/g;
 
-function findPeople(pkg, kind) {
+function findPeople(pkg, kind, depth = 0) {
   const warnings = [];
   const add = (type, message, parts, names) => {
     if (parts.length) warnings.push({ type, message, parts: uniq(parts), names: uniq(names) });
@@ -389,7 +427,7 @@ function findPeople(pkg, kind) {
       const found = attrValues(safeText(pkg, e, warnings), COMMENT_AUTHOR_RE);
       if (found.length) {
         parts.push(e.name);
-        names.push(...found);
+        pushAll(names, found);
       }
     }
     add('comment-authors', 'Comments name their authors; metaset changes them only when asked to.', parts, names);
@@ -401,7 +439,7 @@ function findPeople(pkg, kind) {
       const found = attrValues(safeText(pkg, e, warnings), TRACK_RE);
       if (found.length) {
         parts.push(e.name);
-        names.push(...found);
+        pushAll(names, found);
       }
     }
     add('tracked-change-authors', 'Tracked changes name their authors; metaset can put another name on them, but it does not accept or reject them.', parts, names);
@@ -419,7 +457,7 @@ function findPeople(pkg, kind) {
       const t = safeText(pkg, e, warnings);
       const found = [...t.matchAll(/<(?:\w+:)?author>([^<]*)<\/(?:\w+:)?author>/g)].map((m) => unescapeXml(m[1]));
       parts.push(e.name);
-      names.push(...found);
+      pushAll(names, found);
     }
     add('comment-authors', 'Cell comments (notes) name their authors; metaset changes them only when asked to.', parts, names);
   }
@@ -428,7 +466,7 @@ function findPeople(pkg, kind) {
     const names = [];
     for (const e of xmlParts(pkg, /^xl\/persons\/[^/]+\.xml$/i)) {
       parts.push(e.name);
-      names.push(...attrValues(safeText(pkg, e, warnings), /\sdisplayName\s*=\s*"([^"]*)"/g));
+      pushAll(names, attrValues(safeText(pkg, e, warnings), /\sdisplayName\s*=\s*"([^"]*)"/g));
     }
     const threaded = xmlParts(pkg, /^xl\/threadedComments\//i).map((e) => e.name);
     add('people', 'The workbook lists the people in threaded comments (xl/persons).', [...parts, ...threaded], names);
@@ -438,7 +476,7 @@ function findPeople(pkg, kind) {
     const names = [];
     for (const e of xmlParts(pkg, /^xl\/revisions\//i)) {
       parts.push(e.name);
-      names.push(...attrValues(safeText(pkg, e, warnings), /\s(?:userName|name)\s*=\s*"([^"]*)"/g));
+      pushAll(names, attrValues(safeText(pkg, e, warnings), /\s(?:userName|name)\s*=\s*"([^"]*)"/g));
     }
     add('tracked-change-authors', 'Shared-workbook revision history names the people who made changes.', parts, names);
   }
@@ -449,15 +487,14 @@ function findPeople(pkg, kind) {
     const names = [];
     for (const e of xmlParts(pkg, /^ppt\/(commentAuthors|authors)\.xml$/i)) {
       parts.push(e.name);
-      names.push(...attrValues(safeText(pkg, e, warnings), /<\w+:(?:cmAuthor|author)\b[^>]*?\sname\s*=\s*"([^"]*)"/g));
+      pushAll(names, attrValues(safeText(pkg, e, warnings), /<\w+:(?:cmAuthor|author)\b[^<>]*?\sname\s*=\s*"([^"]*)"/g));
     }
     const comments = xmlParts(pkg, /^ppt\/comments\//i).map((e) => e.name);
     add('comment-authors', 'Slide comments name their authors; metaset changes them only when asked to.', [...parts, ...comments], names);
   }
 
   // Anything
-  const embedded = pkg.zip.entries.filter((e) => /^(word|xl|ppt)\/embeddings\//i.test(e.name)).map((e) => e.name);
-  if (embedded.length) warnings.push({ type: 'embedded-files', message: 'Embedded files carry their own metadata, which metaset does not change.', parts: embedded, names: [] });
+  pushAll(warnings, embeddedWarnings(pkg, depth, warnings));
   const thumbs = pkg.zip.entries.filter((e) => /^docProps\/thumbnail\./i.test(e.name)).map((e) => e.name);
   if (thumbs.length) warnings.push({ type: 'thumbnail', message: 'The package has a thumbnail picture of the first page.', parts: thumbs, names: [] });
   const customXml = pkg.zip.entries.filter((e) => /^customXml\/item\d*\.xml$/i.test(e.name)).map((e) => e.name);
@@ -466,13 +503,194 @@ function findPeople(pkg, kind) {
   return warnings;
 }
 
+// ---------------------------------------------------------------- embedded documents, local links
+
+// Documents inside documents (the spreadsheet behind a chart, an embedded
+// slide deck) are cleaned two levels deep: the outer file's embeddings and
+// theirs. Deeper ones are copied as they are and reported.
+export const EMBED_DEPTH = 2;
+const EMBED_PARTS = /^(?:word|xl|ppt)\/embeddings\//i;
+const RELS_PARTS = /(?:^|\/)_rels\/[^/]*\.rels$/i;
+const relationshipRe = () => tagRe('Relationship'); // tagRe is defined further down
+const isOle = (d) => d.length >= 8 && d[0] === 0xd0 && d[1] === 0xcf && d[2] === 0x11 && d[3] === 0xe0;
+const isZipData = (d) => d.length >= 4 && d[0] === 0x50 && d[1] === 0x4b;
+const filled = (v) => v != null && v !== '';
+
+// Anything in docProps that can name a person, a company or a date.
+const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some((k) => filled(m.app[k])) || Object.keys(m.custom).length > 0;
+
+// Does an embedded package (its readOfficeMetadata result) need rewriting?
+function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail }) {
+  return hasProps(m) || m.warnings.some((w) => w.type === 'embedded-documents'
+    || (w.type === 'image-camera-data' && !keepImageMeta)
+    || (w.type === 'local-file-links' && shorten)
+    || (w.type === 'thumbnail' && removeThumbnail));
+}
+
+// An external relationship target that is a path on the author's computer
+// or network: file: URLs, drive letters, \\server\share, /Users/..., ~/...
+const LOCAL_TARGET = /^(?:file:|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var)\/|~[\\/])/i;
+const isLocalTarget = (t) => LOCAL_TARGET.test(t) || (!/^[a-z][a-z0-9+.-]*:/i.test(t) && /(?:^|[\\/])(?:Users|Documents and Settings)[\\/]/i.test(t));
+
+// For the note: the path as a person would write it.
+function showTarget(t) {
+  let s = t;
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    // keep as is
+  }
+  return s.replace(/^file:\/\/\/(?=[A-Za-z]:)/i, '').replace(/^file:\/\/\//i, '/').replace(/^file:\/\//i, '\\\\').replace(/^file:/i, '');
+}
+
+// The file name alone (and any #fragment): Word and Excel look for it next to
+// the document, as for any relative link.
+function shortTarget(t) {
+  const hash = t.indexOf('#');
+  const path = hash >= 0 ? t.slice(0, hash) : t;
+  const base = path.split(/[\\/]/).filter(Boolean).pop() ?? '';
+  return `${base && !base.includes(':') ? base : '.'}${hash >= 0 ? t.slice(hash) : ''}`;
+}
+
+const relAttrs = (tag) => {
+  const out = {};
+  for (const m of tag.matchAll(ATTR_RE)) out[m[3]] = unescapeXml(m[5] ?? m[6]);
+  return out;
+};
+
+// [{ part, target }] for the local external links in the package's rels parts.
+function localLinks(pkg, warnings) {
+  const out = [];
+  for (const e of pkg.zip.entries) {
+    if (!RELS_PARTS.test(e.name)) continue;
+    for (const tag of safeText(pkg, e, warnings).match(relationshipRe()) ?? []) {
+      const a = relAttrs(tag);
+      if (a.TargetMode === 'External' && a.Target && isLocalTarget(a.Target)) out.push({ part: e.name, target: a.Target });
+    }
+  }
+  return out;
+}
+
+function embeddedWarnings(pkg, depth, warnings) {
+  const out = [];
+  const docs = [];
+  const names = [];
+  const others = [];
+  const links = localLinks(pkg, warnings).map((l) => ({ ...l, shown: showTarget(l.target) }));
+  let ole = 0;
+  for (const e of pkg.zip.entries) {
+    if (!EMBED_PARTS.test(e.name)) continue;
+    // The first bytes say what it is; only Office packages are unpacked whole.
+    const head = e.head(8);
+    if (isOle(head)) {
+      ole++;
+      others.push(e.name);
+      continue;
+    }
+    let m = null;
+    if (isZipData(head) && depth < EMBED_DEPTH) {
+      try {
+        m = readOfficeMetadata(e.read(), { depth: depth + 1 });
+      } catch (err) {
+        if (err instanceof ZipLimitError) throw err;
+        m = null; // not an Office package
+      }
+    }
+    if (!m) {
+      others.push(e.name);
+      continue;
+    }
+    const w = Object.fromEntries(m.warnings.map((x) => [x.type, x]));
+    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data']) {
+      docs.push(e.name);
+      names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []));
+    }
+    for (const p of w['embedded-files']?.parts ?? []) others.push(`${e.name} > ${p}`);
+    ole += w['embedded-files']?.ole ?? 0;
+    for (const l of w['local-file-links']?.links ?? []) links.push({ ...l, part: `${e.name} > ${l.part}` });
+  }
+  if (docs.length) {
+    out.push({
+      type: 'embedded-documents',
+      message: `${docs.length === 1 ? '1 embedded document keeps its' : `${docs.length} embedded documents keep their`} own author, company and dates (the spreadsheet behind a chart, for example); metaset leaves ${docs.length === 1 ? 'it' : 'them'} out of the new copy.`,
+      parts: docs,
+      names: uniq(names),
+      count: docs.length,
+      dropped: true,
+    });
+  }
+  if (others.length) {
+    out.push({
+      type: 'embedded-files',
+      message: `Embedded files carry their own metadata, which metaset does not change.${ole ? ` ${ole === 1 ? '1 is an OLE object' : `${ole} are OLE objects`} (.bin), which can name the original author.` : ''}`,
+      parts: others,
+      names: [],
+      ole,
+    });
+  }
+  if (links.length) {
+    const targets = uniq(links.map((l) => l.shown)).sort();
+    out.push({
+      type: 'local-file-links',
+      message: `${links.length === 1 ? '1 link points' : `${links.length} links point`} to files on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${links.length === 1 ? 'it' : 'them'} to the file name.`,
+      parts: uniq(links.map((l) => l.part)),
+      names: [],
+      count: links.length,
+      targets,
+      links,
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- pictures
+
+// Pictures in the document (JPEG, PNG, JPEG 2000 by their bytes, whatever the
+// name): word/media, xl/media, ppt/media, theme/media in .thmx, and deeper ones.
+const MEDIA_PARTS = /(?:^|\/)media\/[^/]+$/i;
+
+// Is a media part a picture? Its first bytes say so, without unpacking a
+// video or sound file (which can be larger than the read limits allow).
+const isPicture = (e) => pictureType(e.head(8)) !== null;
+
+// EXIF, XMP, Photoshop data, comments and PNG text inside media parts.
+function mediaWarnings(pkg) {
+  const parts = [];
+  const kinds = new Set();
+  for (const e of pkg.zip.entries) {
+    if (!MEDIA_PARTS.test(e.name) || !isPicture(e)) continue;
+    let found;
+    try {
+      found = fileMetadata(e.read());
+    } catch (err) {
+      if (err instanceof ZipLimitError) throw err;
+      continue; // unreadable: the writer copies it as it is
+    }
+    if (!found.length) continue;
+    parts.push(e.name);
+    for (const k of found) kinds.add(k);
+  }
+  if (!parts.length) return [];
+  const list = [...kinds].sort();
+  return [{
+    type: 'image-camera-data',
+    message: `${parts.length === 1 ? '1 picture carries' : `${parts.length} pictures carry`} camera or editing data inside the picture file (${list.join(', ')}); metaset leaves it out of the new copy.`,
+    parts: uniq(parts),
+    names: [],
+    count: parts.length,
+    kinds: list,
+    dropped: true,
+  }];
+}
+
 // ---------------------------------------------------------------- public: read
 
 /**
  * Read the metadata of a DOCX/XLSX/PPTX (and their template/macro variants).
  * Returns { kind, core, app, custom, hasCore, hasApp, hasCustom, parts, warnings }.
+ * (depth: internal, how deep this package is embedded in another.)
  */
-export function readOfficeMetadata(bytes) {
+export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   const pkg = openPackage(bytes);
   const { rels } = packageRels(pkg);
   const corePart = findPropsPart(pkg, rels, 'core');
@@ -489,11 +707,12 @@ export function readOfficeMetadata(bytes) {
     }
   };
   const { core, raw, warnings: coreWarnings } = readCore(load(corePart));
-  warnings.push(...coreWarnings);
+  pushAll(warnings, coreWarnings);
   const app = readApp(load(appPart));
   const custom = readCustom(load(customPart));
   const kind = detectKind(pkg);
-  warnings.push(...findPeople(pkg, kind));
+  pushAll(warnings, findPeople(pkg, kind, depth));
+  pushAll(warnings, mediaWarnings(pkg));
   return {
     kind,
     core,
@@ -512,7 +731,7 @@ export function readOfficeMetadata(bytes) {
 
 // Start tags named one of `names` (any prefix); a '>' inside a quoted
 // attribute value does not end the tag.
-const tagRe = (names) => new RegExp(`<(?:[\\w.-]+:)?(?:${names})(?=[\\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>`, 'g');
+const tagRe = (names) => new RegExp(`<(?:[\\w.-]+:)?(?:${names})(?=[\\s/>])(?:[^<>"']|"[^<"]*"|'[^<']*')*>`, 'g');
 const ATTR_RE = /(\s)((?:[\w.-]+:)?([\w.-]+))(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
 
 // The attributes of a start tag, edited: fn(localName, value) returns the new
@@ -564,7 +783,7 @@ function renamePeople(pkg, edit, { commentName, trackName, kind }) {
         olds.push(old);
         return `${a}${escText(rename(old, commentName))}${b}`;
       });
-      return t.replace(/(<(?:[\w.-]+:)?t(?:\s[^>]*)?>)([^<]*)(<\/(?:[\w.-]+:)?t>)/g, (m, a, v, b) => {
+      return t.replace(/(<(?:[\w.-]+:)?t(?:\s[^<>]*)?>)([^<]*)(<\/(?:[\w.-]+:)?t>)/g, (m, a, v, b) => {
         const s = unescapeXml(v);
         return olds.some((o) => s === `${o}:`) ? `${a}${escText(`${commentName}:`)}${b}` : m;
       });
@@ -594,7 +813,7 @@ function renamePeople(pkg, edit, { commentName, trackName, kind }) {
   if (renamed.size) {
     edit(/^word\/people\.xml$/i, (t) => {
       const seen = new Set();
-      return t.replace(/<((?:[\w.-]+:)?)person(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*?)(\/>|>([\s\S]*?)<\/\1person>)/g, (m, prefix, attrs) => {
+      return t.replace(/<((?:[\w.-]+:)?)person(?=[\s/>])((?:[^<>"']|"[^<"]*"|'[^<']*')*?)(\/>|>((?:[^<]|<(?!\/?\1person[\s/>]))*?)<\/\1person>)/g, (m, prefix, attrs) => {
         const author = /\s(?:[\w.-]+:)?author\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
         const old = author ? unescapeXml(author[1] ?? author[2]) : null;
         if (old == null || !renamed.has(old)) {
@@ -667,7 +886,11 @@ function newAppRoot() {
   return el('Properties', [['xmlns', NS.ep], ['xmlns:vt', NS.vt]], []);
 }
 
-function editApp(root, changes, removeAll) {
+// order: the app's own order of app.xml fields (Excel's, for the Excel
+// preset). A new field then goes before the first field that comes after it
+// in that order, and a field not in the list just before AppVersion.
+// Without an order a new field goes at the end.
+function editApp(root, changes, removeAll, order = null) {
   const prefix = prefixOf(root.name);
   const q = (n) => (prefix ? `${prefix}:${n}` : n);
   const find = (key) => elements(root).filter((c) => localName(c.name) === key && [NS.ep, NS.epStrict].includes(nsOf(c)));
@@ -690,7 +913,12 @@ function editApp(root, changes, removeAll) {
     const at = existing.length ? root.children.indexOf(existing[0]) : -1;
     drop(key);
     if (at >= 0) root.children.splice(Math.min(at, root.children.length), 0, node);
-    else root.children.push(node);
+    else if (order) {
+      const rank = (name) => (order.includes(name) ? order.indexOf(name) : order.indexOf('AppVersion') - 0.5);
+      const next = root.children.find((c) => typeof c === 'object' && rank(localName(c.name)) > rank(key));
+      if (next) root.children.splice(root.children.indexOf(next), 0, node);
+      else root.children.push(node);
+    } else root.children.push(node);
   }
   // No leftover whitespace-only text between elements.
   root.children = root.children.filter((c) => typeof c === 'object' || c.trim());
@@ -728,7 +956,7 @@ function editCustom(root, changes) {
       p.children = [el(t, [], [typeName === 'filetime' && keepType ? (toW3cdtf(text) ?? text) : text], p)];
     } else {
       const pids = props().map((p) => parseInt(attr(p, 'pid'), 10)).filter((x) => x >= 2);
-      const pid = String(pids.length ? Math.max(...pids) + 1 : 2);
+      const pid = String(pids.reduce((m, x) => Math.max(m, x + 1), 2));
       const q = rootPrefix ? `${rootPrefix}:property` : 'property';
       const p = el(q, [['fmtid', FMTID], ['pid', pid], ['name', cleanText(name)]], [], root);
       p.children = [el(`${vtPrefix}:lpwstr`, [], [text], p)];
@@ -758,6 +986,10 @@ function nextRelId(rels) {
  *   removeAll,   // start core, app personal fields and custom.xml empty
  *   dates,       // 'minute': created and modified with the seconds set to 00, as Word
  *                // writes them; both are rewritten in that style even if unchanged
+ *   zip,         // the zip headers of the parts this rewrites, as Office writes them:
+ *                // { versionMadeBy, flags, dosEpoch, growthHint: { partName: padding } }
+ *                // (dosEpoch: the time 1980-01-01 00:00; always deflated)
+ *   appOrder,    // the app's order of app.xml fields, for fields added to app.xml
  *
  *   // Opt-in fixes for what readOfficeMetadata().warnings reports (off by default):
  *   commentAuthors,       // a name: put on every comment (Word w:author and w:initials,
@@ -767,6 +999,19 @@ function nextRelId(rels) {
  *   trackedChangeAuthors, // a name: put on Word's tracked changes (w:ins, w:del, ...).
  *                         // They stay tracked: nothing is accepted or rejected.
  *   removeThumbnail,      // drop docProps/thumbnail.* with its relationship and content type
+ *
+ *   keepEmbeddedMeta,     // keep the docProps of embedded Office documents (word/embeddings,
+ *                         // xl/embeddings, ppt/embeddings). By default each embedded
+ *                         // package that has any is saved as with removeAll: no author,
+ *                         // company, dates or custom properties, whatever the outer
+ *                         // save sets (so no old name survives). Two levels deep
+ *                         // (EMBED_DEPTH); OLE objects (.bin) are copied as they are.
+ *   shortenLocalLinks,    // external links (rels TargetMode="External") to local paths
+ *                         // (file:, C:\, \\server, /Users/...) become the file name
+ *                         // alone; default: on with removeAll, off otherwise
+ *   keepImageMeta,        // keep EXIF, XMP, Photoshop data and comments in JPEG media
+ *                         // parts and text and EXIF chunks in PNG ones (by default
+ *                         // they are taken out, as in PDF images; the picture is the same)
  * }
  * Only the parts these change are rewritten; every other part is copied byte for byte.
  */
@@ -875,7 +1120,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       }
     }
     const existed = !!parts.app.name;
-    root = editApp(root ?? newAppRoot(), changes.app, removeAll);
+    root = editApp(root ?? newAppRoot(), changes.app, removeAll, options.appOrder ?? null);
     const name = parts.app.name ?? DEFAULT_PART.app;
     if (existed || elements(root).length) {
       replaced.set(name.toLowerCase(), toXmlBytes(root));
@@ -953,11 +1198,77 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
+  // Camera data inside pictures: only pictures that carry some are rewritten.
+  if (!options.keepImageMeta) {
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!MEDIA_PARTS.test(e.name) || removed.has(key) || replaced.has(key) || !isPicture(e)) continue;
+      let out = null;
+      try {
+        out = stripFile(e.read());
+      } catch (err) {
+        if (err instanceof ZipLimitError) throw err;
+        out = null; // unreadable: copied as it is
+      }
+      if (out) replaced.set(key, out);
+    }
+  }
+
   if (relsChanged) replaced.set('_rels/.rels', toXmlBytes(relsTree));
   if (ctChanged) replaced.set('[content_types].xml', toXmlBytes(ctRoot));
   if (relsChanged && !relsRoot) added.push('_rels/.rels');
 
+  // Embedded Office documents: cleaned as with removeAll, when they carry anything.
+  const depth = options.depth ?? 0; // internal: how deep this package is embedded
+  const shorten = options.shortenLocalLinks ?? removeAll;
+  if (!options.keepEmbeddedMeta && depth < EMBED_DEPTH) {
+    const innerZip = options.zip ? { ...options.zip, growthHint: undefined } : undefined;
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!EMBED_PARTS.test(e.name) || removed.has(key) || replaced.has(key) || !isZipData(e.head(4))) continue;
+      try {
+        const d = e.read();
+        const m = readOfficeMetadata(d, { depth: depth + 1 });
+        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail })) continue;
+        replaced.set(key, writeOfficeMetadata(d, {}, {
+          removeAll: true, keepImageMeta: options.keepImageMeta, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
+        }));
+      } catch (err) {
+        if (err instanceof ZipLimitError) throw err;
+        // not an Office package, or broken: copied as it is
+      }
+    }
+  }
+
+  // Local links: only the Target values change, the rest of each rels part stays.
+  if (shorten) {
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!RELS_PARTS.test(e.name) || removed.has(key)) continue;
+      const src = replaced.get(key) ?? e.read();
+      const before = decodeXmlBytes(src);
+      const after = before.replace(relationshipRe(), (tag) => {
+        const a = relAttrs(tag);
+        if (a.TargetMode !== 'External' || !a.Target || !isLocalTarget(a.Target)) return tag;
+        return editTagAttrs(tag, (k, v) => (k === 'Target' ? shortTarget(v) : undefined));
+      });
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+  }
+
   // Assemble: [Content_Types].xml first, then the original order, new parts last.
+  // With options.zip every rewritten part gets the headers Office writes.
+  const zip = options.zip;
+  const hints = new Map(Object.entries(zip?.growthHint ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+  const written = (name, data, time, date) => {
+    if (!zip) return { name, data, time, date };
+    const pad = hints.get(name.toLowerCase());
+    return {
+      name, data, method: 8, versionMadeBy: zip.versionMadeBy, flags: zip.flags,
+      ...(zip.dosEpoch ? DOS_EPOCH : { time, date }),
+      ...(pad ? { localExtra: growthHint(pad) } : {}),
+    };
+  };
   const items = [];
   const seen = new Set();
   const emit = (e) => {
@@ -966,7 +1277,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     if (replaced.has(key)) {
       if (seen.has(key)) return; // duplicate names: only one survives, rewritten
       seen.add(key);
-      items.push({ name: e.name, data: replaced.get(key), time: e.time, date: e.date });
+      items.push(written(e.name, replaced.get(key), e.time, e.date));
       return;
     }
     items.push({ entry: e });
@@ -978,7 +1289,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     const key = name.toLowerCase();
     if (seen.has(key) || pkg.get(name)) continue;
     seen.add(key);
-    items.push({ name, data: replaced.get(key) });
+    items.push(written(name, replaced.get(key)));
   }
   return writeZip(items, pkg.bytes);
 }

@@ -4,10 +4,12 @@
 //
 //   textForms(value)                 -> every byte form a string can take
 //   haystacks(bytes)                 -> the file and its decompressed parts, as binary strings
+//   eachHaystack(bytes)              -> the same, one at a time (what the searches use)
 //   findValue(bytes, value, hay?)    -> the forms that were found ([] when none)
-//   checkGone(bytes, values)         -> [{ value, found: [forms] }]
+//   checkGone(bytes, values, limits?, report?) -> [{ value, found: [forms] }];
+//                                       report.partial: parts searched only at their start
 
-import { inflate } from './inflate.js';
+import { inflate, InflateLimitError, sizeText } from './inflate.js';
 
 // Bytes as a binary string (one char per byte), in chunks so large files
 // don't overflow the argument limit of String.fromCharCode.
@@ -55,9 +57,64 @@ export function textForms(value) {
   return [...out].filter((s) => s.length >= 3);
 }
 
+// How much the search will unpack: per stream or part, and for the whole
+// file. A real file stays far below both; a crafted one (many small streams
+// that each unpack to hundreds of MB) would otherwise fill the tab's memory
+// and keep it busy for minutes. The total grows with the file: 128 times its
+// size, at least 128 MB and at most 1 GB. Real files unpack to up to ~64
+// times their size (flat screenshots and icons); a 7 MB manual with
+// screenshots unpacks to 34 times, past the old 32.
+// A part that unpacks to more than maxPart (a long video, say) is searched
+// in its first headSize bytes only, and named in report.partial, so one big
+// part does not stop the whole search. Metadata in pictures, sound and video
+// files sits at their start; in Office parts it is the XML, which is small.
+export const VERIFY_LIMITS = {
+  maxPart: 256 * 1024 * 1024, maxTotal: 1024 * 1024 * 1024, minTotal: 128 * 1024 * 1024, perByte: 128, headSize: 1024 * 1024,
+};
+const totalFor = (fileSize, l) => Math.min(l.maxTotal, Math.max(l.minTotal, l.perByte * fileSize));
+
+export class VerifyLimitError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'VerifyLimitError';
+  }
+}
+
+function unpacker(fileSize, limits, report) {
+  const l = { ...VERIFY_LIMITS, ...limits };
+  const { maxPart, headSize } = l;
+  const maxTotal = totalFor(fileSize, l);
+  let left = maxTotal;
+  const tooMuch = () => new VerifyLimitError(`The saved file unpacks to more than ${sizeText(maxTotal)}, too much to search in the browser.`);
+  // The first headSize bytes of a part too big to search whole.
+  const head = (data, label) => {
+    if (left < headSize) throw tooMuch();
+    // A stored deflate block writes up to 65535 bytes at once.
+    const out = inflate(data, { max: headSize + 65535, partial: true }).subarray(0, headSize);
+    left -= out.length;
+    (report.partial ??= []).push(label);
+    return out;
+  };
+  return (data, declared, label) => {
+    if (declared != null && declared > maxPart) return head(data, label);
+    const max = Math.min(maxPart, declared ?? Infinity, left);
+    let out;
+    try {
+      out = inflate(data, { max, size: declared ?? 0 });
+    } catch (err) {
+      if (!(err instanceof InflateLimitError)) throw err;
+      if (max === left) throw tooMuch();
+      if (max === maxPart) return head(data, label);
+      throw err; // more than a zip entry declares: a damaged entry
+    }
+    left -= out.length;
+    return out;
+  };
+}
+
 // The data of every stream in a PDF, inflated where it is Flate data.
-export function pdfStreams(bytes, src = binary(bytes)) {
-  const out = [];
+export function* eachPdfStream(bytes, src = binary(bytes), limits = {}, report = {}) {
+  const unpack = unpacker(bytes.length, limits, report);
   const re = /stream\r?\n/g;
   let m;
   while ((m = re.exec(src))) {
@@ -65,20 +122,24 @@ export function pdfStreams(bytes, src = binary(bytes)) {
     const start = m.index + m[0].length;
     const end = src.indexOf('endstream', start);
     if (end < 0) break;
+    let data = null;
     try {
-      out.push(binary(inflate(bytes.subarray(start, end))));
-    } catch {
+      data = unpack(bytes.subarray(start, end), undefined, `the stream at byte ${start}`);
+    } catch (err) {
+      if (err instanceof VerifyLimitError) throw err;
       // not Flate data
     }
+    if (data) yield binary(data);
     re.lastIndex = end + 9;
   }
-  return out;
 }
+
+export const pdfStreams = (bytes, src, limits) => [...eachPdfStream(bytes, src, limits)];
 
 // The content of every entry in a zip file, read from the central
 // directory; deflated entries are inflated.
-export function zipEntries(bytes) {
-  const out = [];
+export function* eachZipEntry(bytes, limits = {}, report = {}) {
+  const unpack = unpacker(bytes.length, limits, report);
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let eocd = -1;
   for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 22 - 0xffff); i--) {
@@ -87,47 +148,71 @@ export function zipEntries(bytes) {
       break;
     }
   }
-  if (eocd < 0) return out;
+  if (eocd < 0) return;
   const count = v.getUint16(eocd + 10, true);
   let p = v.getUint32(eocd + 16, true);
   for (let n = 0; n < count && p + 46 <= bytes.length; n++) {
     if (v.getUint32(p, true) !== 0x02014b50) break;
     const method = v.getUint16(p + 10, true);
     const size = v.getUint32(p + 20, true);
+    const usize = v.getUint32(p + 24, true);
     const nameLen = v.getUint16(p + 28, true);
     const extraLen = v.getUint16(p + 30, true);
     const commentLen = v.getUint16(p + 32, true);
+    const name = new TextDecoder().decode(bytes.subarray(p + 46, p + 46 + nameLen));
     const local = v.getUint32(p + 42, true);
     p += 46 + nameLen + extraLen + commentLen;
     if (local + 30 > bytes.length || v.getUint32(local, true) !== 0x04034b50) continue;
     const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
     const data = bytes.subarray(start, Math.min(bytes.length, start + size));
+    let out = null;
     try {
-      out.push(binary(method === 8 ? inflate(data) : data));
-    } catch {
+      // A ZIP64 entry declares 0xFFFFFFFF here: no bound but the limits.
+      out = method === 8 ? unpack(data, usize === 0xffffffff ? undefined : usize, name) : data;
+    } catch (err) {
+      if (err instanceof VerifyLimitError) throw err;
       // damaged entry
     }
+    if (out) yield binary(out);
   }
-  return out;
 }
+
+export const zipEntries = (bytes, limits) => [...eachZipEntry(bytes, limits)];
 
 const isZip = (b) => b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
 
-// The file itself plus everything decompressed from it.
-export function haystacks(bytes) {
+// The file itself plus everything decompressed from it, one at a time, so
+// only one unpacked part is in memory at once.
+// report.partial: the parts searched only at their start (see VERIFY_LIMITS).
+export function* eachHaystack(bytes, limits = {}, report = {}) {
   if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
   const src = binary(bytes);
-  return [src, ...(isZip(bytes) ? zipEntries(bytes) : pdfStreams(bytes, src))];
+  yield src;
+  yield* isZip(bytes) ? eachZipEntry(bytes, limits, report) : eachPdfStream(bytes, src, limits, report);
 }
 
-export function findValue(bytes, value, hay = haystacks(bytes)) {
-  const hits = [];
-  for (const f of textForms(value)) if (hay.some((h) => h.includes(f))) hits.push(f);
-  return hits;
+export const haystacks = (bytes, limits) => [...eachHaystack(bytes, limits)];
+
+export function findValue(bytes, value, hay = eachHaystack(bytes)) {
+  const forms = textForms(value);
+  const hits = new Set();
+  for (const h of hay) {
+    for (const f of forms) if (!hits.has(f) && h.includes(f)) hits.add(f);
+    if (hits.size === forms.length) break;
+  }
+  return forms.filter((f) => hits.has(f));
 }
 
 // For each old value: where it was found (an empty list means nowhere).
-export function checkGone(bytes, values) {
-  const hay = haystacks(bytes);
-  return values.map((value) => ({ value, found: findValue(bytes, value, hay) }));
+// Throws VerifyLimitError when the file unpacks to more than the limits.
+// report.partial lists the parts that were searched only at their start.
+export function checkGone(bytes, values, limits = {}, report = {}) {
+  const forms = values.map((value) => textForms(value));
+  const hits = values.map(() => new Set());
+  for (const h of eachHaystack(bytes, limits, report)) {
+    forms.forEach((fs, i) => {
+      for (const f of fs) if (!hits[i].has(f) && h.includes(f)) hits[i].add(f);
+    });
+  }
+  return values.map((value, i) => ({ value, found: forms[i].filter((f) => hits[i].has(f)) }));
 }

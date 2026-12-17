@@ -27,9 +27,15 @@ Most documents carry details that never show on the page. A PDF exported from Wo
 
 ## How it works
 
-- **Full rewrite.** Every save writes the whole file again instead of appending an update. For PDFs the new file holds only the objects the document still uses, so earlier revisions, the old Info dictionary and the old XMP packet are left out. For Office files only the metadata parts change, and every other part is copied byte for byte.
+- **Full rewrite.** Every save writes the whole file again instead of appending an update. For PDFs the new file holds only the objects the document still uses, so earlier revisions, the old Info dictionary and the old XMP packet are left out. For Office files only the metadata parts change, plus any picture that carries camera or editing data (EXIF, XMP, Photoshop data or comments in a JPEG, text chunks in a PNG), which is saved without it. Office documents embedded in the file (the spreadsheet behind a chart, for example) lose their own author, company, dates and custom properties, two levels deep; OLE objects (`.bin`) are left as they are and reported. Remove everything also shortens links to files on the author's computer (`file:`, `C:\`, `\\server`, `/Users/...`) to the file name. Every other part is copied byte for byte.
 - **Read-back check.** After saving, metaset opens the new copy, shows its metadata, and searches every byte for each old value, including inside compressed streams and zip entries. Values that only an earlier PDF revision held are part of that search.
 - **Presets from real files.** The app presets use the exact strings that apps write, taken from real files and from the apps' source code. A preset also sets file-level details where they matter, such as the PDF version in the header, whether there is an XMP packet, and how dates are written. For Word, Excel and PowerPoint files it sets the app name and version the app stores, and writes the dates as that app does: Word, for example, stores them in UTC with the seconds set to 00. A line under the preset says what the new copy will share with a real file from that app.
+
+## How close the presets get
+
+The Pages and Mac Print presets write the whole PDF the way macOS's Quartz does, not only its metadata. That covers the spacing in dictionaries and where long lines wrap, the object numbers and the order objects are written in, the key order, and the format of the trailer, ID and cross-reference table. Since macOS 26.4 Quartz writes the Info keys in a different order, and the preset follows the macOS version you pick. This was checked against 238 Quartz PDFs that ship with macOS. Some differences remain: Quartz leaves gaps in its object numbers that metaset does not reproduce, objects only Quartz adds (such as colour profiles) are not added, and fonts are copied from your file as they are.
+
+The Word, Excel and PowerPoint presets give the parts metaset rewrites the same zip headers Office writes. Excel's extra padding fields and its order of fields in `docProps/app.xml` are copied too. The evidence comes from Office files inside the installed Excel and PowerPoint apps. No file saved by Word was available, so Word's headers are inferred from the other two. The compressed bytes still differ, because metaset's compressor is not Office's.
 
 ## Privacy
 
@@ -43,7 +49,7 @@ npm test
 
 The tests build their own small PDFs and Office files, rewrite them, and check that the old values are gone from every byte, including inside compressed streams. They also check that Info and XMP agree, and that pdf.js (vendored in `vendor/pdfjs`) still opens each file with the same pages and text. If a few PDFs that ship with macOS are present, the tests rewrite those as well.
 
-The sample files in `examples/` (a PDF CV and a Word cover letter with a comment in it) are made with `npm run sample`. Their names and dates are made up, and tests check that the committed files match what the script writes.
+The sample files in `examples/` are made with `npm run sample`. The PDF CV has a profile photo with camera data in it and a chart that keeps the details of the PDF it came from, the way pdfTeX includes a figure. The Word cover letter has the same photo, a comment, and a link to a file on the author's own computer. The names, dates, camera, GPS position and paths are all made up, and tests check that the committed files match what the script writes.
 
 ## PDF core API
 
@@ -63,7 +69,7 @@ const bare = writeMetadata(bytes, { removeAll: true });
 
 When you pass a string, the key is set. When you pass `null` or `''`, the key is removed. Keys you leave out stay as they are. Dates can be a `Date`, an ISO 8601 string or a PDF date string.
 
-Every save writes the whole file again; nothing is appended as an incremental update. The new file has one cross-reference table and only the objects the document still uses. Earlier revisions, the old Info dictionary and the old XMP packet are left out, and so are XMP packets on pages and images and app private data (`/PieceInfo`, `/LastModified`). Objects stored inside object streams are written out as plain objects. A new XMP packet is built to match the Info dictionary, and the document gets a new `/ID`.
+Every save writes the whole file again; nothing is appended as an incremental update. The new file has one cross-reference table and only the objects the document still uses. Earlier revisions, the old Info dictionary and the old XMP packet are left out, and so are XMP packets on pages and images and app private data (`/PieceInfo`, `/LastModified`). Inside JPEG images the EXIF, XMP and Photoshop segments, comments and appended pictures are taken out (JFIF, ICC colour profiles and the Adobe segment stay, so the picture is the same), and so are the XML and UUID boxes of JPEG 2000 images and the file links of placed images and forms (`/OPI`, `/Ref`, `/ID`). The Info and file name that pdfTeX and LuaTeX copy from an included PDF figure (`/PTEX.InfoDict`, `/PTEX.FileName`) are left out too. Objects stored inside object streams are written out as plain objects. A new XMP packet is built to match the Info dictionary, and the document gets a new `/ID`.
 
 metaset refuses to rewrite encrypted files. Signed files can still be saved, but `readMetadata` reports `signed: true` because saving breaks the signature.
 

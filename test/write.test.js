@@ -7,7 +7,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { readMetadata, writeMetadata, EncryptedPDFError } from '../src/pdf.js';
 import { FIXTURES, encryptedPdf, signedPdf } from './fixtures.js';
-import { assertAbsent, findValue, pdfjsRead } from './helpers.js';
+import { assertAbsent, findValue, pdfjsRead, makePdf, pages } from './helpers.js';
 
 const latin1 = (b) => Buffer.from(b).toString('latin1');
 
@@ -194,6 +194,44 @@ describe('options and edge cases', () => {
     assertAbsent(out, ['Xmp Only Person', 'Page Level Person', 'Hidden History Editor', '11111111-2222-3333-4444-555555555555']);
   });
 
+  test('a figure pdfTeX or LuaTeX embedded keeps none of its own Info (PTEX.InfoDict, PTEX.FileName)', async () => {
+    // pdfTeX and LuaTeX copy an included PDF figure's Info dictionary and its
+    // file name onto the Form XObject that draws it.
+    const content = 'q /Fm1 Do Q BT /F1 12 Tf 72 700 Td (Figure page) Tj ET';
+    const form = 'q 0 0 1 rg 0 0 50 50 re f Q';
+    const objects = [
+      [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+      [2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>'],
+      [3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Fm1 5 0 R >> /Font << /F1 7 0 R >> >> >>'],
+      [4, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`],
+      [5, `<< /Type /XObject /Subtype /Form /BBox [0 0 50 50] /PTEX.FileName (/home/jroe/thesis/figures/plot-draft.pdf) /PTEX.PageNumber 1 /PTEX.InfoDict 6 0 R /Length ${form.length} >>\nstream\n${form}\nendstream`],
+      [6, '<< /Producer (pdfTeX-1.40.25) /Author (Jane Figureauthor) /CreationDate (D:20230101120000Z) >>'],
+      [7, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'],
+      [8, '<< /Title (Thesis) /Author (Jane Figureauthor) >>'],
+    ];
+    let src = '%PDF-1.5\n';
+    const offs = [];
+    for (const [n, body] of objects) {
+      offs.push(src.length);
+      src += `${n} 0 obj\n${body}\nendobj\n`;
+    }
+    const xrefAt = src.length;
+    src += `xref\n0 9\n0000000000 65535 f \n${offs.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+    src += `trailer\n<< /Size 9 /Root 1 0 R /Info 8 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+    const input = Buffer.from(src, 'latin1');
+    const meta = readMetadata(input);
+    assert.equal(meta.info.Author, 'Jane Figureauthor');
+    assert.equal(meta.repaired, false);
+
+    for (const out of [writeMetadata(input, { removeAll: true }), writeMetadata(input, { info: { Author: 'New Person' } })]) {
+      assertAbsent(out, ['Jane Figureauthor', 'pdfTeX-1.40.25', 'plot-draft.pdf', 'jroe']);
+      const back = await pdfjsRead(out);
+      assert.equal(back.pages, 1);
+      assert.deepEqual(back.text, ['Figure page']);
+      assert.match(latin1(out), /\/Subtype \/Form/);
+    }
+  });
+
   test('null and empty string remove a key', () => {
     const m = readMetadata(writeMetadata(FIXTURES.basic.pdf(), { info: { Author: null, Title: '' } }));
     assert.equal(m.info.Author, undefined);
@@ -298,5 +336,16 @@ describe('options and edge cases', () => {
     const out = writeMetadata(broken, { info: changesFor('basic') });
     assertAbsent(out, FIXTURES.basic.old);
     assert.deepEqual((await pdfjsRead(out)).text, FIXTURES.basic.text);
+  });
+
+  test('an indirect /Length is written direct and its number object is left out; a second save is the same', async () => {
+    const content = 'BT /F1 24 Tf 72 700 Td (Indirect length) Tj ET';
+    const ps = pages(['x']).map(([n, b]) => (n === 4 ? [n, `<< /Length 9 0 R >>\nstream\n${content}\nendstream`] : [n, b]));
+    const input = makePdf([{ objects: [[1, '<< /Type /Catalog /Pages 2 0 R >>'], ...ps, [9, String(content.length)]], trailer: '/Root 1 0 R' }]);
+    const once = writeMetadata(input, { removeAll: true, trailerId: false });
+    assert.match(latin1(once), new RegExp(`/Length ${content.length}\\b`));
+    assert.doesNotMatch(latin1(once), /\d+ 0 obj\s*\d+\s*endobj/, 'no object holding only a number');
+    assert.deepEqual(Buffer.from(writeMetadata(once, { removeAll: true, trailerId: false })), Buffer.from(once));
+    assert.deepEqual((await pdfjsRead(once)).text, ['Indirect length']);
   });
 });

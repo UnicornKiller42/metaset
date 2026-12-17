@@ -95,13 +95,34 @@ const isRegular = (c) => c !== undefined && !WS[c] && !DELIM[c];
 
 export class ParseError extends Error {}
 
+// The reader's work limit ran out (see Lexer's meter). Unlike ParseError,
+// readers must not swallow it: it ends the whole read.
+export class WorkLimitError extends Error {
+  constructor() {
+    super('This PDF is too damaged to read: making sense of its structure took far more work than its size calls for, so metaset stopped.');
+    this.name = 'WorkLimitError';
+  }
+}
+
 const ESCAPES = { 110: 10, 114: 13, 116: 9, 98: 8, 102: 12, 40: 40, 41: 41, 92: 92 };
 
-// A lexer over a byte array. `pos` moves as tokens are read.
+// A lexer over a byte array. `pos` moves as tokens are read. An optional
+// meter ({ left }) is charged for every byte read; when it runs out the lexer
+// throws WorkLimitError. A damaged file can make a reader parse the same
+// bytes again and again (an unclosed string read to the end of the file once
+// per object), and the meter keeps that from going on for minutes.
 export class Lexer {
-  constructor(bytes, pos = 0) {
+  constructor(bytes, pos = 0, meter = null) {
     this.b = bytes;
     this.pos = pos;
+    this.meter = meter;
+  }
+
+  next() {
+    const from = this.pos;
+    const tk = this.token();
+    if (this.meter && (this.meter.left -= Math.max(1, this.pos - from)) < 0) throw new WorkLimitError();
+    return tk;
   }
 
   skipWS() {
@@ -116,7 +137,7 @@ export class Lexer {
   }
 
   // Next token: { t: 'num'|'name'|'str'|'kw'|'<<'|'>>'|'['|']'|'eof', v }
-  next() {
+  token() {
     this.skipWS();
     const b = this.b;
     const start = this.pos;
@@ -160,7 +181,7 @@ export class Lexer {
     }
     let i = start;
     while (isRegular(b[i])) i++;
-    const word = String.fromCharCode.apply(null, b.subarray(start, i));
+    const word = bytesToBinary(b.subarray(start, i));
     this.pos = i;
     if (/^[+-]*(\d+\.?\d*|\.\d+)/.test(word) && /^[+\-.\d]+$/.test(word)) {
       // Lenient like pdf.js: doubled signs and extra dots are tolerated.
@@ -232,15 +253,21 @@ function isHex(c) {
 
 // ---------------------------------------------------------------- parser
 
+export const MAX_NESTING = 256;
+
+// Keywords that cannot be inside an array or dictionary: meeting one means
+// the array or dictionary was never closed.
+const ENDS_VALUE = new Set(['obj', 'endobj', 'stream', 'endstream', 'xref', 'trailer', 'startxref']);
+
 // Parse one value at the lexer's position. References `n g R` are
 // recognised by looking ahead. Throws ParseError on structural problems.
 export function parseValue(lx, depth = 0) {
-  if (depth > 200) throw new ParseError('nesting too deep');
   const tk = lx.next();
   return valueFrom(lx, tk, depth);
 }
 
 function valueFrom(lx, tk, depth) {
+  if (depth > MAX_NESTING) throw new ParseError(`arrays and dictionaries nested more than ${MAX_NESTING} levels deep`);
   switch (tk.t) {
     case 'num': {
       if (tk.int && tk.v >= 0) {
@@ -264,7 +291,7 @@ function valueFrom(lx, tk, depth) {
         const t = lx.next();
         if (t.t === ']') return arr;
         if (t.t === 'eof') throw new ParseError('unterminated array');
-        if (t.t === 'kw' && (t.v === 'endobj' || t.v === 'stream')) throw new ParseError('unterminated array');
+        if (t.t === 'kw' && ENDS_VALUE.has(t.v)) throw new ParseError('unterminated array');
         arr.push(valueFrom(lx, t, depth + 1));
       }
     }
@@ -275,7 +302,7 @@ function valueFrom(lx, tk, depth) {
         if (t.t === '>>') return dict;
         if (t.t === 'eof') throw new ParseError('unterminated dictionary');
         if (t.t !== 'name') {
-          if (t.t === 'kw' && (t.v === 'endobj' || t.v === 'stream')) throw new ParseError('unterminated dictionary');
+          if (t.t === 'kw' && ENDS_VALUE.has(t.v)) throw new ParseError('unterminated dictionary');
           continue; // junk inside a dictionary: skip it, as readers do
         }
         const vt = lx.next();

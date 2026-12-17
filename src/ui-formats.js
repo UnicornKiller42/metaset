@@ -110,7 +110,25 @@ const PEOPLE_TEXT = {
 };
 const OFFICE_TEXT = {
   thumbnail: () => 'The file keeps a small picture of its first page, as it looked when the file was last saved.',
-  'embedded-files': (w) => `${plural(w.parts?.length ?? 0, 'A file is', '# files are')} embedded in this document. ${plural(w.parts?.length ?? 0, 'It keeps its', 'Each keeps its')} own metadata, which metaset doesn't change.`,
+  'embedded-files': (w) => {
+    const n = w.parts?.length ?? 0;
+    const ole = w.ole ?? 0;
+    let tail = '';
+    if (ole) {
+      const which = ole === n ? plural(n, 'It is an OLE object', 'They are OLE objects') : plural(ole, '1 of them is an OLE object', '# of them are OLE objects');
+      tail = ` ${which}, which can name the person who made the original; open ${plural(ole, 'it', 'them')} in the app that made ${plural(ole, 'it', 'them')} to check.`;
+    }
+    return `${plural(n, 'A file is', '# files are')} embedded in this document. ${plural(n, 'It keeps its', 'Each keeps its')} own metadata, which metaset doesn't change.${tail}`;
+  },
+  'embedded-documents': (w) => {
+    const names = namesOf(w);
+    return `${plural(w.count, 'A document embedded in this one', '# documents embedded in this one')} (such as the spreadsheet behind a chart) ${plural(w.count, 'keeps its', 'keep their')} own author, company and dates${names ? `: ${names}` : ''}. metaset leaves this out of the new copy.`;
+  },
+  'local-file-links': (w) => {
+    const shown = (w.targets ?? []).slice(0, 2).join(', ');
+    return `${plural(w.count, 'A link in this document points', '# links in this document point')} to files on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
+  },
+  'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or a PNG's text, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
 };
 
 const plural = (n, one, many) => (n === 1 ? one : many.replace('#', String(n)));
@@ -148,12 +166,22 @@ const PDF_TEXT = {
   javascript: (w) => `This PDF contains ${plural(w.count, 'a script', '# scripts')} (JavaScript), which can run when the file is opened.`,
   'page-app-data': (w) => `${plural(w.count, 'A page', '# pages')} in this PDF ${plural(w.count, 'keeps', 'keep')} private data from the app that made ${plural(w.count, 'it', 'them')}, such as an editable copy or a last-changed date. metaset leaves this out of the new copy.`,
   'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
+  'image-camera-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or Photoshop data, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
+  'figure-info': (w) => {
+    const names = namesOf(w);
+    const files = (w.files ?? []).slice(0, 2).join(', ');
+    return `${plural(w.count, 'A figure in this PDF keeps', '# figures in this PDF keep')} the author, dates and file name of the PDF ${plural(w.count, 'it was', 'they were')} made from${names || files ? ` (${[names && `by ${names}`, files && `from ${files}`].filter(Boolean).join(', ')})` : ''}, because pdfTeX and LuaTeX copy them in. metaset leaves this out of the new copy.`;
+  },
 };
 
 // Short names, for the line that says what the new copy no longer has.
 const HIDDEN_LABEL = {
   'page-app-data': 'app private data on pages',
   'image-xmp': 'XMP metadata on images',
+  'image-camera-data': 'camera data in images',
+  'figure-info': 'details of included figures',
+  'embedded-documents': 'metadata of embedded documents',
+  'local-file-links': 'links to files on this computer',
   'embedded-files': 'attached files',
   javascript: 'scripts',
   thumbnail: 'picture of the first page',
@@ -260,7 +288,7 @@ export function hiddenNotes(warnings, kind = 'office') {
       const advice = fix ? '' : " metaset doesn't change those, so remove or resolve them in the app before you send the file.";
       withFix(w, { type: w.type, text: `${PEOPLE_TEXT[w.type]}${names.length ? `: ${names.join(', ')}` : ''}.${advice}` });
     } else if (kind !== 'pdf' && OFFICE_TEXT[w.type]) {
-      withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w) });
+      withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w), ...(w.dropped ? { dropped: true } : {}) });
     } else if (kind === 'pdf' && PDF_TEXT[w.type]) {
       withFix(w, { type: w.type, text: PDF_TEXT[w.type](w), dropped: !!w.dropped });
     }
@@ -313,9 +341,11 @@ async function openOffice(name, bytes) {
   return {
     kind,
     ...officeView(m),
-    // changes.write: a preset's date style (Word: seconds set to 00).
+    // changes.write: a preset's date style (Word: seconds set to 00), zip
+    // headers and app.xml order.
     write: (changes) => office.writeOfficeMetadata(bytes, splitOfficeChanges(changes.info), {
       removeAll: !!changes.removeAll, dates: changes.write?.officeDates,
+      zip: changes.write?.zip, appOrder: changes.write?.appOrder,
       ...fixOptions(kind, changes.fixes, authorAfter(m.core?.creator, changes)),
     }),
     reread: (out) => officeView(office.readOfficeMetadata(out)),

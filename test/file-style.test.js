@@ -9,7 +9,7 @@ import { readMetadata, writeMetadata, partsToPdf, parsePdfDate, DATE_STYLES } fr
 import { resolvePreset } from '../src/presets.js';
 import * as m from '../src/ui-model.js';
 import { FIXTURES } from './fixtures.js';
-import { makePdf, pages, pdfjsRead, pdfjs } from './helpers.js';
+import { makePdf, pages, stream, pdfjsRead, pdfjs } from './helpers.js';
 
 const latin1 = (b) => Buffer.from(b).toString('latin1');
 const P = (s) => parsePdfDate(s);
@@ -180,8 +180,8 @@ describe('presets carry file-level traits', () => {
     assert.match(t25.expected['PTEX.Fullbanner'], /TeX Live 2025/);
   });
 
-  test('Office kinds get no PDF write options, only their date style', () => {
-    assert.deepEqual(resolvePreset('word-m365-win', {}, 'docx').write, { officeDates: 'minute', datesResearched: true });
+  test('Office kinds get no PDF write options, only their date style (and Office\'s zip headers)', () => {
+    assert.deepEqual(resolvePreset('word-m365-win', {}, 'docx').write, { officeDates: 'minute', datesResearched: true, zip: { versionMadeBy: 45, flags: 6, dosEpoch: true } });
     for (const kind of ['docx', 'xlsx', 'pptx']) {
       for (const id of ['word-m365-win', 'libreoffice-writer']) {
         const w = resolvePreset(id, {}, kind).write;
@@ -231,7 +231,7 @@ describe('the UI with a preset', () => {
 
   test('the "Matches a real file" line in plain words', () => {
     assert.equal(m.presetMatchLine(resolvePreset('pages-mac'), at(60)),
-      "Matches a real Pages file: PDF version 1.3 in the header, no XMP block, both times in UTC, written as Z00'00'.");
+      "Matches a real Pages file: PDF version 1.3 in the header, no XMP block, both times in UTC, written as Z00'00'. The objects, cross-reference table and trailer are laid out as Quartz writes them.");
     assert.equal(m.presetMatchLine(resolvePreset('word-m365-win'), at(60)),
       "Matches a real Microsoft Word for Microsoft 365 file: PDF version 1.7 in the header, an XMP block with one ID in capitals, as Word writes it, both times in your time zone, written as +01'00'.");
     assert.match(m.presetMatchLine(resolvePreset('libreoffice-writer', { version: '7.6.4.1' }), at(-300)), /only a created time in your time zone, written as -05'00 with no closing apostrophe\.$/);
@@ -255,5 +255,224 @@ describe('the UI with a preset', () => {
     const after = readMetadata(out);
     assert.equal(after.info.Creator, 'Pages');
     for (const k of ['CreationDate', 'ModDate']) if (after.raw[k]) assert.match(after.raw[k], /^D:\d{14}Z00'00'$/);
+  });
+});
+
+// The Info dictionary and trailer exactly as macOS Quartz PDFContext lays
+// them out, copied from real files that ship with macOS: Pages.app's
+// Acknowledgments.pdf (macOS 13.3.1) and liquiddetectiond's
+// lockScreenLiquidDetection.pdf (macOS 11.5). Tokens are joined by a space,
+// or by a newline once the line is already 73 or more bytes long; the /ID
+// is two lowercase hex strings inside "[ ... ]"; xref lines end " \n".
+describe('Quartz byte layout (syntax: quartz)', () => {
+  const quartz = resolvePreset('pages-mac').write;
+  // Both sample files are from before macOS 26.4, so they use the older key order.
+  const OLDER = ['Title', 'Producer', 'Creator', 'CreationDate', 'ModDate'];
+  const write = (info, infoOrder = OLDER) => latin1(writeMetadata(FIXTURES.basic.pdf(), { ...quartz, infoOrder, removeAll: true, info }));
+  const infoObject = (s) => {
+    const n = /\/Info (\d+) 0 R/.exec(s.slice(s.lastIndexOf('trailer')))[1];
+    const at = s.lastIndexOf(`\n${n} 0 obj\n`) + 1;
+    return s.slice(at, s.indexOf('endobj\n', at) + 7).replace(/^\d+ 0 obj/, 'N 0 obj');
+  };
+
+  test('the presets ask for it', () => {
+    for (const id of ['pages-mac', 'mac-print']) assert.equal(resolvePreset(id).write.syntax, 'quartz');
+    for (const id of ['chrome-pdf', 'word-m365-win', 'latex']) assert.equal(resolvePreset(id).write.syntax, undefined);
+  });
+
+  test('Info as Pages writes it (Title, Producer, Creator, dates; a line break before >>)', () => {
+    const s = write({
+      Title: 'Acknowledgments_macOS', Producer: 'macOS Version 13.3.1 (Build 22E261) Quartz PDFContext',
+      Creator: 'Pages', CreationDate: '2023-05-10T17:54:10Z', ModDate: '2023-05-10T17:54:10Z',
+    });
+    assert.equal(infoObject(s),
+      'N 0 obj\n<< /Title (Acknowledgments_macOS) /Producer (macOS Version 13.3.1 \\(Build 22E261\\) Quartz PDFContext)\n'
+      + "/Creator (Pages) /CreationDate (D:20230510175410Z00'00') /ModDate (D:20230510175410Z00'00')\n>>\nendobj\n");
+  });
+
+  test('Info with only Producer and dates, the break after /CreationDate', () => {
+    const s = write({ Producer: 'macOS Version 11.5 (Build 20G23) Quartz PDFContext', CreationDate: '2021-07-06T21:18:32Z', ModDate: '2021-07-06T21:18:32Z' });
+    assert.equal(infoObject(s),
+      'N 0 obj\n<< /Producer (macOS Version 11.5 \\(Build 20G23\\) Quartz PDFContext) /CreationDate\n'
+      + "(D:20210706211832Z00'00') /ModDate (D:20210706211832Z00'00') >>\nendobj\n");
+  });
+
+  test('trailer, /ID and xref lines', () => {
+    const s = write({ Producer: 'macOS Version 11.5 (Build 20G23) Quartz PDFContext' });
+    const tail = s.slice(s.lastIndexOf('\nxref\n') + 1);
+    assert.match(tail, /^xref\n0 \d+\n0000000000 65535 f \n(\d{10} 00000 n \n)+trailer\n/);
+    assert.match(tail, /\ntrailer\n<< \/Size \d+ \/Root \d+ 0 R \/Info \d+ 0 R \/ID \[ <([0-9a-f]{32})>\n<\1> \] >>\nstartxref\n\d+\n%%EOF\n$/);
+    assert.equal(+/startxref\n(\d+)/.exec(tail)[1], s.lastIndexOf('xref\n0 '));
+  });
+
+  test('the file still reads back, in metaset and pdf.js', async () => {
+    const out = writeMetadata(FIXTURES.basic.pdf(), { ...quartz, info: { Title: 'T', Creator: 'Pages', Producer: 'macOS Version 15.5 (Build 24F74) Quartz PDFContext' } });
+    const meta = readMetadata(out);
+    assert.equal(meta.info.Title, 'T');
+    assert.equal(meta.info.Creator, 'Pages');
+    const r = await pdfjsRead(out);
+    assert.deepEqual(r.text, FIXTURES.basic.text);
+    assert.equal(r.info.Title, 'T');
+  });
+
+  test('without it the layout is unchanged', () => {
+    const s = latin1(writeMetadata(FIXTURES.basic.pdf(), { ...resolvePreset('chrome-pdf').write, removeAll: true, info: { Title: 'T' } }));
+    assert.match(s, /\d+ 0 obj\n<<\/Title \(T\)>>\nendobj\n/);
+    assert.match(s, /0000000000 65535 f\r\n/);
+  });
+});
+
+// The rest of the file in Quartz's layout: every dictionary and array spaced
+// and wrapped at 73 columns like the Info dictionary, rectangles (/MediaBox,
+// /Rect, /FontBBox ...) written compactly as "[0 0 612 792]", reals with
+// their leading zero ("0.5"). Numbering and write order follow the fresh
+// Quartz files on the system (77 from macOS 10.15 to 26.6.1): the first Page
+// is 1, Pages is 2, each page's content stream is written just before its
+// Page, fonts come after the catalog, and Info is last with the highest
+// number. Stream data is copied byte for byte.
+describe('Quartz layout for the whole file', () => {
+  const content = 'BT /F1 12 Tf 72 720 Td (Hello quartz) Tj ET';
+  const source = () => makePdf([{
+    objects: [
+      [1, '<</Type/Catalog/Pages 2 0 R>>'],
+      [2, '<</Type/Pages/Kids[3 0 R]/Count 1>>'],
+      [3, '<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</ProcSet[/PDF/Text]/Font<</F1 5 0 R>>/ExtGState<</GS1 6 0 R>>>>/Contents 4 0 R>>'],
+      [4, stream('', content)],
+      [5, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>'],
+      [6, '<</Type/ExtGState/CA 0.5/ca .25/BM[/Normal/Multiply]>>'],
+      [7, '<</Producer(Old)>>'],
+    ],
+    trailer: '/Root 1 0 R /Info 7 0 R',
+  }]);
+  const write = (opts = {}) => latin1(writeMetadata(source(), { ...resolvePreset('pages-mac').write, info: { Title: 'Q' }, ...opts }));
+  const objects = (s) => [...s.matchAll(/(?<=^|\n)(\d+) 0 obj\n([\s\S]*?)\nendobj\n/g)].map((m) => [+m[1], m[2]]);
+
+  test('every object in the spaced, wrapped layout, in Quartz order', () => {
+    const s = write();
+    assert.deepEqual(objects(s).map(([n, body]) => [n, body.replace(/\nstream\n[\s\S]*$/, '')]), [
+      [3, `<< /Length ${content.length} >>`],
+      [1, '<< /Type /Page /Parent 2 0 R /Resources << /ProcSet [ /PDF /Text ] /ExtGState\n<< /GS1 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 3 0 R /MediaBox [0 0 612 792]\n>>'],
+      [4, '<< /Type /ExtGState /CA 0.5 /ca 0.25 /BM [ /Normal /Multiply ] >>'],
+      [2, '<< /Type /Pages /Count 1 /Kids [ 1 0 R ] >>'],
+      [6, '<< /Type /Catalog /Pages 2 0 R >>'],
+      [5, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'],
+      [7, '<< /Title (Q) /Producer (Old) >>'],
+    ]);
+    assert.match(s, /\/Root 6 0 R \/Info 7 0 R \/ID \[ /);
+  });
+
+  test('content stream bytes are untouched', () => {
+    const s = write();
+    assert.ok(s.includes(`\nstream\n${content}\nendstream\nendobj\n`));
+  });
+
+  test('with XMP on, the XMP stream comes just before the catalog', () => {
+    const s = write({ xmp: true });
+    const list = objects(s);
+    const at = list.findIndex(([, body]) => body.startsWith('<< /Type /Catalog'));
+    assert.match(list[at - 1][1], /^<< \/Type \/Metadata \/Subtype \/XML \/Length \d+ >>\nstream\n/);
+    assert.equal(list[at][1], `<< /Type /Catalog /Pages 2 0 R /Metadata ${list[at - 1][0]} 0 R >>`);
+    assert.match(list.at(-1)[1], /^<< \/Title \(Q\)/);
+    assert.equal(readMetadata(latin1ToBytes(s)).info.Title, 'Q');
+  });
+
+  test('metaset and pdf.js read it, the page text included', async () => {
+    const out = writeMetadata(source(), { ...resolvePreset('pages-mac').write, info: { Title: 'Q', Creator: 'Pages' } });
+    assert.equal(readMetadata(out).info.Title, 'Q');
+    assert.equal(readMetadata(out).pageCount, 1);
+    const r = await pdfjsRead(out);
+    assert.deepEqual(r.text, ['Hello quartz']);
+    assert.equal(r.info.Creator, 'Pages');
+    for (const id of Object.keys(FIXTURES)) {
+      if (typeof FIXTURES[id].pdf !== 'function' || !FIXTURES[id].text) continue;
+      const o = writeMetadata(FIXTURES[id].pdf(), { ...resolvePreset('mac-print').write, info: { Title: 'Q' } });
+      assert.deepEqual((await pdfjsRead(o)).text, FIXTURES[id].text, id);
+      assert.equal(readMetadata(o).info.Title, 'Q', id);
+    }
+  });
+});
+
+// Info key order on macOS 26, from every fresh Quartz file of 26.x on this
+// Mac (57 files): 26.0 and 26.2 write /Producer /CreationDate /ModDate (30
+// files), 26.4, 26.5 and 26.6.1 write /CreationDate /Producer /ModDate (23
+// files). Only incremental saves ("Quartz PDFContext, AppendMode 1.1") on
+// 26.5 still put Producer first. None of them has a Title or Creator, so
+// where those two go from 26.4 on is a guess: Title before Producer and
+// Creator after it, as in every earlier version.
+describe('Quartz Info key order by macOS version', () => {
+  test('26.6.x presets: CreationDate first (Title and Creator placed by guess)', () => {
+    for (const macos of ['26.6.2|25G83', '26.6.1|25G74']) {
+      assert.deepEqual(resolvePreset('pages-mac', { macos }).write.infoOrder, ['CreationDate', 'Title', 'Producer', 'Creator', 'ModDate']);
+      assert.deepEqual(resolvePreset('mac-print', { macos }).write.infoOrder, ['CreationDate', 'Title', 'Producer', 'Creator', 'ModDate']);
+    }
+  });
+
+  test('the Info of a macOS 26.6.1 file, byte for byte', () => {
+    // /Library/Developer/DeviceKit/FramebufferMasks/1C896A2B-F0D7-405C-8D0F-66E4B80AD044.pdf
+    const w = resolvePreset('pages-mac', { macos: '26.6.1|25G74' }).write;
+    const s = latin1(writeMetadata(FIXTURES.basic.pdf(), { ...w, removeAll: true, info: { Producer: 'macOS Version 26.6.1 (Build 25G74) Quartz PDFContext', CreationDate: '2026-08-18T22:26:20Z', ModDate: '2026-08-18T22:26:20Z' } }));
+    assert.ok(s.includes("obj\n<< /CreationDate (D:20260818222620Z00'00') /Producer (macOS Version 26.6.1 \\(Build 25G74\\) Quartz PDFContext)\n/ModDate (D:20260818222620Z00'00') >>\nendobj\n"));
+  });
+});
+
+const latin1ToBytes = (s) => Uint8Array.from(Buffer.from(s, 'latin1'));
+
+// Two pages, keys deliberately out of order in the source. Quartz's key
+// orders, as every fresh file on the system has them:
+//   Page      /Type /Parent /Resources /Contents /MediaBox /Annots
+//   Pages     /Type /Parent /MediaBox /Count /Kids
+//   Catalog   /Type /Pages /Version /MarkInfo /StructTreeRoot
+//   Resources /ProcSet /ColorSpace /ExtGState /Font
+//   Font      /Type /Subtype /BaseFont /FontDescriptor /Encoding /ToUnicode
+//             /FirstChar /LastChar /Widths (TrueType and Type1 only)
+// Other keys follow in the source's order. Numbering: each page, then its
+// content stream(s), its Resources and the objects those name directly (Pages
+// is 2, right after the first page); write order: content, Page, Resources,
+// the page's other objects, then the Pages tree, catalog, fonts, Info.
+// Hex strings in the body are left as they are: no fresh Quartz file here
+// has any outside /ID, so there is nothing to copy.
+describe('Quartz numbering and key order across pages', () => {
+  const one = 'BT /F1 12 Tf 72 720 Td (Page one) Tj ET';
+  const two = 'BT /F1 12 Tf 72 720 Td (Page two) Tj ET';
+  const source = () => makePdf([{
+    objects: [
+      [1, '<</Pages 2 0 R/Type/Catalog>>'],
+      [2, '<</Kids[3 0 R 7 0 R]/Count 2/Type/Pages/MediaBox[0 0 612 792]>>'],
+      [3, '<</Contents 4 0 R/MediaBox[0 0 612 792]/Resources 5 0 R/Parent 2 0 R/Type/Page>>'],
+      [4, stream('', one)],
+      [5, '<</Font<</F1 6 0 R>>/ExtGState<</GS1 9 0 R>>/ProcSet[/PDF/Text]>>'],
+      [6, '<</BaseFont/Helvetica/Encoding/WinAnsiEncoding/Subtype/Type1/Type/Font>>'],
+      [7, '<</Type/Page/Parent 2 0 R/Resources<</Font<</F1 6 0 R>>/ProcSet[/PDF/Text]>>/Contents 8 0 R>>'],
+      [8, stream('', two)],
+      [9, '<</Type/ExtGState/CA 1>>'],
+      [10, '<</Producer(Old)/Note<ABCDEF>>>'],
+    ],
+    trailer: '/Root 1 0 R /Info 10 0 R',
+  }]);
+  const objects = (s) => [...s.matchAll(/(?<=^|\n)(\d+) 0 obj\n([\s\S]*?)\nendobj\n/g)].map((m) => [+m[1], m[2].replace(/\nstream\n[\s\S]*$/, '')]);
+
+  test('numbers, write order and key order', () => {
+    const s = latin1(writeMetadata(source(), { ...resolvePreset('pages-mac').write, info: { Title: 'Q' } }));
+    assert.deepEqual(objects(s), [
+      [3, `<< /Length ${one.length} >>`],
+      [1, '<< /Type /Page /Parent 2 0 R /Resources 4 0 R /Contents 3 0 R /MediaBox [0 0 612 792]\n>>'],
+      [4, '<< /ProcSet [ /PDF /Text ] /ExtGState << /GS1 5 0 R >> /Font << /F1 6 0 R\n>> >>'],
+      [5, '<< /Type /ExtGState /CA 1 >>'],
+      [8, `<< /Length ${two.length} >>`],
+      [7, '<< /Type /Page /Parent 2 0 R /Resources << /ProcSet [ /PDF /Text ] /Font <<\n/F1 6 0 R >> >> /Contents 8 0 R >>'],
+      [2, '<< /Type /Pages /MediaBox [0 0 612 792] /Count 2 /Kids [ 1 0 R 7 0 R ] >>'],
+      [9, '<< /Type /Catalog /Pages 2 0 R >>'],
+      [6, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding\n>>'],
+      [10, '<< /Title (Q) /Producer (Old) /Note <ABCDEF> >>'],
+    ]);
+    assert.match(s, /\/Size 11 \/Root 9 0 R \/Info 10 0 R /);
+    assert.ok(s.includes(`\nstream\n${one}\nendstream\n`) && s.includes(`\nstream\n${two}\nendstream\n`));
+  });
+
+  test('metaset and pdf.js read both pages', async () => {
+    const out = writeMetadata(source(), { ...resolvePreset('mac-print').write, info: { Title: 'Q' } });
+    assert.equal(readMetadata(out).pageCount, 2);
+    assert.equal(readMetadata(out).info.Title, 'Q');
+    assert.deepEqual((await pdfjsRead(out)).text, ['Page one', 'Page two']);
   });
 });

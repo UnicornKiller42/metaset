@@ -314,7 +314,9 @@ function renderTiles() {
     const on = p.id === state.presetId;
     return h('button', {
       type: 'button', role: 'radio', class: p.id ? 'tile' : 'tile keep', 'aria-checked': String(on), tabindex: on ? '0' : '-1',
-      'aria-label': p.label, 'data-id': p.id, onclick: () => choosePreset(p.id),
+      // The spoken name starts with the words on the tile, so voice control finds it.
+      'aria-label': p.label.toLowerCase().includes(p.tile.name.toLowerCase()) ? p.label : `${p.tile.name}: ${p.label}`,
+      'data-id': p.id, onclick: () => choosePreset(p.id),
     }, h('span', { class: 'sym', 'aria-hidden': 'true', text: p.tile.sym }), h('span', { class: 'name', text: p.tile.name }),
     p.tile.os ? h('span', { class: 'os', text: p.tile.os }) : null);
   });
@@ -624,10 +626,25 @@ function verify(out, after) {
     return;
   }
   const terms = [...new Set(items.flatMap((i) => i.terms))];
-  const results = new Map(checkGone(out, terms).map((r) => [r.value, r.found.length > 0]));
+  let checked;
+  const report = {};
+  try {
+    checked = checkGone(out, terms, {}, report);
+  } catch (err) {
+    v.className = 'verify';
+    v.replaceChildren(h('p', { class: 'verdict-line', text: `metaset couldn't search the saved file for the old values. (${err.message})` }));
+    return;
+  }
+  const results = new Map(checked.map((r) => [r.value, r.found.length > 0]));
   const isFound = (i) => i.terms.some((t) => results.get(t));
   const found = items.filter(isFound);
   const earlier = items.filter((i) => i.older && !i.date);
+  // Parts too big to search whole (long videos, for example) were searched at their start.
+  const partial = report.partial?.length ?? 0;
+  const partialLine = partial
+    ? ` ${partial === 1 ? 'One part was' : `${partial} parts were`} too large to search whole (a long video, for example), so metaset searched only the first megabyte of ${partial === 1 ? 'it' : 'each'}.`
+    : '';
+  const searched = partial ? 'metaset searched the file, including inside compressed parts,' : 'metaset searched every byte, including inside compressed parts,';
   const earlierLine = earlier.length
     ? ` That includes ${earlier.map((i) => `“${i.shown}”`).join(', ')} from the earlier version that was still inside your file.`
     : '';
@@ -642,7 +659,7 @@ function verify(out, after) {
     v.className = 'verify';
     v.replaceChildren(
       h('p', { class: 'verdict-line', text: 'None of the old values are left in the new copy.' }),
-      h('p', { class: 'verify-detail', text: `metaset searched every byte, including inside compressed parts, for ${n}.${earlierLine}` }),
+      h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine}${earlierLine}` }),
       list,
     );
     strike(list);
@@ -651,7 +668,7 @@ function verify(out, after) {
   v.className = 'verify found';
   v.replaceChildren(
     h('p', { class: 'verdict-line', text: found.length === 1 ? 'One old value is still somewhere in the saved file.' : `${found.length} old values are still somewhere in the saved file.` }),
-    h('p', { class: 'verify-detail', text: `metaset searched every byte, including inside compressed parts, for ${n}. It only changes the metadata. If the same words appear in the document itself, for example your name in the letter, they stay there. The other old values were not found.` }),
+    h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine} It only changes the metadata. If the same words appear in the document itself, for example your name in the text, they stay there. The other old values were not found.` }),
     list,
   );
 }

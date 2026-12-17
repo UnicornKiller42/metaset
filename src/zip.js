@@ -8,9 +8,25 @@
 // that is not smaller. Nothing between or after the entries of the input
 // (old central directory, archive comment, gaps) is carried over.
 
-import { inflate } from './inflate.js';
+import { inflate, InflateLimitError, sizeText } from './inflate.js';
 
 export class ZipError extends Error {}
+
+// A part, or all parts read together, would unpack to more than the
+// reader's limits. Callers that skip unreadable parts let this one through.
+export class ZipLimitError extends ZipError {
+  constructor(message) {
+    super(message);
+    this.name = 'ZipLimitError';
+  }
+}
+
+// Generous defaults: the parts metaset reads (docProps, relationships, the
+// XML it scans for names) are far smaller than this in real files. The total
+// grows with the file (perByte times its size): reading every picture of a
+// deck full of photos unpacks about the file's own size, so a 600 MB deck
+// must not meet a fixed 512 MB. A small crafted file still gets 512 MB.
+export const ZIP_LIMITS = { maxPart: 256 * 1024 * 1024, maxTotal: 512 * 1024 * 1024, perByte: 4 };
 
 const SIG_LOCAL = 0x04034b50;
 const SIG_CENTRAL = 0x02014b50;
@@ -123,10 +139,16 @@ function findEocd(b) {
  * { name, nameBytes, method, flags, crc, compressedSize, size, time, date,
  *   localOffset, dataOffset, rawEnd, versionMadeBy, versionNeeded,
  *   internalAttr, externalAttr, extra, comment, zip64 } and
- * entry.read() returns the uncompressed bytes (CRC-checked).
+ * entry.read() returns the uncompressed bytes (CRC-checked), and
+ * entry.head(n) up to the first n of them (unchecked, outside the limits).
+ * limits: { maxPart, maxTotal } in bytes (defaults in ZIP_LIMITS): the most
+ * one entry may unpack to, and the most all read() calls together may.
  */
-export function readZip(bytes) {
+export function readZip(bytes, limits = {}) {
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const l = { ...ZIP_LIMITS, ...limits };
+  const maxTotal = Math.max(l.maxTotal, l.perByte * b.length);
+  const budget = { maxPart: l.maxPart, maxTotal, left: maxTotal };
   const eocd = findEocd(b);
   if (eocd < 0) throw new ZipError('not a ZIP archive (no end of central directory)');
   let count = u16(b, eocd + 10);
@@ -190,16 +212,30 @@ export function readZip(bytes) {
       }
     }
     e.localOffset += shift;
-    locate(b, e);
+    locate(b, e, budget);
     entries.push(e);
     o += 46 + nameLen + extraLen + commentLen;
   }
+  checkOverlap(entries);
   return { entries, comment };
+}
+
+// Entries whose data overlap let a small file unpack the same bytes over
+// and over (an overlapping zip bomb). Real archives never do this.
+function checkOverlap(entries) {
+  const sorted = entries.slice().sort((x, y) => x.localOffset - y.localOffset);
+  for (let i = 1; i < sorted.length; i++) {
+    const a = sorted[i - 1];
+    const b = sorted[i];
+    if (b.localOffset < a.dataOffset + a.compressedSize) {
+      throw new ZipError(`${a.name} and ${b.name} share the same bytes in the archive. Real Office files never do this, so the file is damaged or built to unpack far more than its size.`);
+    }
+  }
 }
 
 // Find where an entry's data starts and where its raw record (local header,
 // data, data descriptor) ends.
-function locate(b, e) {
+function locate(b, e, budget) {
   const lo = e.localOffset;
   if (lo + 30 > b.length || u32(b, lo) !== SIG_LOCAL) throw new ZipError(`${e.name}: bad local header`);
   const nameLen = u16(b, lo + 26);
@@ -217,11 +253,41 @@ function locate(b, e) {
     else end += sigLen + (body === 20 ? 20 : 12);
     e.rawEnd = Math.min(end, b.length);
   } else e.rawEnd = end;
-  e.read = () => readEntry(b, e);
+  e.read = () => readEntry(b, e, budget);
+  e.head = (n) => readHead(b, e, n);
 }
 
-function readEntry(b, e) {
+// Up to the first n uncompressed bytes of an entry, without unpacking the
+// rest and outside the budget: enough to tell a picture from a video.
+// Empty when the entry cannot be read.
+function readHead(b, e, n) {
+  const raw = b.subarray(e.dataOffset, e.dataOffset + e.compressedSize);
+  if (e.flags & 0x01) return new Uint8Array(0);
+  if (e.method === 0) return raw.slice(0, n);
+  if (e.method !== 8) return new Uint8Array(0);
+  try {
+    // A stored deflate block writes up to 65535 bytes at once, so this limit
+    // still leaves at least n bytes when the entry has them.
+    // The zlib header (as in readEntry) so raw data is never taken for one.
+    const z = new Uint8Array(raw.length + 2);
+    z[0] = 0x78;
+    z[1] = 0x01;
+    z.set(raw, 2);
+    return inflate(z, { max: n + 65535, partial: true }).slice(0, n);
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+function readEntry(b, e, budget) {
   if (e.flags & 0x01) throw new ZipError(`${e.name}: encrypted ZIP entries are not supported`);
+  if (e.size > budget.maxPart) {
+    throw new ZipLimitError(`${e.name} unpacks to ${sizeText(e.size)}, more than the ${sizeText(budget.maxPart)} metaset will read from one part.`);
+  }
+  if (e.size > budget.left) {
+    throw new ZipLimitError(`The parts metaset reads from this file unpack to more than ${sizeText(budget.maxTotal)} together, more than it will hold in memory.`);
+  }
+  budget.left -= e.size;
   const raw = b.subarray(e.dataOffset, e.dataOffset + e.compressedSize);
   let data;
   if (e.method === 0) data = raw.slice();
@@ -231,7 +297,14 @@ function readEntry(b, e) {
     z[0] = 0x78;
     z[1] = 0x01;
     z.set(raw, 2);
-    data = raw.length ? inflate(z) : new Uint8Array(0);
+    try {
+      // The declared size is the most it may unpack to; anything past it is
+      // damage or a zip bomb, and would fail the size check below anyway.
+      data = raw.length ? inflate(z, { max: e.size, size: e.size }) : new Uint8Array(0);
+    } catch (err) {
+      if (!(err instanceof InflateLimitError)) throw err;
+      throw new ZipError(`${e.name} unpacks to more than the ${sizeText(e.size)} its header declares, so the file is damaged or built to exhaust memory.`);
+    }
   } else throw new ZipError(`${e.name}: unsupported compression method ${e.method}`);
   if (data.length !== e.size) throw new ZipError(`${e.name}: size mismatch (${data.length} != ${e.size})`);
   if (crc32(data) !== e.crc) throw new ZipError(`${e.name}: CRC-32 mismatch`);
@@ -358,10 +431,22 @@ export function deflateRaw(data) {
 // 1980-01-01 00:00, what Office itself writes for every part.
 export const DOS_EPOCH = { time: 0, date: (0 << 9) | (1 << 5) | 1 };
 
+// The 0xA220 extra field Office puts in some local headers ("growth hint"):
+// a 0xA028 signature, the padding size, then that many zero bytes, so the
+// part can grow in place. Excel writes 512 for [Content_Types].xml and
+// _rels/.rels and 256 for docProps/core.xml and docProps/app.xml.
+export function growthHint(padding) {
+  const b = new Uint8Array(8 + padding);
+  b.set([0x20, 0xa2, (padding + 4) & 0xff, (padding + 4) >>> 8, 0x28, 0xa0, padding & 0xff, padding >>> 8]);
+  return b;
+}
+
 /**
  * Write a ZIP archive. items: array of
  *   { entry }                     an entry from readZip of `source`, copied byte for byte
  *   { name, data, time?, date?, method? }   a new entry (method 8 or 0; default: smaller)
+ *     with optionally versionMadeBy (default 20), flags (added to the UTF-8
+ *     flag; default 0) and localExtra (bytes for the local header only)
  * Returns a Uint8Array.
  */
 export function writeZip(items, source) {
@@ -391,7 +476,8 @@ export function writeZip(items, source) {
       } else method = 0;
     }
     if (body.length >= MAX32 || data.length >= MAX32) throw new ZipError(`${item.name}: too large`);
-    const flags = nameBytes.some((x) => x > 0x7f) ? 0x800 : 0;
+    const flags = (nameBytes.some((x) => x > 0x7f) ? 0x800 : 0) | (item.flags ?? 0);
+    const localExtra = item.localExtra ?? new Uint8Array(0);
     const time = item.time ?? DOS_EPOCH.time;
     const date = item.date ?? DOS_EPOCH.date;
     out.u32(SIG_LOCAL);
@@ -404,11 +490,12 @@ export function writeZip(items, source) {
     out.u32(body.length);
     out.u32(data.length);
     out.u16(nameBytes.length);
-    out.u16(0);
+    out.u16(localExtra.length);
     out.bytes(nameBytes);
+    out.bytes(localExtra);
     out.bytes(body);
     central.push({
-      nameBytes, versionMadeBy: 20, versionNeeded: 20, flags, method, time, date, crc,
+      nameBytes, versionMadeBy: item.versionMadeBy ?? 20, versionNeeded: 20, flags, method, time, date, crc,
       compressedSize: body.length, size: data.length, internalAttr: 0, externalAttr: 0,
       localOffset: offset, extra: new Uint8Array(0), comment: new Uint8Array(0),
       zip64: { size: false, compressedSize: false, localOffset: false },

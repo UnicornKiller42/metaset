@@ -2,12 +2,33 @@
 // streams (with incremental updates and hybrid files), object streams, and
 // a rebuild by scanning the file when the cross-reference data is broken.
 
-import { inflate } from './inflate.js';
+import { inflate, InflateLimitError, MAX_INFLATE, sizeText } from './inflate.js';
 import {
-  Lexer, ParseError, PDFDict, PDFName, PDFRef, PDFStream, PDFString, bytesToBinary, isName, parseValue,
+  Lexer, ParseError, PDFDict, PDFName, PDFRef, PDFStream, PDFString, WorkLimitError, bytesToBinary, isName, parseValue,
 } from './objects.js';
 
 export class PDFError extends Error {}
+
+// A stream unpacks to more than the reader's limit.
+export class PDFLimitError extends PDFError {
+  constructor(message) {
+    super(message);
+    this.name = 'PDFLimitError';
+  }
+}
+
+// Errors that end the whole read. The reader skips damaged objects and
+// streams, but not these: skipping them would only start the same work again.
+export const isLimitError = (err) => err instanceof PDFLimitError || err instanceof WorkLimitError;
+const rethrowLimit = (err) => {
+  if (isLimitError(err)) throw err;
+};
+
+// How much lexing a file may take: a few passes over every byte (and over
+// every decoded object stream) plus a fixed allowance. A sound file needs
+// about one pass.
+const WORK_PASSES = 4;
+const WORK_BASE = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------- filters
 
@@ -41,8 +62,11 @@ function unpredictPNG(data, colors, bpc, columns) {
   return out;
 }
 
+// Both filters write into a typed array of the most they can produce:
+// plain arrays of numbers take eight times the memory or more.
 function asciiHex(data) {
-  const out = [];
+  const out = new Uint8Array((data.length + 1) >> 1);
+  let n = 0;
   let hi = -1;
   for (const c of data) {
     if (c === 0x3e) break;
@@ -50,50 +74,63 @@ function asciiHex(data) {
     if (h < 0) continue;
     if (hi < 0) hi = h;
     else {
-      out.push((hi << 4) | h);
+      out[n++] = (hi << 4) | h;
       hi = -1;
     }
   }
-  if (hi >= 0) out.push(hi << 4);
-  return Uint8Array.from(out);
+  if (hi >= 0) out[n++] = hi << 4;
+  return out.slice(0, n);
 }
 
-function ascii85(data) {
-  const out = [];
-  let group = [];
+// Each 'z' stands for four zero bytes, so the output can be four times the
+// input: `max` bounds it like the Flate limit.
+function ascii85(data, max) {
+  let size = 0;
+  for (let i = 0; i < data.length && data[i] !== 0x7e; i++) size += data[i] === 0x7a ? 4 : 1;
+  if (size > max) throw new InflateLimitError(max);
+  const out = new Uint8Array(size);
+  let n = 0;
+  const group = [];
   for (let i = 0; i < data.length; i++) {
     const c = data[i];
     if (c === 0x7e) break; // ~>
     if (c <= 0x20) continue;
     if (c === 0x7a && group.length === 0) {
-      out.push(0, 0, 0, 0);
+      n += 4; // already zero
       continue;
     }
     group.push(c - 33);
     if (group.length === 5) {
       let v = 0;
       for (const g of group) v = v * 85 + g;
-      out.push((v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255);
-      group = [];
+      out[n++] = (v >>> 24) & 255;
+      out[n++] = (v >>> 16) & 255;
+      out[n++] = (v >>> 8) & 255;
+      out[n++] = v & 255;
+      group.length = 0;
     }
   }
   if (group.length > 1) {
-    const n = group.length;
+    const k = group.length;
     while (group.length < 5) group.push(84);
     let v = 0;
     for (const g of group) v = v * 85 + g;
     const bytes = [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
-    out.push(...bytes.slice(0, n - 1));
+    for (let j = 0; j < k - 1; j++) out[n++] = bytes[j];
   }
-  return Uint8Array.from(out);
+  return out.slice(0, n);
 }
 
 // ---------------------------------------------------------------- document
 
 export class PDFDocument {
-  constructor(bytes) {
+  // options: { maxInflate } the most one stream may unpack to, in bytes.
+  constructor(bytes, { maxInflate = MAX_INFLATE } = {}) {
     if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
     this.bytes = bytes;
+    this.maxInflate = maxInflate;
+    this.meter = { left: WORK_BASE + WORK_PASSES * bytes.length };
+    this.headerIndex = null; // num -> offset of its last `num gen obj`, built on first need
     this.src = bytesToBinary(bytes);
     this.cache = new Map();
     this.objStms = new Map();
@@ -114,7 +151,7 @@ export class PDFDocument {
       const root = this.resolve(this.trailer?.get('Root'));
       if (!(root instanceof PDFDict)) throw new PDFError('no catalog');
     } catch (err) {
-      if (this.trailer?.has('Encrypt')) throw err;
+      if (isLimitError(err) || this.trailer?.has('Encrypt')) throw err;
       this.rebuild();
     }
   }
@@ -134,7 +171,7 @@ export class PDFDocument {
       if (seen.has(at) || at >= this.bytes.length) throw new PDFError('bad xref offset');
       seen.add(at);
       let sec;
-      const lx = new Lexer(this.bytes, at);
+      const lx = new Lexer(this.bytes, at, this.meter);
       lx.skipWS();
       if (this.src.startsWith('xref', lx.pos)) {
         sec = this.readTable(lx.pos);
@@ -171,7 +208,7 @@ export class PDFDocument {
   }
 
   readTable(at) {
-    const lx = new Lexer(this.bytes, at + 4);
+    const lx = new Lexer(this.bytes, at + 4, this.meter);
     const entries = new Map();
     for (;;) {
       const t = lx.next();
@@ -206,6 +243,8 @@ export class PDFDocument {
     const size = dict.get('Size');
     if (!Array.isArray(w) || w.length < 3 || typeof size !== 'number') throw new PDFError('bad xref stream');
     const [w0, w1, w2] = w;
+    // A row of zero bytes would make /Size (or /Index) entries out of nothing.
+    if (![w0, w1, w2].every((x) => Number.isInteger(x) && x >= 0 && x <= 8) || w0 + w1 + w2 === 0) throw new PDFError('bad xref stream /W');
     const rowLen = w0 + w1 + w2;
     const index = Array.isArray(dict.get('Index')) ? dict.get('Index') : [0, size];
     const field = (p, n, dflt) => {
@@ -240,16 +279,14 @@ export class PDFDocument {
     this.xref = new Map();
     this.cache.clear();
     this.objStms.clear();
-    const re = /(?<![0-9])(\d{1,10})[\0\t\n\f\r ]+(\d{1,5})[\0\t\n\f\r ]+obj(?![A-Za-z])/g;
-    let m;
-    while ((m = re.exec(this.src))) this.xref.set(+m[1], { type: 'n', offset: m.index, gen: +m[2] });
+    for (const [num, h] of this.headers()) this.xref.set(num, { type: 'n', offset: h.offset, gen: h.gen });
     let trailer = null;
     for (const t of this.src.matchAll(/trailer[\0\t\n\f\r ]*<</g)) {
       try {
-        const d = parseValue(new Lexer(this.bytes, t.index + 7));
+        const d = parseValue(new Lexer(this.bytes, t.index + 7, this.meter));
         if (d instanceof PDFDict && d.has('Root')) trailer = d;
-      } catch {
-        // ignore a broken trailer
+      } catch (err) {
+        rethrowLimit(err); // otherwise ignore a broken trailer
       }
     }
     // Objects packed in object streams, and xref streams as trailers.
@@ -258,7 +295,8 @@ export class PDFDocument {
       let v;
       try {
         v = this.getObject(num, e.gen);
-      } catch {
+      } catch (err) {
+        rethrowLimit(err);
         continue;
       }
       if (!(v instanceof PDFStream)) continue;
@@ -267,7 +305,8 @@ export class PDFDocument {
         let objs;
         try {
           objs = this.objectStream(num);
-        } catch {
+        } catch (err) {
+          rethrowLimit(err);
           continue;
         }
         objs.forEach((o, idx) => {
@@ -283,8 +322,8 @@ export class PDFDocument {
           if (v instanceof PDFDict && isName(v.get('Type'), 'Catalog')) {
             trailer = new PDFDict().set('Root', new PDFRef(num, e.type === 'n' ? e.gen : 0));
           }
-        } catch {
-          // skip
+        } catch (err) {
+          rethrowLimit(err); // otherwise skip
         }
       }
     }
@@ -298,7 +337,7 @@ export class PDFDocument {
   // `n g obj value [stream ... endstream]` at byte offset `at`:
   // { num, gen, value } or null when there is no object header there.
   parseIndirectAt(at) {
-    const lx = new Lexer(this.bytes, at);
+    const lx = new Lexer(this.bytes, at, this.meter);
     const a = lx.next();
     const b = lx.next();
     const c = lx.next();
@@ -321,7 +360,8 @@ export class PDFDocument {
     if (len instanceof PDFRef) {
       try {
         len = len.num === num ? null : this.getObject(len.num, len.gen);
-      } catch {
+      } catch (err) {
+        rethrowLimit(err);
         len = null;
       }
     }
@@ -332,6 +372,7 @@ export class PDFDocument {
     }
     // /Length is wrong or missing: end at `endstream`.
     let end = this.src.indexOf('endstream', start);
+    this.charge((end < 0 ? b.length : end) - start);
     if (end < 0) throw new ParseError('stream without endstream');
     if (b[end - 1] === 10) end--;
     if (b[end - 1] === 13) end--;
@@ -347,7 +388,8 @@ export class PDFDocument {
       let obj = null;
       try {
         obj = this.parseIndirectAt(e.offset);
-      } catch {
+      } catch (err) {
+        rethrowLimit(err);
         obj = null;
       }
       if (!obj || obj.num !== num) {
@@ -364,15 +406,31 @@ export class PDFDocument {
     return value;
   }
 
+  // Charge `n` bytes of work that did not go through a Lexer.
+  charge(n) {
+    if ((this.meter.left -= Math.max(1, n)) < 0) throw new WorkLimitError();
+  }
+
+  // Every `num gen obj` header in the file: num -> { offset, gen }, the
+  // last one winning. One scan, kept: scanning once per misplaced object
+  // would take minutes on a file whose offsets are all off.
+  headers() {
+    if (!this.headerIndex) {
+      this.headerIndex = new Map();
+      const re = /(?<![0-9])(\d{1,10})[\0\t\n\f\r ]+(\d{1,5})[\0\t\n\f\r ]+obj(?![A-Za-z])/g;
+      let m;
+      while ((m = re.exec(this.src))) this.headerIndex.set(+m[1], { offset: m.index, gen: +m[2] });
+    }
+    return this.headerIndex;
+  }
+
   scanFor(num) {
-    const re = new RegExp(`(?<![0-9])${num}[\\0\\t\\n\\f\\r ]+(\\d{1,5})[\\0\\t\\n\\f\\r ]+obj(?![A-Za-z])`, 'g');
-    let last = null;
-    let m;
-    while ((m = re.exec(this.src))) last = m.index;
-    if (last == null) return null;
+    const h = this.headers().get(num);
+    if (!h) return null;
     try {
-      return this.parseIndirectAt(last);
-    } catch {
+      return this.parseIndirectAt(h.offset);
+    } catch (err) {
+      rethrowLimit(err);
       return null;
     }
   }
@@ -384,10 +442,12 @@ export class PDFDocument {
     const stm = this.getObject(num);
     if (!(stm instanceof PDFStream) || !isName(stm.dict.get('Type'), 'ObjStm')) throw new PDFError(`object ${num} is not an object stream`);
     const data = this.decodeStream(stm);
+    // Unpacked bytes are new bytes to read: they get their share of the work limit.
+    this.meter.left += WORK_PASSES * data.length;
     const n = stm.dict.get('N');
     const first = stm.dict.get('First');
     if (typeof n !== 'number' || typeof first !== 'number') throw new PDFError('bad object stream');
-    const lx = new Lexer(data, 0);
+    const lx = new Lexer(data, 0, this.meter);
     const heads = [];
     for (let i = 0; i < n; i++) {
       const a = lx.next();
@@ -396,11 +456,12 @@ export class PDFDocument {
       heads.push([a.v, b.v]);
     }
     const objs = heads.map(([onum, off]) => {
-      const vl = new Lexer(data, first + off);
+      const vl = new Lexer(data, first + off, this.meter);
       let value;
       try {
         value = parseValue(vl);
-      } catch {
+      } catch (err) {
+        rethrowLimit(err);
         value = null;
       }
       return { num: onum, value };
@@ -426,11 +487,17 @@ export class PDFDocument {
       parms = [parms];
     } else if (!Array.isArray(parms)) parms = filters.map(() => parms);
     let data = stream.data;
+    const tooBig = () => new PDFLimitError(`A compressed stream in this PDF unpacks to more than ${sizeText(this.maxInflate)}, more than metaset will hold in memory.`);
     filters.forEach((f, i) => {
       f = this.resolve(f);
       const name = f instanceof PDFName ? f.name : '';
       if (name === 'FlateDecode' || name === 'Fl') {
-        data = inflate(data);
+        try {
+          data = inflate(data, { max: this.maxInflate });
+        } catch (err) {
+          if (err instanceof InflateLimitError) throw tooBig();
+          throw err;
+        }
         const p = this.resolve(parms[i]);
         if (p instanceof PDFDict) {
           const pred = p.get('Predictor') ?? 1;
@@ -438,7 +505,14 @@ export class PDFDocument {
           else if (pred !== 1) throw new PDFError(`predictor ${pred} not supported`);
         }
       } else if (name === 'ASCIIHexDecode' || name === 'AHx') data = asciiHex(data);
-      else if (name === 'ASCII85Decode' || name === 'A85') data = ascii85(data);
+      else if (name === 'ASCII85Decode' || name === 'A85') {
+        try {
+          data = ascii85(data, this.maxInflate);
+        } catch (err) {
+          if (err instanceof InflateLimitError) throw tooBig();
+          throw err;
+        }
+      }
       else throw new PDFError(`filter ${name || '?'} not supported`);
     });
     return data;

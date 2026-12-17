@@ -1,0 +1,386 @@
+// Metadata inside the image data of a PDF: a JPEG (DCTDecode) can carry
+// EXIF (camera make, serial number, GPS position, owner, software), XMP,
+// Photoshop resources and comments in its own segments, and a JPEG 2000
+// (JPXDecode) the same in XML and UUID boxes. None of it changes the
+// picture, and PDF readers ignore it. A PNG (in Office media parts) keeps
+// text in tEXt, zTXt and iTXt chunks (Author, Software, XMP) and EXIF in eXIf.
+//
+//   jpegMetadata(bytes) -> ['EXIF', 'XMP', ...]  what a JPEG carries ([] if none)
+//   stripJpeg(bytes)    -> Uint8Array | null     without it; null: nothing to
+//                                                remove, or not a JPEG we can walk
+//   jpxMetadata(bytes), stripJpx(bytes)          the same for JPEG 2000
+//   pngMetadata(bytes), stripPng(bytes)          the same for PNG (whole chunks
+//                                                go; only a kept Orientation
+//                                                gets a new eXIf chunk and CRC)
+//   fileMetadata(bytes), stripFile(bytes)        any of the three, by its signature
+//
+// Kept on purpose: JFIF (APP0), ICC colour profiles (APP2), Adobe (APP14,
+// it says how the colours are stored), tables and scans, and the comment a
+// JPEG 2000 codestream may hold (it names the encoder, not a person). A
+// photo turned by its EXIF Orientation keeps that one tag, in an EXIF block
+// that holds nothing else, so apps that honour it show the picture the same
+// way up.
+
+// ---------------------------------------------------------------- JPEG
+
+const latin = (d, at, n) => String.fromCharCode(...d.subarray(at, Math.min(d.length, at + n)));
+
+// ---- EXIF (a TIFF structure): the Orientation tag, and a block with only it
+
+// IFD0 of a TIFF block: { le, at, count } or null.
+function ifd0(t) {
+  if (t.length < 8) return null;
+  const le = t[0] === 0x49 && t[1] === 0x49;
+  if (!le && !(t[0] === 0x4d && t[1] === 0x4d)) return null;
+  const u16 = (o) => (le ? t[o] | (t[o + 1] << 8) : (t[o] << 8) | t[o + 1]);
+  const u32 = (o) => (le ? (t[o] | (t[o + 1] << 8) | (t[o + 2] << 16) | (t[o + 3] << 24)) >>> 0 : ((t[o] << 24) | (t[o + 1] << 16) | (t[o + 2] << 8) | t[o + 3]) >>> 0);
+  const at = u32(4);
+  if (at < 8 || at + 2 > t.length) return null;
+  const count = u16(at);
+  if (at + 2 + count * 12 > t.length) return null;
+  return { u16, u32, at, count };
+}
+
+// 2..8 when the picture is turned or mirrored, else null.
+function orientation(t) {
+  const i = ifd0(t);
+  if (!i) return null;
+  for (let n = 0; n < i.count; n++) {
+    const e = i.at + 2 + n * 12;
+    if (i.u16(e) === 0x0112 && i.u16(e + 2) === 3) {
+      const v = i.u16(e + 8);
+      return v >= 2 && v <= 8 ? v : null;
+    }
+  }
+  return null;
+}
+
+// A block that holds the Orientation tag and nothing else: not metadata.
+function orientationOnly(t) {
+  const i = ifd0(t);
+  if (!i || i.count !== 1 || i.u16(i.at + 2) !== 0x0112) return false;
+  const next = i.at + 2 + 12;
+  return next + 4 <= t.length && i.u32(next) === 0 && t.length <= next + 4 + 8;
+}
+
+// Big-endian TIFF: header, IFD0 with one entry (Orientation), no next IFD.
+const orientationTiff = (v) => new Uint8Array([0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, v, 0, 0, 0, 0, 0, 0]);
+
+const concat = (pieces) => {
+  const out = new Uint8Array(pieces.reduce((n, x) => n + x.length, 0));
+  let o = 0;
+  for (const x of pieces) {
+    out.set(x, o);
+    o += x.length;
+  }
+  return out;
+};
+
+// What a marker segment is, if it is metadata: its label, else null.
+function jpegKind(d, marker, at, len) {
+  const head = latin(d, at + 4, Math.min(len - 2, 32));
+  if (marker === 0xe1) {
+    if (head.startsWith('Exif')) return orientationOnly(d.subarray(at + 10, at + 2 + len)) ? null : 'EXIF';
+    if (head.startsWith('http://ns.adobe.com/xap/') || head.startsWith('http://ns.adobe.com/xmp/')) return 'XMP';
+    return 'APP1';
+  }
+  if (marker === 0xe2 && head.startsWith('MPF\0')) return 'MPF'; // offsets of pictures appended after the first
+  if (marker === 0xec) return 'APP12'; // "Ducky" (Save for Web: quality and copyright) or old camera info
+  if (marker === 0xed) return 'Photoshop';
+  if (marker === 0xfe) return 'comment';
+  return null;
+}
+
+// Walk the markers: { parts: [[start, end, kind|null, marker, stray]], end }
+// or null when the data does not walk as a JPEG. start includes any 0xFF fill
+// bytes; marker is where the segment's own 0xFF xx is. Scans are followed to
+// their next marker, so progressive files (several scans, tables between
+// them) walk too. Stray bytes between segments are skipped as libjpeg and
+// pdf.js do (up to the next 0xFF that starts a marker); they are a part of
+// their own with stray set, which decoders ignore and stripJpeg leaves out.
+function walkJpeg(d) {
+  const w = walkMarkers(d);
+  if (w) markC2pa(d, w.parts);
+  return w;
+}
+
+function walkMarkers(d) {
+  if (!(d instanceof Uint8Array) || d.length < 4 || d[0] !== 0xff || d[1] !== 0xd8) return null;
+  const parts = [[0, 2, null]];
+  let p = 2;
+  while (p < d.length) {
+    if (d[p] !== 0xff) {
+      let s = p;
+      for (;;) {
+        while (s < d.length && d[s] !== 0xff) s++;
+        let t = s;
+        while (t < d.length && d[t] === 0xff) t++;
+        if (t >= d.length) return null;
+        if (d[t] !== 0x00) break;
+        s = t + 1; // 0xFF00 is not a marker either
+      }
+      parts.push([p, s, null, undefined, true]);
+      p = s;
+      continue;
+    }
+    let q = p;
+    while (q < d.length && d[q] === 0xff) q++; // fill bytes
+    if (q >= d.length) return null;
+    const m = d[q];
+    const at = q - 1;
+    if (m === 0xd9) return { parts: [...parts, [p, q + 1, null]], end: q + 1 };
+    if (m === 0x01 || (m >= 0xd0 && m <= 0xd7)) {
+      parts.push([p, q + 1, null]);
+      p = q + 1;
+      continue;
+    }
+    if (m === 0x00 || m === 0xd8 || q + 2 >= d.length) return null;
+    const len = (d[q + 1] << 8) | d[q + 2];
+    if (len < 2 || q + 1 + len > d.length) return null;
+    let end = q + 1 + len;
+    const kind = jpegKind(d, m, at, len);
+    if (m === 0xda) {
+      // Entropy-coded data: up to the next marker that is not 0xFF00 or a restart.
+      while (end < d.length) {
+        if (d[end] === 0xff && end + 1 < d.length) {
+          const n = d[end + 1];
+          if (n !== 0x00 && n !== 0xff && !(n >= 0xd0 && n <= 0xd7)) break;
+        }
+        end++;
+      }
+      if (end >= d.length) return { parts: [...parts, [p, d.length, null]], end: d.length }; // cut short: keep the rest
+    }
+    parts.push([p, end, kind, at]);
+    p = end;
+  }
+  return null;
+}
+
+// Content Credentials (C2PA) in APP11: JUMBF boxes split over segments that
+// share a box instance number (En). The first segment's description box
+// ('jumd') has the C2PA type, whose UUID starts with the bytes "c2pa"; every
+// segment of that instance goes. Other APP11 data (JPEG XT) stays.
+function markC2pa(d, parts) {
+  const app11 = parts.filter(([, , , at]) => at !== undefined && d[at + 1] === 0xeb && latin(d, at + 4, 2) === 'JP');
+  const en = (at) => (d[at + 6] << 8) | d[at + 7];
+  const c2pa = new Set(app11.filter(([, b, , at]) => latin(d, at + 12, Math.min(80, b - at - 12)).includes('jumdc2pa')).map(([, , , at]) => en(at)));
+  for (const x of app11) if (c2pa.has(en(x[3]))) x[2] = 'Content Credentials';
+}
+
+// Bytes after the end of the picture that are more than line breaks: phones
+// append a second picture there (a depth or gain map) with its own EXIF.
+const trailing = (d, end) => d.subarray(end).some((b) => b !== 0x0a && b !== 0x0d && b !== 0x20 && b !== 0x09 && b !== 0x00);
+
+export function jpegMetadata(d) {
+  const w = walkJpeg(d);
+  if (!w) return [];
+  const kinds = new Set(w.parts.map(([, , k]) => k).filter(Boolean));
+  if (trailing(d, w.end)) kinds.add('appended data');
+  return [...kinds];
+}
+
+export function stripJpeg(d) {
+  const w = walkJpeg(d);
+  if (!w) return null;
+  if (w.parts.every(([, , k]) => !k) && !trailing(d, w.end)) return null;
+  const pieces = [];
+  let turned = false; // the first EXIF block's Orientation, put back once
+  for (const [a, b, k, at, stray] of w.parts) {
+    if (stray) continue;
+    if (!k) pieces.push(d.subarray(a, b));
+    else if (k === 'EXIF' && !turned) {
+      turned = true;
+      const v = orientation(d.subarray(at + 10, b));
+      if (v) {
+        const body = concat([new Uint8Array([0x45, 0x78, 0x69, 0x66, 0, 0]), orientationTiff(v)]);
+        pieces.push(new Uint8Array([0xff, 0xe1, (body.length + 2) >> 8, (body.length + 2) & 0xff]), body);
+      }
+    }
+  }
+  return concat(pieces);
+}
+
+// ---------------------------------------------------------------- JPEG 2000
+
+const JPX_DROP = { 'xml ': 'XML', uuid: 'UUID', uinf: 'UUID', jp2i: 'IPR' };
+// Superboxes: boxes made of boxes, looked into for metadata and fragment tables.
+const JPX_SUPER = new Set(['jp2h', 'res ', 'uinf', 'asoc', 'jpch', 'jplh', 'cgrp', 'ftbl', 'comp', 'drep', 'jumb']);
+
+// Boxes between `from` and `to`: [[start, end, type, header]] or null (broken).
+function boxesIn(d, from, to) {
+  const boxes = [];
+  let p = from;
+  while (p < to) {
+    if (p + 8 > to) return null;
+    let len = ((d[p] << 24) | (d[p + 1] << 16) | (d[p + 2] << 8) | d[p + 3]) >>> 0;
+    const type = latin(d, p + 4, 4);
+    let header = 8;
+    if (len === 1) {
+      if (p + 16 > to) return null;
+      const hi = ((d[p + 8] << 24) | (d[p + 9] << 16) | (d[p + 10] << 8) | d[p + 11]) >>> 0;
+      const lo = ((d[p + 12] << 24) | (d[p + 13] << 16) | (d[p + 14] << 8) | d[p + 15]) >>> 0;
+      len = hi * 2 ** 32 + lo;
+      header = 16;
+      if (len < 16) return null;
+    } else if (len === 0) len = to - p; // the last box runs to the end
+    else if (len < 8) return null;
+    if (p + len > to) return null;
+    boxes.push([p, p + len, type, header]);
+    p += len;
+  }
+  return boxes;
+}
+
+// Top-level boxes, or null (a bare codestream, or broken).
+function walkJpx(d) {
+  if (!(d instanceof Uint8Array) || d.length < 12 || latin(d, 4, 4) !== 'jP  ') return null;
+  return boxesIn(d, 0, d.length);
+}
+
+// The types of the boxes inside a superbox, at any depth (what walks).
+function nestedTypes(d, [a, b, type, header], out = new Set(), depth = 0) {
+  if (!JPX_SUPER.has(type) || depth > 32) return out;
+  for (const x of boxesIn(d, a + header, b) ?? []) {
+    out.add(x[2]);
+    nestedTypes(d, x, out, depth + 1);
+  }
+  return out;
+}
+
+// What a top-level box holds that is metadata: { kinds, drop }. A box in
+// JPX_DROP goes whole; so does an association (asoc), which only ties
+// labels and metadata to the picture. Metadata deeper in other boxes is
+// reported but stays: taking it out would mean rewriting those boxes.
+function jpxBox(d, box) {
+  const t = box[2];
+  if (JPX_DROP[t]) return { kinds: [JPX_DROP[t]], drop: true };
+  // Content Credentials (C2PA): a JUMBF box whose description has the C2PA type.
+  if (t === 'jumb' && latin(d, box[0] + box[3] + 4, 8) === 'jumdc2pa') return { kinds: ['Content Credentials'], drop: true };
+  const kinds = [...nestedTypes(d, box)].map((x) => JPX_DROP[x]).filter(Boolean);
+  return { kinds, drop: t === 'asoc' && kinds.length > 0 };
+}
+
+export function jpxMetadata(d) {
+  const boxes = walkJpx(d);
+  return boxes ? [...new Set(boxes.flatMap((b) => jpxBox(d, b).kinds))] : [];
+}
+
+export function stripJpx(d) {
+  const boxes = walkJpx(d);
+  // A fragment table points at codestream bytes by their offset in the file:
+  // taking a box out before them would break the picture.
+  if (!boxes || boxes.some((b) => b[2] === 'ftbl' || nestedTypes(d, b).has('ftbl'))) return null;
+  const keep = boxes.filter((b) => !jpxBox(d, b).drop);
+  if (keep.length === boxes.length) return null;
+  const out = new Uint8Array(keep.reduce((n, [a, b]) => n + b - a, 0));
+  let o = 0;
+  for (const [a, b] of keep) {
+    out.set(d.subarray(a, b), o);
+    o += b - a;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- PNG
+
+const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+// Kept: everything else, colour (iCCP, sRGB, gAMA, cHRM), pHYs, the image.
+const PNG_DROP = { tEXt: 'text', zTXt: 'text', iTXt: 'text', eXIf: 'EXIF', tIME: 'time', caBX: 'Content Credentials' };
+
+let CRC_TABLE = null;
+function crc32(bytes) {
+  if (!CRC_TABLE) {
+    CRC_TABLE = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      CRC_TABLE[n] = c >>> 0;
+    }
+  }
+  let c = ~0;
+  for (const b of bytes) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return ~c >>> 0;
+}
+
+const pngChunk = (type, body) => {
+  const t = new Uint8Array([...type].map((ch) => ch.charCodeAt(0)));
+  const crc = crc32(concat([t, body]));
+  const n = body.length;
+  return concat([new Uint8Array([n >>> 24, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]), t, body,
+    new Uint8Array([crc >>> 24, (crc >>> 16) & 0xff, (crc >>> 8) & 0xff, crc & 0xff])]);
+};
+// The kind of a chunk that goes, or null (an eXIf with only Orientation stays).
+const pngKind = (d, [a, b, t]) => (t === 'eXIf' && orientationOnly(d.subarray(a + 8, b - 4)) ? null : PNG_DROP[t] ?? null);
+
+// Chunks: { parts: [[start, end, type]], end } or null when it is not a PNG
+// that walks (a broken length, or no IEND).
+function walkPng(d) {
+  if (!(d instanceof Uint8Array) || d.length < 8 || PNG_SIG.some((b, i) => d[i] !== b)) return null;
+  const parts = [[0, 8, null]];
+  let p = 8;
+  while (p + 12 <= d.length) {
+    const len = ((d[p] << 24) | (d[p + 1] << 16) | (d[p + 2] << 8) | d[p + 3]) >>> 0;
+    const type = latin(d, p + 4, 4);
+    if (!/^[A-Za-z]{4}$/.test(type) || p + 12 + len > d.length) return null;
+    parts.push([p, p + 12 + len, type]);
+    p += 12 + len;
+    if (type === 'IEND') return { parts, end: p };
+  }
+  return null;
+}
+
+export function pngMetadata(d) {
+  const w = walkPng(d);
+  if (!w) return [];
+  const kinds = new Set(w.parts.map((x) => pngKind(d, x)).filter(Boolean));
+  if (trailing(d, w.end)) kinds.add('appended data');
+  return [...kinds];
+}
+
+export function stripPng(d) {
+  const w = walkPng(d);
+  if (!w) return null;
+  if (w.parts.every((x) => !pngKind(d, x)) && !trailing(d, w.end)) return null;
+  const pieces = [];
+  for (const x of w.parts) {
+    const [a, b, t] = x;
+    if (!pngKind(d, x)) pieces.push(d.subarray(a, b));
+    else if (t === 'eXIf') {
+      const v = orientation(d.subarray(a + 8, b - 4));
+      if (v) pieces.push(pngChunk('eXIf', orientationTiff(v)));
+    }
+  }
+  return concat(pieces);
+}
+
+// ---------------------------------------------------------------- by signature
+
+// 'jpeg', 'png', 'jpx' or null, from the first 8 bytes.
+export const pictureType = (d) => {
+  if (!(d instanceof Uint8Array) || d.length < 8) return null;
+  if (d[0] === 0xff && d[1] === 0xd8) return 'jpeg';
+  if (PNG_SIG.every((b, i) => d[i] === b)) return 'png';
+  if (latin(d, 4, 4) === 'jP  ') return 'jpx';
+  return null;
+};
+const BY = {
+  jpeg: [jpegMetadata, stripJpeg], png: [pngMetadata, stripPng], jpx: [jpxMetadata, stripJpx],
+};
+export const fileMetadata = (d) => (BY[pictureType(d)]?.[0](d) ?? []);
+export const stripFile = (d) => (BY[pictureType(d)]?.[1](d) ?? null);
+
+// ---------------------------------------------------------------- in a PDF
+
+// 'jpeg', 'jpx' or null, from a stream's /Filter (names, already resolved).
+// Only a lone image filter: data under another filter would need re-encoding.
+export function imageCodec(filters) {
+  const f = Array.isArray(filters) ? filters : [filters];
+  if (f.length !== 1) return null;
+  const name = f[0]?.name;
+  if (name === 'DCTDecode' || name === 'DCT') return 'jpeg';
+  if (name === 'JPXDecode') return 'jpx';
+  return null;
+}
+
+export const imageDataMetadata = (codec, d) => (codec === 'jpeg' ? jpegMetadata(d) : codec === 'jpx' ? jpxMetadata(d) : []);
+export const stripImageData = (codec, d) => (codec === 'jpeg' ? stripJpeg(d) : codec === 'jpx' ? stripJpx(d) : null);

@@ -6,7 +6,7 @@
 // revalidation when nothing changed), so a new deploy shows on the next
 // visit. The cache answers only when the network fails or is very slow.
 
-const CACHE_VERSION = 'v10';
+const CACHE_VERSION = 'v29';
 const CACHE_NAME = `metaset-${CACHE_VERSION}`;
 const NETWORK_TIMEOUT_MS = 4000;
 
@@ -23,6 +23,7 @@ const PRECACHE = [
   'src/verify.js',
   'src/pdf.js',
   'src/pdf-warnings.js',
+  'src/image-meta.js',
   'src/document.js',
   'src/objects.js',
   'src/text.js',

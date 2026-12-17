@@ -75,12 +75,24 @@ const pdftexOf = (c) => PDFTEX.find((x) => x.value === c.pdftex) ?? PDFTEX[0];
 
 // File-level traits from the research (high confidence unless noted).
 // Quartz: %PDF-1.3, its own binary line, no XMP, UTC dates as Z00'00',
-// /ID as two identical lowercase hex strings.
+// /ID as two identical lowercase hex strings, Info and trailer as
+// "<< /Key value >>" broken at 73 columns (checked against system PDFs).
 const QUARTZ_WRITE = {
   pdfVersion: '1.3', xmp: false, dateStyle: 'quartz',
   binaryComment: '%\xc4\xe5\xf2\xe5\xeb\xa7\xf3\xa0\xd0\xc4\xc6',
   infoOrder: ['Title', 'Producer', 'Creator', 'CreationDate', 'ModDate'],
   trailerId: 'lower',
+  syntax: 'quartz', // every object, the xref and trailer laid out as Quartz does
+};
+// From macOS 26.4 fresh Quartz files start Info with /CreationDate (26.0 and
+// 26.2 still wrote /Producer first). The real files only hold Producer and the
+// dates; Title before Producer and Creator after it is a guess carried over
+// from the older order.
+const quartzWrite = (macos) => {
+  const [major, minor = 0] = String(macos ?? '').split('|')[0].split('.').map(Number);
+  return major > 26 || (major === 26 && minor >= 4)
+    ? { ...QUARTZ_WRITE, infoOrder: ['CreationDate', 'Title', 'Producer', 'Creator', 'ModDate'] }
+    : QUARTZ_WRITE;
 };
 // Skia (Chrome, Google Docs): %PDF-1.4, no XMP, no /ID, UTC dates as +00'00'.
 const SKIA_WRITE = {
@@ -98,9 +110,24 @@ const MAC_PRINT_APPS = [
 
 const MS365 = 'Microsoft® Word for Microsoft 365';
 
+// The zip headers Office gives every part it writes, seen in the Office
+// files inside Excel.app 16.115 and PowerPoint.app 16.115 (Solver.xlam,
+// ATPVBAEN/FUNCRES/PROCDB.XLAM, the .thmx themes) and in FontTemplate.xlsx
+// (Excel 2011 for Mac) in Pages/Numbers/Keynote.app: version made by 45
+// (MS-DOS), flags 6 (deflate, superfast), deflated, 1980-01-01 00:00.
+const OFFICE_ZIP = { versionMadeBy: 45, flags: 6, dosEpoch: true };
+// Excel also leaves room to grow (a 0xA220 extra field in the local header)
+// after these parts, and writes app.xml in this order (all five files).
+const EXCEL_ZIP = {
+  ...OFFICE_ZIP,
+  growthHint: { '[Content_Types].xml': 512, '_rels/.rels': 512, 'docProps/core.xml': 256, 'docProps/app.xml': 256 },
+};
+const EXCEL_APP_ORDER = ['Application', 'DocSecurity', 'ScaleCrop', 'HeadingPairs', 'TitlesOfParts', 'Company', 'LinksUpToDate', 'SharedDoc', 'HyperlinksChanged', 'AppVersion'];
+
 // Office (OOXML docProps) facts from the research, per file kind.
 //   app:      the app.xml strings the app writes (Application, AppVersion, Template)
-//   write:    how it writes the two core dates (see above)
+//   write:    how it writes the two core dates (see above), and for
+//             Microsoft's apps its zip headers (zip) and app.xml order (appOrder)
 //   absent:   core fields the app does not write
 //   label, name: what the preset is called for that kind
 //   notes:    one or two plain sentences for the form
@@ -110,7 +137,7 @@ const MS_OFFICE = {
   docx: {
     label: 'Microsoft Word for Microsoft 365 (Windows or Mac)', name: 'Word',
     app: { Application: 'Microsoft Office Word', AppVersion: '16.0000', Template: 'Normal.dotm' },
-    write: { officeDates: 'minute', datesResearched: true },
+    write: { officeDates: 'minute', datesResearched: true, zip: OFFICE_ZIP },
     absent: [],
     notes: ['Word stores both times in UTC and sets the seconds to 00.'],
   },
@@ -118,7 +145,7 @@ const MS_OFFICE = {
   xlsx: {
     label: 'Microsoft Excel for Microsoft 365 (Windows)', name: 'Excel',
     app: { Application: 'Microsoft Excel', AppVersion: '16.0300' },
-    write: { officeDates: 'second', datesResearched: true },
+    write: { officeDates: 'second', datesResearched: true, zip: EXCEL_ZIP, appOrder: EXCEL_APP_ORDER },
     absent: ['revision'],
     notes: ['Excel stores both times in UTC to the second and writes no revision number.'],
   },
@@ -126,7 +153,7 @@ const MS_OFFICE = {
   pptx: {
     label: 'Microsoft PowerPoint for Microsoft 365 (Windows)', name: 'PowerPoint',
     app: { Application: 'Microsoft Office PowerPoint', AppVersion: '16.0000' },
-    write: { officeDates: 'second', datesResearched: false },
+    write: { officeDates: 'second', datesResearched: false, zip: OFFICE_ZIP },
     absent: [],
     notes: ['These are the app name and version PowerPoint writes. How PowerPoint writes its dates was not checked, so metaset writes them the usual way, in UTC to the second.'],
   },
@@ -175,7 +202,7 @@ export const PRESETS = [
     dates: 'utc-z',
     sameDates: true,
     absent: [],
-    build: (c) => ({ fields: { Creator: 'Pages', Producer: quartzProducer(c.macos) }, write: QUARTZ_WRITE }),
+    build: (c) => ({ fields: { Creator: 'Pages', Producer: quartzProducer(c.macos) }, write: quartzWrite(c.macos) }),
     notes: ['Pages writes both times in UTC. It sets the title to the document name and leaves the author empty unless you set one.'],
   },
   {
@@ -190,7 +217,7 @@ export const PRESETS = [
     dates: 'utc-z',
     sameDates: true,
     absent: (c) => (c.app === '' ? ['Creator'] : []),
-    build: (c) => ({ fields: { Creator: c.app || null, Producer: quartzProducer(c.macos) }, write: QUARTZ_WRITE }),
+    build: (c) => ({ fields: { Creator: c.app || null, Producer: quartzProducer(c.macos) }, write: quartzWrite(c.macos) }),
     notes: ['The Mac writes both times in UTC.'],
   },
   {

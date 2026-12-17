@@ -1,9 +1,12 @@
 // Things in a PDF that can name people or tell its history, outside the
 // Info dictionary and the XMP packet: comment authors, attachments, filled
-// form fields, document JavaScript, app private data on pages and XMP on
-// images. Read only: this module reports them. The writer leaves out
-// /PieceInfo, /LastModified and nested XMP, and on request (opt-in options
-// of writeMetadata) changes comment authors or removes attachments and scripts.
+// form fields, document JavaScript, app private data on pages, XMP on
+// images, camera data (EXIF and the like) inside JPEG images, and the Info
+// that pdfTeX and LuaTeX copy from an included PDF figure (/PTEX.InfoDict,
+// /PTEX.FileName). Read only: this module reports them. The writer leaves
+// out /PieceInfo, /LastModified, nested XMP, the camera data and the figure
+// Info, and on request (opt-in options of
+// writeMetadata) changes comment authors or removes attachments and scripts.
 //
 //   pdfWarnings(doc) -> [{ type, message, names, count, ...extra }]
 //
@@ -11,6 +14,7 @@
 
 import { PDFDict, PDFName, PDFRef, PDFStream, PDFString } from './objects.js';
 import { decodeText, parsePdfDate, partsToIso } from './text.js';
+import { imageCodec, imageDataMetadata } from './image-meta.js';
 
 const MAX_DEPTH = 64;
 const MAX_NODES = 100000;
@@ -154,10 +158,24 @@ function countScripts(doc, catalog) {
   return n;
 }
 
-// Images (and form drawings' images) with their own XMP packet, counted once each.
-function imagesWithXmp(doc, pages) {
+// Images (and form drawings' images, and page thumbnails), counted once each:
+// { xmp: with their own XMP packet, camera: with metadata inside the image
+// data, kinds: what that is ('EXIF', 'XMP', 'Photoshop', 'comment'...),
+// figures: forms with pdfTeX's /PTEX.* keys, figureNames: the authors in
+// their /PTEX.InfoDict, figureFiles: their /PTEX.FileName }.
+function imageFindings(doc, pages) {
   const found = new Set();
+  const figures = new Set();
+  const figureNames = [];
+  const figureFiles = [];
+  const camera = new Set();
+  const kinds = new Set();
   const seen = new Set();
+  const inData = (s, id) => {
+    const k = imageDataMetadata(imageCodec(doc.resolve(s.dict.get('Filter'))), s.data);
+    if (k.length) camera.add(id);
+    for (const x of k) kinds.add(x);
+  };
   const visitResources = (res, depth) => {
     res = doc.resolve(res);
     if (!(res instanceof PDFDict) || depth > 16) return;
@@ -173,12 +191,29 @@ function imagesWithXmp(doc, pages) {
       const s = doc.resolve(ref);
       if (!(s instanceof PDFStream)) continue;
       const sub = s.dict.nameOf('Subtype');
-      if (sub === 'Image' && doc.resolve(s.dict.get('Metadata')) instanceof PDFStream) found.add(id ?? `${found.size}#direct`);
-      else if (sub === 'Form') visitResources(s.dict.get('Resources'), depth + 1);
+      if (sub === 'Image') {
+        if (doc.resolve(s.dict.get('Metadata')) instanceof PDFStream) found.add(id ?? `${found.size}#direct`);
+        inData(s, id ?? `${camera.size}#direct`);
+      } else if (sub === 'Form') {
+        if (s.dict.keys().some((k) => k.startsWith('PTEX.'))) {
+          figures.add(id ?? `${figures.size}#direct`);
+          const info = doc.resolve(s.dict.get('PTEX.InfoDict'));
+          if (info instanceof PDFDict) figureNames.push(textOf(doc, info.get('Author')));
+          figureFiles.push(textOf(doc, s.dict.get('PTEX.FileName')));
+        }
+        visitResources(s.dict.get('Resources'), depth + 1);
+      }
     }
   };
-  for (const p of pages) visitResources(p.get('Resources'), 0);
-  return found.size;
+  for (const p of pages) {
+    visitResources(p.get('Resources'), 0);
+    const thumb = p.get('Thumb');
+    const t = doc.resolve(thumb);
+    if (t instanceof PDFStream) inData(t, thumb instanceof PDFRef ? thumb.key : `${camera.size}#thumb`);
+  }
+  return {
+    xmp: found.size, camera: camera.size, kinds: [...kinds].sort(), figures: figures.size, figureNames: uniq(figureNames), figureFiles: uniq(figureFiles),
+  };
 }
 
 const listDates = (dates) => {
@@ -295,13 +330,40 @@ export function pdfWarnings(doc) {
   }
 
   // ---- XMP on images (dropped on save)
-  const nImg = imagesWithXmp(doc, pages);
+  const images = imageFindings(doc, pages);
+  const nImg = images.xmp;
   if (nImg) {
     warnings.push({
       type: 'image-xmp',
       message: `${nImg === 1 ? '1 image has its' : `${nImg} images have their`} own XMP metadata; metaset leaves it out of the new copy.`,
       names: [],
       count: nImg,
+      dropped: true,
+    });
+  }
+
+  // ---- EXIF, XMP, Photoshop data and comments inside JPEG images (dropped on save)
+  const nCam = images.camera;
+  if (nCam) {
+    warnings.push({
+      type: 'image-camera-data',
+      message: `${nCam === 1 ? '1 image carries' : `${nCam} images carry`} camera or editing data inside the picture (${images.kinds.join(', ')}); metaset leaves it out of the new copy.`,
+      names: [],
+      count: nCam,
+      kinds: images.kinds,
+      dropped: true,
+    });
+  }
+
+  // ---- an included figure's own Info, copied by pdfTeX or LuaTeX (dropped on save)
+  const nFig = images.figures;
+  if (nFig) {
+    warnings.push({
+      type: 'figure-info',
+      message: `${nFig === 1 ? '1 figure keeps' : `${nFig} figures keep`} the Info and file name of the PDF ${nFig === 1 ? 'it was' : 'they were'} made from (/PTEX.InfoDict, /PTEX.FileName); metaset leaves them out of the new copy.`,
+      names: images.figureNames,
+      count: nFig,
+      files: images.figureFiles,
       dropped: true,
     });
   }
