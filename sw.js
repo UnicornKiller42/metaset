@@ -1,9 +1,14 @@
 // metaset service worker: keeps the app available offline. It caches only
-// the app's own files; the documents you open never pass through here.
-// Bump CACHE_VERSION whenever a precached file changes.
+// the app's own files (and the sample files); the documents you open never
+// pass through here. Bump CACHE_VERSION whenever a precached file changes.
+//
+// Network first: when online, every app file is fetched fresh (a cheap
+// revalidation when nothing changed), so a new deploy shows on the next
+// visit. The cache answers only when the network fails or is very slow.
 
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v10';
 const CACHE_NAME = `metaset-${CACHE_VERSION}`;
+const NETWORK_TIMEOUT_MS = 4000;
 
 const PRECACHE = [
   './',
@@ -17,6 +22,7 @@ const PRECACHE = [
   'src/presets.js',
   'src/verify.js',
   'src/pdf.js',
+  'src/pdf-warnings.js',
   'src/document.js',
   'src/objects.js',
   'src/text.js',
@@ -24,6 +30,8 @@ const PRECACHE = [
   'src/inflate.js',
   'src/office.js',
   'src/zip.js',
+  'examples/jane-doe-cv.pdf',
+  'examples/jane-doe-cover-letter.docx',
 ];
 
 self.addEventListener('install', (event) => {
@@ -43,8 +51,6 @@ self.addEventListener('activate', (event) => {
   })());
 });
 
-// Stale-while-revalidate for same-origin GETs: answer from the cache at once,
-// refresh it in the background, and fall back to the cache when offline.
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -53,16 +59,27 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(req, { ignoreSearch: true })
+    // Stored without the query, so ?sample=pdf and plain visits share one entry.
+    const key = new URL(url.pathname, url.origin).href;
+    const network = fetch(new Request(req.url, { cache: 'no-cache', credentials: 'same-origin' }))
+      .then(async (res) => {
+        if (res && res.ok && res.type === 'basic') await cache.put(key, res.clone());
+        return res;
+      })
+      .catch(() => undefined);
+    event.waitUntil(network);
+
+    let timer;
+    const slow = new Promise((resolve) => { timer = setTimeout(resolve, NETWORK_TIMEOUT_MS, 'slow'); });
+    const first = await Promise.race([network, slow]);
+    clearTimeout(timer);
+    if (first && first !== 'slow') return first;
+
+    // Offline, or the network is very slow: answer from the cache.
+    const cached = (await cache.match(key))
+      || (await cache.match(req, { ignoreSearch: true }))
       || (req.mode === 'navigate' ? await cache.match('index.html') : undefined);
-    const network = fetch(req).then((res) => {
-      if (res && res.ok && res.type === 'basic') cache.put(req, res.clone());
-      return res;
-    }).catch(() => undefined);
-    if (cached) {
-      event.waitUntil(network);
-      return cached;
-    }
+    if (cached) return cached;
     const res = await network;
     return res || new Response('Offline, and this file is not cached yet.', { status: 503, headers: { 'Content-Type': 'text/plain' } });
   })());

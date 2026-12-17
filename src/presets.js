@@ -7,11 +7,16 @@
 // (medium), are used here.
 //
 //   PRESETS                         -> the list, in display order
-//   resolvePreset(id, choices, kind) -> { fields, office, absent, dates, sameDates, expected, write, match, notes }
+//   resolvePreset(id, choices, kind) -> { label, appName, fields, office, absent, dates, sameDates, expected, write, notes }
+//   presetLabel(preset, kind)        -> the name to show in the list for that file kind
 //
-// write: the file-level options for writeMetadata (PDF only): the %PDF-
+// write, for a PDF: the file-level options for writeMetadata: the %PDF-
 // header, whether there is an XMP packet, how dates are written, the
 // second (binary) line, the Info key order and the trailer /ID.
+// write, for an Office file: { officeDates: 'minute' | 'second',
+// datesResearched } for writeOfficeMetadata. Every Office app stores
+// dcterms:created and dcterms:modified in UTC as W3CDTF; Word sets the
+// seconds to 00 (2026-11-27T09:57:00Z), Excel keeps them.
 //
 // kind is 'pdf', 'docx', 'xlsx' or 'pptx'.
 
@@ -93,6 +98,53 @@ const MAC_PRINT_APPS = [
 
 const MS365 = 'Microsoft® Word for Microsoft 365';
 
+// Office (OOXML docProps) facts from the research, per file kind.
+//   app:      the app.xml strings the app writes (Application, AppVersion, Template)
+//   write:    how it writes the two core dates (see above)
+//   absent:   core fields the app does not write
+//   label, name: what the preset is called for that kind
+//   notes:    one or two plain sentences for the form
+const MS_OFFICE = {
+  // Word 2016 to 365, Windows and Mac (high): Template Normal.dotm, dates
+  // in UTC with the seconds set to 00.
+  docx: {
+    label: 'Microsoft Word for Microsoft 365 (Windows or Mac)', name: 'Word',
+    app: { Application: 'Microsoft Office Word', AppVersion: '16.0000', Template: 'Normal.dotm' },
+    write: { officeDates: 'minute', datesResearched: true },
+    absent: [],
+    notes: ['Word stores both times in UTC and sets the seconds to 00.'],
+  },
+  // Excel 2016+ (high for 16.0300): no cp:revision, seconds kept.
+  xlsx: {
+    label: 'Microsoft Excel for Microsoft 365 (Windows)', name: 'Excel',
+    app: { Application: 'Microsoft Excel', AppVersion: '16.0300' },
+    write: { officeDates: 'second', datesResearched: true },
+    absent: ['revision'],
+    notes: ['Excel stores both times in UTC to the second and writes no revision number.'],
+  },
+  // PowerPoint (medium): only the app strings are known, not its dates.
+  pptx: {
+    label: 'Microsoft PowerPoint for Microsoft 365 (Windows)', name: 'PowerPoint',
+    app: { Application: 'Microsoft Office PowerPoint', AppVersion: '16.0000' },
+    write: { officeDates: 'second', datesResearched: false },
+    absent: [],
+    notes: ['These are the app name and version PowerPoint writes. How PowerPoint writes its dates was not checked, so metaset writes them the usual way, in UTC to the second.'],
+  },
+};
+
+// LibreOffice writes created, creator, description, keywords, language,
+// lastModifiedBy, lastPrinted, modified, revision, subject and title, only
+// those it has; never cp:category or cp:contentStatus (high, from source).
+// The same Application string in Writer, Calc and Impress files.
+const LO_OFFICE_NAMES = { docx: 'LibreOffice Writer', xlsx: 'LibreOffice Calc', pptx: 'LibreOffice Impress' };
+const loOffice = (v, kind) => ({
+  label: LO_OFFICE_NAMES[kind], name: 'LibreOffice',
+  app: { Application: v.application, AppVersion: '15.0000' },
+  write: { officeDates: 'second', datesResearched: false },
+  absent: ['category'],
+  notes: ['LibreOffice writes the same app name in Writer, Calc and Impress files, with its exact build. It writes no category. Only the Mac 26.8 build is offered, as that is the one build whose name is known.'],
+});
+
 export const PRESETS = [
   {
     id: 'word-m365-win',
@@ -110,11 +162,7 @@ export const PRESETS = [
         pdfVersion: '1.7', xmp: true, xmpIds: 'word', dateStyle: 'word',
         infoOrder: ['Title', 'Author', 'Creator', 'CreationDate', 'ModDate', 'Producer'],
       },
-      office: {
-        docx: { Application: 'Microsoft Office Word', AppVersion: '16.0000' },
-        xlsx: { Application: 'Microsoft Excel', AppVersion: '16.0300' },
-        pptx: { Application: 'Microsoft Office PowerPoint', AppVersion: '16.0000' },
-      },
+      office: MS_OFFICE,
     }),
     notes: ['Word writes the same time for created and changed when it makes a PDF.'],
   },
@@ -164,7 +212,7 @@ export const PRESETS = [
           binaryComment: '%\xc3\xa4\xc3\xbc\xc3\xb6\xc3\x9f',
           infoOrder: ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer', 'CreationDate'],
         },
-        office: v.application ? Object.fromEntries(['docx', 'xlsx', 'pptx'].map((k) => [k, { Application: v.application, AppVersion: '15.0000' }])) : {},
+        office: v.application ? Object.fromEntries(['docx', 'xlsx', 'pptx'].map((k) => [k, loOffice(v, k)])) : {},
       };
     },
     notes: ['LibreOffice writes when the PDF was created, but no changed date.'],
@@ -238,13 +286,23 @@ export function defaultChoices(preset, kind = 'pdf') {
   return out;
 }
 
+// The name to show for a preset with a file kind: for Office files the app
+// that really saves that kind (Excel for .xlsx, LibreOffice Calc...).
+export function presetLabel(preset, kind = 'pdf') {
+  if (kind === 'pdf') return preset.label;
+  const c = defaultChoices(preset, kind);
+  return preset.build(c).office?.[kind]?.label ?? preset.label;
+}
+
 /**
  * What a preset sets for the given choices and file kind.
- * fields: PDF Creator/Producer (null = the app leaves it empty)
- * office: { Application, AppVersion } for that Office kind, or null
+ * fields: for a PDF its Creator/Producer (null = the app leaves it empty);
+ *         for an Office file the app.xml strings (same as office)
+ * office: { Application, AppVersion, Template? } for that Office kind, or null
  * absent: fields the app normally leaves empty
  * dates:  'local' | 'utc-z' (written as Z) | 'utc-offset' (+00:00) | 'none'
  * expected: extra fields the app always writes
+ * appName: the app's short name ("Word", "LibreOffice")
  */
 export function resolvePreset(id, choices = {}, kind = 'pdf') {
   const preset = presetById(id);
@@ -254,17 +312,34 @@ export function resolvePreset(id, choices = {}, kind = 'pdf') {
     if (choices[o.id] !== undefined && choicesFor(o, kind).some((ch) => ch.value === choices[o.id])) c[o.id] = choices[o.id];
   }
   const built = preset.build(c);
+  if (kind !== 'pdf') {
+    const o = built.office?.[kind];
+    return {
+      id: preset.id,
+      label: o?.label ?? preset.label,
+      appName: o?.name ?? preset.label,
+      fields: o ? { ...o.app } : {},
+      office: o ? { ...o.app } : null,
+      absent: o ? [...o.absent] : [],
+      dates: 'utc-z',
+      sameDates: false,
+      expected: {},
+      write: o ? { ...o.write } : null,
+      notes: o ? o.notes : preset.notes,
+    };
+  }
   const absent = typeof preset.absent === 'function' ? preset.absent(c) : preset.absent;
   return {
     id: preset.id,
     label: preset.label,
+    appName: preset.label.replace(/ \(.*\)$/, ''),
     fields: built.fields,
-    office: kind === 'pdf' ? null : built.office?.[kind] ?? null,
+    office: null,
     absent,
     dates: preset.dates,
     sameDates: preset.sameDates,
     expected: preset.expected ? preset.expected(c) : {},
-    write: kind === 'pdf' && built.write ? { ...built.write } : null,
+    write: built.write ? { ...built.write } : null,
     notes: preset.notes,
   };
 }

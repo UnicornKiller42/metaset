@@ -7,8 +7,8 @@
 <meta name="referrer" content="no-referrer">
 <meta name="description" content="See and change who, when and which app a PDF or Office file says made it. Runs in your browser; nothing is uploaded.">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f7f6f2" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#18181b" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f2f2ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121211" media="(prefers-color-scheme: dark)">
 <title>metaset: set your document's metadata</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="manifest" href="manifest.webmanifest">
@@ -18,23 +18,46 @@
 </head>
 <body>
 <header class="top">
-  <a class="wordmark" href="./">metaset</a>
+  <a class="wordmark" href="./"><span class="mark" aria-hidden="true"></span>metaset</a>
   <span class="top-note">Nothing leaves this device</span>
+  <a class="top-link" href="https://github.com/UnicornKiller42/metaset">Source</a>
 </header>
 
 <main class="page" id="main">
+  <p class="update-note" id="update-note" role="status" hidden>A new version of metaset is ready. <button type="button" class="link" id="update-reload">Reload</button> when you are done with this file.</p>
+
+  <p class="message" id="message" role="alert" hidden></p>
+
   <section class="intro" id="intro" aria-labelledby="intro-title">
-    <h1 id="intro-title">See and change what your document says about itself.</h1>
-    <p class="lede">Every PDF and Office file carries hidden details: who wrote it, which app made it, and when. Open a file to see them, change what you want, and save a new copy. The file is read on this device and never uploaded.</p>
+    <div class="intro-copy">
+      <h1 id="intro-title">Every file says who made it, with which app, and when.</h1>
+      <p class="lede">Open a PDF, Word, Excel or PowerPoint file to read what it says about you. Change what you want and save a new copy. The file is read on this device and never uploaded.</p>
+    </div>
     <button type="button" class="dropzone" id="dropzone" aria-describedby="drop-sub">
-      <span class="dropzone-title">Choose a file or drop it here</span>
+      <span class="dropzone-title">Drop a file here<br>or choose one</span>
+      <span class="drop-rows" aria-hidden="true">
+        <span class="drop-row"><b>Who</b><i></i></span>
+        <span class="drop-row"><b>App</b><i></i></span>
+        <span class="drop-row"><b>When</b><i></i></span>
+        <span class="drop-row"><b>Earlier versions</b><i></i></span>
+      </span>
       <span class="dropzone-sub" id="drop-sub">PDF, Word, Excel or PowerPoint</span>
     </button>
+    <div class="samples">
+      <p class="sample-row">
+        <button type="button" class="btn btn-line" id="try-sample">Try the sample CV</button>
+        <button type="button" class="btn btn-line" id="try-sample-docx">Try the sample cover letter</button>
+      </p>
+      <p class="hint">Made-up files: a CV saved from Chrome and edited once more, and a Word letter with a comment in it.</p>
+    </div>
+    <ul class="facts">
+      <li><strong>Read here, kept nowhere.</strong> The file never leaves your device, and metaset works offline after the first visit.</li>
+      <li><strong>Old versions left out.</strong> Every save writes the whole file again, so drafts and earlier names are not carried along.</li>
+      <li><strong>Checked after saving.</strong> metaset reads the new copy back and searches every byte for each old value.</li>
+    </ul>
     <input type="file" id="file-input" class="visually-hidden" tabindex="-1" aria-hidden="true"
       accept=".pdf,application/pdf,.docx,.xlsx,.pptx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation">
   </section>
-
-  <p class="message" id="message" role="alert" hidden></p>
 
   <section class="file" id="file" hidden aria-labelledby="file-name">
     <div class="filebar">
@@ -42,63 +65,71 @@
         <h1 class="file-name" id="file-name"></h1>
         <p class="file-facts" id="file-facts"></p>
       </div>
-      <button type="button" class="btn btn-quiet" id="open-another">Open another file</button>
+      <button type="button" class="btn btn-line" id="open-another">Open another file</button>
     </div>
 
-    <div id="flags"></div>
+    <div class="verdict" id="verdict">
+      <p class="verdict-line" id="verdict-line"></p>
+      <div class="findings" id="flags"></div>
+    </div>
 
-    <section class="card" aria-labelledby="now-title">
-      <h2 id="now-title">What the file says now</h2>
-      <p class="card-sub" id="now-sub"></p>
-      <div id="now-card"></div>
-    </section>
-
-    <form class="card edit" id="edit-form" novalidate aria-labelledby="edit-title">
-      <h2 id="edit-title">Change it</h2>
-      <p class="card-sub">Leave a box empty to remove that detail. Fields you don't touch stay as they are.</p>
-
-      <div class="preset" id="preset">
-        <div class="field">
-          <label for="preset-select"><span class="plain">Make it look like it came from</span></label>
-          <select id="preset-select" aria-describedby="preset-note"></select>
+    <form class="edit" id="edit-form" novalidate aria-label="Change the details">
+      <section class="preset" id="preset" aria-labelledby="preset-title">
+        <h2 id="preset-title">Make it look like it came from</h2>
+        <div class="tiles">
+          <div class="tile-group" id="preset-tiles" role="radiogroup" aria-labelledby="preset-title" aria-describedby="preset-note"></div>
+          <label class="tile tile-none" for="remove-all">
+            <input type="checkbox" id="remove-all" class="visually-hidden" aria-describedby="remove-all-hint">
+            <span class="sym" aria-hidden="true">&empty;</span><span class="name">Remove everything</span>
+            <span class="visually-hidden" id="remove-all-hint">The new copy will say nothing about who made it, with which app, or when.</span>
+          </label>
         </div>
-        <div class="preset-options" id="preset-options"></div>
-        <p class="hint" id="preset-note"></p>
-        <p class="hint preset-match" id="preset-match" hidden></p>
-      </div>
+        <div class="preset-detail">
+          <div class="preset-options" id="preset-options"></div>
+          <div class="preset-text">
+            <p class="preset-note" id="preset-note"></p>
+            <p class="preset-match" id="preset-match" hidden></p>
+          </div>
+        </div>
+        <div class="preset-warnings" id="preset-warnings"></div>
+      </section>
 
-      <label class="check" for="remove-all">
-        <input type="checkbox" id="remove-all">
-        <span>Remove all metadata. The new copy will say nothing about who made it, with which app, or when.</span>
-      </label>
+      <section class="sheet" id="sheet" aria-label="The file's details, now and in your new copy">
+        <div class="sheet-head" aria-hidden="true"><span></span><span></span><span>In the file now</span><span>In your new copy</span></div>
+        <div id="fields"></div>
+        <p class="sheet-foot" id="sheet-foot">Leave a box empty to remove that detail. Details you don't touch stay as they are.</p>
+      </section>
 
-      <div id="fields"></div>
+      <div class="warnings visually-hidden" id="warnings" aria-live="polite" aria-label="Things to check"></div>
 
-      <section class="warnings" id="warnings" aria-live="polite" aria-label="Things to check"></section>
-
-      <div class="save">
-        <div class="field">
-          <label for="out-name"><span class="plain">Save the new copy as</span></label>
+      <div class="savebar">
+        <label class="save-name" for="out-name"><span>Save the new copy as</span>
           <input type="text" id="out-name" autocomplete="off" spellcheck="false" aria-describedby="out-name-hint">
-          <p class="hint" id="out-name-hint">The same name as your file. Your original file is not changed.</p>
+        </label>
+        <div class="save-actions">
+          <p class="save-count"><strong id="save-count">No changes yet.</strong> <span id="out-name-hint">Your original file is not changed.</span></p>
+          <button type="submit" class="btn btn-primary" id="save">Save a new copy</button>
         </div>
-        <button type="submit" class="btn btn-primary" id="save">Save a new copy</button>
       </div>
     </form>
 
-    <section class="card result" id="result" hidden tabindex="-1" aria-labelledby="result-title">
-      <h2 id="result-title">This is what someone who opens the file will see</h2>
-      <p class="card-sub" id="result-sub"></p>
-      <div id="after-card"></div>
+    <section class="result" id="result" hidden tabindex="-1" aria-labelledby="result-title">
+      <p class="result-sub" id="result-sub"></p>
       <div class="verify" id="verify" role="status"></div>
-      <p class="hint result-note" id="mac-note" hidden>On a Mac, Finder also shows where a downloaded file came from, so for this copy it names this site. That note is kept by this Mac and is not part of the file, so uploading the file to a job portal does not send it.</p>
-      <button type="button" class="btn btn-quiet" id="download-again">Download it again</button>
+      <h2 id="result-title">This is what someone who opens the file will see</h2>
+      <div class="readback" id="after-card"></div>
+      <div class="after-hidden" id="after-hidden"></div>
+      <p class="mac-note" id="mac-note" hidden>On a Mac, Finder also shows where a downloaded file came from, so for this copy it names this site. That note is kept by this Mac and is not part of the file, so uploading the file to a job portal does not send it.</p>
+      <div class="result-actions">
+        <button type="button" class="btn btn-line" id="download-again">Download it again</button>
+      </div>
     </section>
   </section>
 </main>
 
 <footer class="foot">
-  <p>metaset reads and writes files on your device. It makes no network requests and keeps nothing. <a href="https://github.com/UnicornKiller42/metaset">Source code</a></p>
+  <p>metaset reads and writes files on your device. Your files are never sent anywhere, and it keeps nothing.</p>
+  <a href="https://github.com/UnicornKiller42/metaset">Source code</a>
 </footer>
 </body>
 </html>

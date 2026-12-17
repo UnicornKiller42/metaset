@@ -4,8 +4,10 @@
 // Writing rebuilds the ZIP: every part metaset does not change is copied
 // byte for byte; core.xml is written from scratch, app.xml and custom.xml are
 // edited as XML trees and re-serialized, so none of the old docProps bytes
-// survive. Places that still name people but are not changed here (comment
-// authors, tracked changes, people.xml, ...) are reported as warnings.
+// survive. Places that still name people (comment authors, tracked changes,
+// people.xml, ...) are reported as warnings. On request (opt-in options) the
+// writer puts another name on comments and tracked changes, editing only
+// those attributes in the parts that hold them, and drops the thumbnail.
 
 import { readZip, writeZip, ZipError } from './zip.js';
 
@@ -40,6 +42,10 @@ const REL = {
   custom: [
     'http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties',
     'http://purl.oclc.org/ooxml/officeDocument/relationships/customProperties',
+  ],
+  thumbnail: [
+    'http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail',
+    'http://schemas.openxmlformats.org/officedocument/2006/relationships/metadata/thumbnail',
   ],
 };
 
@@ -364,6 +370,9 @@ const attrValues = (text, re) => [...text.matchAll(re)].map((m) => unescapeXml(m
 
 const TRACK_TAGS = 'ins|del|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|trPrChange|tcPrChange|tblGridChange|numberingChange|cellIns|cellDel|cellMerge|customXmlInsRangeStart|customXmlDelRangeStart|customXmlMoveFromRangeStart|customXmlMoveToRangeStart|moveFromRangeStart|moveToRangeStart';
 const TRACK_RE = new RegExp(`<\\w+:(?:${TRACK_TAGS})\\b[^>]*?\\s\\w+:author\\s*=\\s*"([^"]*)"`, 'g');
+// Word's XML parts at any depth (word/glossary/document.xml too), but not
+// the relationship parts.
+const WORD_TEXT_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$/i;
 const COMMENT_AUTHOR_RE = /<\w+:comment\b[^>]*?\s\w+:author\s*=\s*"([^"]*)"/g;
 
 function findPeople(pkg, kind) {
@@ -383,19 +392,19 @@ function findPeople(pkg, kind) {
         names.push(...found);
       }
     }
-    add('comment-authors', 'Comments name their authors; metaset does not change them.', parts, names);
+    add('comment-authors', 'Comments name their authors; metaset changes them only when asked to.', parts, names);
   }
   {
     const parts = [];
     const names = [];
-    for (const e of xmlParts(pkg, /^word\/[^/]+\.xml$/i)) {
+    for (const e of xmlParts(pkg, WORD_TEXT_PARTS)) {
       const found = attrValues(safeText(pkg, e, warnings), TRACK_RE);
       if (found.length) {
         parts.push(e.name);
         names.push(...found);
       }
     }
-    add('tracked-change-authors', 'Tracked changes name their authors; accept or reject them in the app first.', parts, names);
+    add('tracked-change-authors', 'Tracked changes name their authors; metaset can put another name on them, but it does not accept or reject them.', parts, names);
   }
   for (const e of xmlParts(pkg, /^word\/people\.xml$/i)) {
     const names = attrValues(safeText(pkg, e, warnings), /\s\w+:author\s*=\s*"([^"]*)"/g);
@@ -412,7 +421,7 @@ function findPeople(pkg, kind) {
       parts.push(e.name);
       names.push(...found);
     }
-    add('comment-authors', 'Cell comments (notes) name their authors; metaset does not change them.', parts, names);
+    add('comment-authors', 'Cell comments (notes) name their authors; metaset changes them only when asked to.', parts, names);
   }
   {
     const parts = [];
@@ -443,7 +452,7 @@ function findPeople(pkg, kind) {
       names.push(...attrValues(safeText(pkg, e, warnings), /<\w+:(?:cmAuthor|author)\b[^>]*?\sname\s*=\s*"([^"]*)"/g));
     }
     const comments = xmlParts(pkg, /^ppt\/comments\//i).map((e) => e.name);
-    add('comment-authors', 'Slide comments name their authors; metaset does not change them.', [...parts, ...comments], names);
+    add('comment-authors', 'Slide comments name their authors; metaset changes them only when asked to.', [...parts, ...comments], names);
   }
 
   // Anything
@@ -499,12 +508,122 @@ export function readOfficeMetadata(bytes) {
   };
 }
 
+// ---------------------------------------------------------------- names in content parts
+
+// Start tags named one of `names` (any prefix); a '>' inside a quoted
+// attribute value does not end the tag.
+const tagRe = (names) => new RegExp(`<(?:[\\w.-]+:)?(?:${names})(?=[\\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>`, 'g');
+const ATTR_RE = /(\s)((?:[\w.-]+:)?([\w.-]+))(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+
+// The attributes of a start tag, edited: fn(localName, value) returns the new
+// value, undefined to keep it, or null to drop the attribute.
+function editTagAttrs(tag, fn) {
+  return tag.replace(ATTR_RE, (m, sp, qname, local, eq, dq, sq) => {
+    if (qname.startsWith('xmlns')) return m;
+    const v = fn(local, unescapeXml(dq ?? sq));
+    if (v === undefined) return m;
+    return v === null ? '' : `${sp}${qname}${eq}"${escAttr(v)}"`;
+  });
+}
+
+// Initials as Word and PowerPoint make them: the first letter of each word.
+const initialsOf = (name) => name.split(/\s+/).filter(Boolean).map((w) => [...w][0]).join('').toUpperCase().slice(0, 9);
+
+const TRACK_TAG_RE = tagRe(TRACK_TAGS);
+const WORD_COMMENT_RE = tagRe('comment');
+
+/**
+ * Put `commentName` on comments and `trackName` on tracked changes in the
+ * texts of the parts that hold them. edit(re, fn) applies fn(text) to every
+ * part whose name matches re. Returns nothing; the caller collects the texts.
+ */
+function renamePeople(pkg, edit, { commentName, trackName, kind }) {
+  const renamed = new Map(); // old name -> the new names it got (for people lists)
+  const rename = (old, now) => {
+    if (old) {
+      if (!renamed.has(old)) renamed.set(old, []);
+      if (!renamed.get(old).includes(now)) renamed.get(old).push(now);
+    }
+    return now;
+  };
+  if (commentName) {
+    const initials = initialsOf(commentName);
+    // Word: w:comment w:author / w:initials in comments.xml (commentsExtended,
+    // commentsIds and commentsExtensible hold no names).
+    edit(/^word\/comments[^/]*\.xml$/i, (t) => t.replace(WORD_COMMENT_RE, (tag) => editTagAttrs(tag, (k, v) => {
+      if (k === 'author') return rename(v, commentName);
+      if (k === 'initials') return initials;
+      return undefined;
+    })));
+    // Excel: <authors><author>; a note's text often starts with "Name:" in bold.
+    edit(/^xl\/comments[^/]*\.xml$/i, (t) => {
+      const olds = [];
+      t = t.replace(/(<(?:[\w.-]+:)?author>)([^<]*)(<\/(?:[\w.-]+:)?author>)/g, (m, a, v, b) => {
+        const old = unescapeXml(v);
+        if (/^tc=/.test(old)) return m; // links a note to its threaded comment
+        olds.push(old);
+        return `${a}${escText(rename(old, commentName))}${b}`;
+      });
+      return t.replace(/(<(?:[\w.-]+:)?t(?:\s[^>]*)?>)([^<]*)(<\/(?:[\w.-]+:)?t>)/g, (m, a, v, b) => {
+        const s = unescapeXml(v);
+        return olds.some((o) => s === `${o}:`) ? `${a}${escText(`${commentName}:`)}${b}` : m;
+      });
+    });
+    // Excel threaded comments: the people list.
+    edit(/^xl\/persons\/[^/]+\.xml$/i, (t) => t.replace(tagRe('person'), (tag) => editTagAttrs(tag, (k, v) => {
+      if (k === 'displayName') return rename(v, commentName);
+      if (k === 'userId') return commentName;
+      if (k === 'providerId') return 'None';
+      return undefined;
+    })));
+    // PowerPoint: legacy comment authors and modern authors.
+    edit(/^ppt\/(commentAuthors|authors)\.xml$/i, (t) => t.replace(tagRe('cmAuthor|author'), (tag) => editTagAttrs(tag, (k, v) => {
+      if (k === 'name') return rename(v, commentName);
+      if (k === 'initials') return initials;
+      if (k === 'userId') return commentName;
+      if (k === 'providerId') return 'None';
+      return undefined;
+    })));
+  }
+  if (trackName && kind !== 'xlsx' && kind !== 'pptx') {
+    // Word: w:author on w:ins, w:del, w:rPrChange... The changes stay tracked.
+    edit(WORD_TEXT_PARTS, (t) => t.replace(TRACK_TAG_RE, (tag) => editTagAttrs(tag, (k, v) => (k === 'author' ? rename(v, trackName) : undefined))));
+  }
+  // word/people.xml: the renamed people get the new name and lose their
+  // account details (presenceInfo); two entries with the same name become one.
+  if (renamed.size) {
+    edit(/^word\/people\.xml$/i, (t) => {
+      const seen = new Set();
+      return t.replace(/<((?:[\w.-]+:)?)person(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*?)(\/>|>([\s\S]*?)<\/\1person>)/g, (m, prefix, attrs) => {
+        const author = /\s(?:[\w.-]+:)?author\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+        const old = author ? unescapeXml(author[1] ?? author[2]) : null;
+        if (old == null || !renamed.has(old)) {
+          if (old != null) seen.add(old);
+          return m;
+        }
+        // One entry per new name (comments and tracked changes may differ).
+        return renamed.get(old).filter((now) => !seen.has(now)).map((now) => {
+          seen.add(now);
+          return `<${prefix}person${editTagAttrs(attrs, (k) => (k === 'author' ? now : undefined))}/>`;
+        }).join('');
+      });
+    });
+  }
+}
+
 // ---------------------------------------------------------------- public: write
 
 const isRemove = (v) => v === null || v === '';
 const has = (o, k) => o && Object.prototype.hasOwnProperty.call(o, k) && o[k] !== undefined;
 
-function buildCore(current, changes, removeAll) {
+// Word writes dcterms:created and dcterms:modified with the seconds set to
+// 00 (2026-11-27T09:57:00Z). dates = 'minute' writes them that way;
+// anything else keeps the seconds.
+export function styleW3cdtf(iso, dates) {
+  return dates === 'minute' && /:\d{2}Z$/.test(iso) ? `${iso.slice(0, -3)}00Z` : iso;
+}
+
+function buildCore(current, changes, removeAll, dates) {
   const values = {};
   if (!removeAll) for (const [key, v] of Object.entries(current)) if (v != null && v !== '') values[key] = v;
   for (const [key, v] of Object.entries(changes || {})) {
@@ -524,7 +643,10 @@ function buildCore(current, changes, removeAll) {
     const attrs = [];
     if (CORE_DATES.has(key)) {
       v = toW3cdtf(v) ?? v;
-      if (key !== 'lastPrinted') attrs.push(['xsi:type', 'dcterms:W3CDTF']);
+      if (key !== 'lastPrinted') {
+        attrs.push(['xsi:type', 'dcterms:W3CDTF']);
+        v = styleW3cdtf(v, dates);
+      }
     }
     children.push(el(`${prefix}:${key}`, attrs, [v]));
   }
@@ -562,9 +684,13 @@ function editApp(root, changes, removeAll) {
     }
     const existing = find(key);
     if (existing.some((c) => elements(c).length)) throw new OfficeError(`app.${key} is a structured field and cannot be set as text`);
-    drop(key);
+    // An existing field keeps its place (so the file keeps its app's order);
+    // a new one goes at the end.
     const node = el(q(key), [], [cleanText(v)], root);
-    root.children.push(node);
+    const at = existing.length ? root.children.indexOf(existing[0]) : -1;
+    drop(key);
+    if (at >= 0) root.children.splice(Math.min(at, root.children.length), 0, node);
+    else root.children.push(node);
   }
   // No leftover whitespace-only text between elements.
   root.children = root.children.filter((c) => typeof c === 'object' || c.trim());
@@ -628,10 +754,33 @@ function nextRelId(rels) {
  *   app:    { Application, AppVersion, Company, ... },
  *   custom: { 'My Property': 'value' },
  * }
- * options = { removeAll }   // start core, app personal fields and custom.xml empty
+ * options = {
+ *   removeAll,   // start core, app personal fields and custom.xml empty
+ *   dates,       // 'minute': created and modified with the seconds set to 00, as Word
+ *                // writes them; both are rewritten in that style even if unchanged
+ *
+ *   // Opt-in fixes for what readOfficeMetadata().warnings reports (off by default):
+ *   commentAuthors,       // a name: put on every comment (Word w:author and w:initials,
+ *                         // Excel <author> and the "Name:" a note starts with, Excel
+ *                         // persons, PowerPoint comment authors) and on their entries
+ *                         // in word/people.xml, whose account details are dropped
+ *   trackedChangeAuthors, // a name: put on Word's tracked changes (w:ins, w:del, ...).
+ *                         // They stay tracked: nothing is accepted or rejected.
+ *   removeThumbnail,      // drop docProps/thumbnail.* with its relationship and content type
+ * }
+ * Only the parts these change are rewritten; every other part is copied byte for byte.
  */
 export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
   const removeAll = !!(options.removeAll ?? changes.removeAll);
+  const nameOption = (key) => {
+    const v = options[key];
+    if (v == null || v === false) return null;
+    const name = typeof v === 'string' ? cleanText(v).trim() : '';
+    if (!name) throw new OfficeError(`${key}: the name to put in place of the old ones`);
+    return name;
+  };
+  const commentName = nameOption('commentAuthors');
+  const trackName = nameOption('trackedChangeAuthors');
   const pkg = openPackage(bytes);
   const { root: relsRoot, rels } = packageRels(pkg);
   const parts = {
@@ -696,7 +845,8 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
   };
 
   // core.xml
-  if (removeAll || touches(changes.core)) {
+  const dates = removeAll ? undefined : options.dates;
+  if (removeAll || touches(changes.core) || dates === 'minute') {
     let current = {};
     if (parts.core.name) {
       try {
@@ -705,7 +855,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
         current = {}; // unreadable: start over
       }
     }
-    const root = buildCore(current, changes.core, removeAll);
+    const root = buildCore(current, changes.core, removeAll, dates);
     const name = parts.core.name ?? DEFAULT_PART.core;
     if (parts.core.name || root.children.length) {
       replaced.set(name.toLowerCase(), toXmlBytes(root));
@@ -763,6 +913,44 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       if (!parts.custom.name) added.push(name);
       linkPart('custom', name);
     } else if (parts.custom.name || parts.custom.rel) unlinkPart('custom', parts.custom.name);
+  }
+
+  // Names on comments and tracked changes: only the attributes change, the
+  // rest of each part's text stays as it was.
+  if (commentName || trackName) {
+    const texts = new Map(); // lower-case part name -> text
+    const edit = (re, fn) => {
+      for (const e of pkg.zip.entries) {
+        const key = e.name.toLowerCase();
+        if (!re.test(e.name) || removed.has(key) || replaced.has(key)) continue;
+        const before = texts.get(key) ?? decodeXmlBytes(e.read());
+        const after = fn(before);
+        if (after !== before) texts.set(key, after);
+      }
+    };
+    renamePeople(pkg, edit, { commentName, trackName, kind: detectKind(pkg) });
+    for (const [key, text] of texts) {
+      const head = pkg.get(key).read().subarray(0, 2);
+      const utf16 = (head[0] === 0xff && head[1] === 0xfe) || (head[0] === 0xfe && head[1] === 0xff);
+      replaced.set(key, utf8.encode(utf16 ? text.replace(/^(<\?xml[^>]*?encoding\s*=\s*)(["'])[^"']*\2/, '$1$2UTF-8$2') : text));
+    }
+  }
+
+  // The thumbnail: the part, its relationship, its content type.
+  if (options.removeThumbnail) {
+    const thumbs = pkg.zip.entries.filter((e) => /^docProps\/thumbnail\.[^/]+$/i.test(e.name)).map((e) => e.name);
+    for (const name of thumbs) unlinkPart('thumbnail', name);
+    if (!thumbs.length && relsTree && elements(relsTree).some((r) => REL.thumbnail.includes(attr(r, 'Type')))) unlinkPart('thumbnail', null);
+    // A Default content type only the thumbnail used goes too.
+    for (const name of thumbs) {
+      const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
+      const used = pkg.zip.entries.some((e) => !removed.has(e.name.toLowerCase()) && e.name.toLowerCase().endsWith(`.${ext}`));
+      if (used) continue;
+      const root = ct();
+      const n = root.children.length;
+      root.children = root.children.filter((d) => typeof d !== 'object' || localName(d.name) !== 'Default' || (attr(d, 'Extension') ?? '').toLowerCase() !== ext);
+      if (root.children.length !== n) ctChanged = true;
+    }
   }
 
   if (relsChanged) replaced.set('_rels/.rels', toXmlBytes(relsTree));

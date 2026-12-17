@@ -101,6 +101,7 @@ export class PDFDocument {
     this.trailer = null;
     this.repaired = false;
     this.revisions = 0;
+    this.sections = []; // xref sections, newest first: { entries, trailer }
     const h = /%PDF-(\d+\.\d+)/.exec(this.src.slice(0, 1024));
     this.headerVersion = h ? h[1] : null;
     if (!h) throw new PDFError('not a PDF file (no %PDF header)');
@@ -166,6 +167,7 @@ export class PDFDocument {
       if (enc) this.trailer.set('Encrypt', enc.trailer.get('Encrypt'));
     }
     this.revisions = pending.length;
+    this.sections = pending;
   }
 
   readTable(at) {
@@ -234,6 +236,7 @@ export class PDFDocument {
   // taking the last trailer that names a catalog.
   rebuild() {
     this.repaired = true;
+    this.sections = [];
     this.xref = new Map();
     this.cache.clear();
     this.objStms.clear();

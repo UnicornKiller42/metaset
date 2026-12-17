@@ -259,11 +259,24 @@ describe('warnings', () => {
     assert.equal(w[0].action.type, 'add');
   });
 
-  test('remove all: no warnings; Office: no preset checks', () => {
+  test('remove all: no warnings; Office with Word: none when the seconds are already 00', () => {
     assert.deepEqual(m.checkForm(fields, form({ ModDate: { local: '2000-01-01T00:00', offset: 'Z' } }), { now, removeAll: true }), []);
     const of = m.fieldList('docx');
     const f = m.formFromValues(of, { created: '2026-11-01T10:00:00Z', modified: '2026-11-02T10:00:00Z' }, at(60));
     assert.deepEqual(m.checkForm(of, f, { now, preset: resolvePreset('word-m365-win', {}, 'docx'), kind: 'docx' }), []);
+  });
+});
+
+describe('filled form values', () => {
+  test('an empty date is not filled, though it keeps its zone', () => {
+    const of = m.fieldList('docx');
+    const f = m.formFromValues(of, { created: '2026-11-01T10:00:00Z' }, at(60));
+    assert.equal(typeof f.lastPrinted, 'object');
+    assert.equal(m.isFilled(f.lastPrinted), false);
+    assert.equal(m.isFilled(f.created), true);
+    assert.equal(m.isFilled(''), false);
+    assert.equal(m.isFilled('Jane'), true);
+    assert.equal(m.isFilled(undefined), false);
   });
 });
 
@@ -289,5 +302,94 @@ describe('old values to look for after saving', () => {
       ['xmpMM:DocumentID', 'uuid:1111'], ['pdf:PDFVersion', '1.7'],
     ]);
     assert.deepEqual(items.map((i) => i.terms), [['Alice'], ['Xmp Person'], ['20120304050607', '2012-03-04T05:06:07'], ['uuid:1111']]);
+  });
+
+  test('values from an earlier revision are marked older, dates included', () => {
+    const items = m.oldValuesToCheck(fields, { Author: 'Alice' }, { Author: 'Alice' }, [], [
+      { key: 'Author', raw: 'A. Draft' }, { key: 'ModDate', raw: "D:20110203040506+01'00'" }, { key: 'Author', raw: 'Alice' },
+    ]);
+    assert.deepEqual(items.map((i) => [i.label, i.terms, i.older, i.date]), [
+      ['Author, earlier version', ['A. Draft'], true, false],
+      ['Last changed, earlier version', ['20110203040506', '2011-02-03T04:05:06'], true, true],
+    ]);
+  });
+});
+
+describe('the page: verdict, changed rows, tiles', () => {
+  const chromeUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36';
+
+  test('the sample CV: who, app and a time to the second', () => {
+    assert.equal(m.verdictLine('pdf', { Author: 'Jane Doe', Creator: chromeUa, Producer: 'Skia/PDF m142', CreationDate: '2026-11-03T09:15:12+00:00', Title: 'CV' }),
+      'This file names Jane Doe, says it came from Chrome on a Mac, and dates itself to the second.');
+  });
+
+  test('Office: several names, LibreOffice on a Mac, minutes only', () => {
+    const v = m.verdictLine('docx', {
+      creator: 'Jane Doe', lastModifiedBy: 'J. Doe (draft)', Company: 'Example Widgets Ltd.',
+      Application: 'LibreOffice/26.8.3.1$MacOSX_AARCH64 LibreOffice_project/861effc', created: '2026-11-03T09:15:00Z',
+    });
+    assert.equal(v, 'This file names Jane Doe, J. Doe (draft) and one more name, says it came from LibreOffice on a Mac, and dates itself to the minute.');
+    assert.equal(m.verdictLine('docx', { creator: 'Jane', lastModifiedBy: 'Jane' }), 'This file names Jane.');
+  });
+
+  test('sparse and empty files', () => {
+    assert.equal(m.verdictLine('pdf', {}), 'This file says nothing about who made it, with which app, or when.');
+    assert.equal(m.verdictLine('pdf', { Author: '  ', Title: '' }), 'This file says nothing about who made it, with which app, or when.');
+    assert.equal(m.verdictLine('pdf', { Title: 'Report' }), 'Here is what this file says about who made it.');
+    assert.equal(m.verdictLine('pdf', { Author: 'A' }), 'This file names A.');
+    assert.equal(m.verdictLine('pdf', { Producer: 'Skia/PDF m142', ModDate: '2026-11-03' }), 'This file says it came from Chrome and carries a date.');
+    assert.equal(m.verdictLine('pdf', { ModDate: 'not a date' }), 'This file carries a date.');
+  });
+
+  test('long values are cut, and nothing says “safe”', () => {
+    const v = m.verdictLine('pdf', { Author: 'A'.repeat(80), Creator: 'Some Very Long Custom Toolchain Name Version 12.3.4.5 Build 777' });
+    assert.match(v, /names A{39}… and says it came from Some Very Long Custom Toolchain Name Ve…\.$/);
+    for (const x of [v, m.verdictLine('pdf', {}), m.verdictLine('pdf', { Title: 'x' })]) assert.doesNotMatch(x, /safe/i);
+  });
+
+  test('app short names', () => {
+    assert.equal(m.appShortName(chromeUa), 'Chrome on a Mac');
+    assert.equal(m.appShortName(chromeUa.replace('Macintosh; Intel Mac OS X 10_15_7', 'Windows NT 10.0; Win64; x64')), 'Chrome on Windows');
+    assert.equal(m.appShortName('Microsoft® Word for Microsoft 365'), 'Word');
+    assert.equal(m.appShortName('Microsoft Excel'), 'Excel');
+    assert.equal(m.appShortName('Microsoft Office Word'), 'Word');
+    assert.equal(m.appShortName('Pages'), 'Pages');
+    assert.equal(m.appShortName('LaTeX with hyperref'), 'LaTeX');
+    assert.equal(m.appShortName(''), null);
+  });
+
+  test('changed keys: text as typed, dates by moment and zone', () => {
+    const fields = m.fieldList('pdf');
+    const initial = m.formFromValues(fields, { Author: 'A', CreationDate: '2026-11-03T09:15:12Z' }, at(60));
+    assert.deepEqual([...m.changedKeys(fields, initial, structuredClone(initial))], []);
+    const form = { ...initial, Author: 'B', Title: '', CreationDate: m.reZone(initial.CreationDate, 'Z') };
+    assert.deepEqual([...m.changedKeys(fields, initial, form)], ['Author', 'CreationDate']);
+    // UTC written as +00:00 or as Z reads the same, so it is not a change to show.
+    const utc = m.formFromValues(fields, { CreationDate: '2026-11-03T09:15:12+00:00' }, at(0));
+    assert.deepEqual([...m.changedKeys(fields, utc, { ...utc, CreationDate: m.reZone(utc.CreationDate, 'Z') })], []);
+    assert.ok(m.sameDateValue('2026-11-03T09:15:12Z', "D:20261103091512+00'00'"));
+    assert.ok(!m.sameDateValue('2026-11-03T10:15:12+01:00', '2026-11-03T09:15:12Z'));
+    assert.ok(m.sameDateValue(null, ''));
+  });
+
+  test('warnings name the row they belong to', () => {
+    const fields = m.fieldList('pdf');
+    const form = m.formFromValues(fields, { CreationDate: '2026-11-03T09:15:12Z', ModDate: '2026-11-01T09:15:12Z' }, at(60));
+    const w = m.checkForm(fields, form, { now: new Date('2026-12-16T12:00:00Z'), preset: resolvePreset('latex') });
+    assert.deepEqual(w.map((x) => [x.id, x.key]), [['modified-before-created', 'ModDate'], ['expected-PTEX.Fullbanner', undefined]]);
+  });
+
+  test('tiles: short marks from the preset id, by file kind, with a fallback', () => {
+    assert.deepEqual(m.presetTile('pages-mac'), { sym: 'Pg', name: 'Pages', os: 'Mac' });
+    assert.deepEqual(m.presetTile('word-m365-win', 'xlsx'), { sym: 'Xl', name: 'Excel', os: null });
+    assert.deepEqual(m.presetTile('word-m365-win', 'docx'), { sym: 'Wd', name: 'Word', os: null });
+    assert.deepEqual(m.presetTile('new-app', 'pdf', 'Quill Writer (Linux)'), { sym: 'Qu', name: 'Quill Writer', os: null });
+  });
+
+  test('the change count', () => {
+    assert.equal(m.changeCountText(0), 'No changes yet.');
+    assert.equal(m.changeCountText(1), '1 change.');
+    assert.equal(m.changeCountText(3), '3 changes.');
+    assert.equal(m.changeCountText(3, true), 'Everything will be removed.');
   });
 });

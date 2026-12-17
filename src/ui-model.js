@@ -11,8 +11,8 @@ export const GROUPS = [
   { id: 'who', title: 'Who' },
   { id: 'app', title: 'App' },
   { id: 'when', title: 'When' },
-  { id: 'about', title: 'Title, subject and keywords' },
-  { id: 'other', title: 'Other fields' },
+  { id: 'about', title: 'About' },
+  { id: 'other', title: 'Other' },
 ];
 
 // key: the technical name, shown small next to the plain label.
@@ -47,6 +47,10 @@ export const OFFICE_FIELDS = [
   { key: 'revision', group: 'other', label: 'Revision number', tech: 'cp:revision' },
   { key: 'TotalTime', group: 'other', label: 'Minutes spent editing', tech: 'TotalTime' },
 ];
+
+// Whether a form value holds something: text that isn't empty, or a date
+// with a day and time (an empty date is still an object with its zone).
+export const isFilled = (v) => (v && typeof v === 'object' ? !!v.local : !!v);
 
 export const fieldsFor = (kind) => (kind === 'pdf' ? PDF_FIELDS : OFFICE_FIELDS);
 
@@ -175,17 +179,26 @@ export function formFromDate(date, offsetAt = deviceOffsetAt) {
 
 // The zone a preset writes its dates in: 'Z' or '+00:00' for apps that
 // always write UTC, null for apps that write the computer's own zone.
+// Office files always hold UTC, written as Z.
 export function presetZone(preset) {
+  if (preset?.write?.officeDates) return 'Z';
   const style = preset?.write?.dateStyle;
   if (style === 'quartz' || preset?.dates === 'utc-z') return 'Z';
   if (style === 'skia' || preset?.dates === 'utc-offset') return '+00:00';
   return null;
 }
 
+// Whether a preset writes this date field with the seconds set to 00
+// (Word's created and modified times in .docx files).
+const zeroesSeconds = (preset, f) => preset?.write?.officeDates === 'minute' && (f.role === 'created' || f.role === 'modified');
+const toMinute = (d) => ({ ...d, local: `${d.local.slice(0, 16)}:00` });
+const hasSeconds = (d) => !!d?.local && formToIso(d) && !/:00$/.test(d.local.length > 16 ? d.local : `${d.local}:00`);
+
 // The date fields moved to the zone the preset's app writes, the same
-// moment kept: UTC for the Mac and Chrome, this device's zone otherwise
-// (as Word, LibreOffice and pdfTeX take it from the computer). Empty and
-// unreadable dates are left as they are.
+// moment kept: UTC for the Mac, Chrome and every Office file, this
+// device's zone otherwise (as Word, LibreOffice and pdfTeX take it from the
+// computer for PDFs). Word's Office dates also lose their seconds. Empty
+// and unreadable dates are left as they are.
 export function datesForPreset(fields, form, preset, offsetAt = deviceOffsetAt) {
   const out = { ...form };
   const utc = presetZone(preset);
@@ -195,16 +208,40 @@ export function datesForPreset(fields, form, preset, offsetAt = deviceOffsetAt) 
     const iso = formToIso(d);
     if (!iso) continue;
     out[f.key] = reZone(d, utc ?? offsetString(offsetAt(instantOf(iso))));
+    if (zeroesSeconds(preset, f)) out[f.key] = toMinute(out[f.key]);
   }
   return out;
 }
 
-// The PDF form after choosing a preset: its Creator/Producer (null: the
-// app leaves it empty) and the dates moved to the app's zone.
-export function formWithPreset(fields, form, preset, offsetAt = deviceOffsetAt) {
-  const out = { ...form };
+// The form after choosing a preset: its strings (PDF Creator/Producer, null
+// when the app leaves it empty; Office Application, AppVersion, Template)
+// and the dates written as the app writes them.
+export function formWithPreset(fields, form, preset, offsetAt = deviceOffsetAt, { previous = null, initial = null } = {}) {
+  const out = formWithoutPreset(fields, form, previous, initial);
   for (const [k, v] of Object.entries(preset.fields ?? {})) out[k] = v ?? '';
   return datesForPreset(fields, out, preset, offsetAt);
+}
+
+// The form with what the previous preset filled in taken back to the
+// file's own values, so a newly picked app (or "Keep as it is") doesn't
+// carry the old app's strings (Word's Normal.dotm) or its dates (seconds
+// set to 00, another zone). Values typed in since are left as they are.
+export function formWithoutPreset(fields, form, previous, initial) {
+  const out = { ...form };
+  if (!previous || !initial) return out;
+  for (const [k, v] of Object.entries(previous.fields ?? {})) {
+    if ((out[k] ?? '') === (v ?? '')) out[k] = initial[k] ?? '';
+  }
+  for (const f of fields) {
+    if (f.type !== 'date') continue;
+    const was = formToIso(initial[f.key]);
+    const now = formToIso(out[f.key]);
+    if (!was || !now) continue;
+    const a = instantOf(was);
+    const b = instantOf(now);
+    if (a === b || (zeroesSeconds(previous, f) && b === Math.floor(a / 60000) * 60000)) out[f.key] = initial[f.key];
+  }
+  return out;
 }
 
 const pdfOffsetExample = (minutes, style) => {
@@ -214,12 +251,35 @@ const pdfOffsetExample = (minutes, style) => {
   return `${o.slice(0, 3)}'${o.slice(4)}'`;
 };
 
-// One plain line on what the saved PDF will share with a real file from
-// the preset's app: header, XMP and how the dates are written. null when
-// the preset has no file-level traits.
+const OFFICE_ABSENT_TEXT = { revision: 'no revision number', category: 'no category' };
+
+// The Office version of presetMatchLine: the app.xml strings, the core
+// fields the app leaves out, and how it writes the dates (when known).
+function officeMatchLine(preset, now) {
+  const w = preset.write;
+  const o = preset.office ?? {};
+  const parts = [];
+  if (o.Application) parts.push(`Application “${o.Application}”`);
+  if (o.AppVersion) parts.push(`AppVersion ${o.AppVersion}`);
+  if (o.Template) parts.push(`template ${o.Template}`);
+  for (const key of preset.absent ?? []) parts.push(OFFICE_ABSENT_TEXT[key] ?? `no ${key}`);
+  if (w.datesResearched) {
+    const iso = `${now.toISOString().slice(0, 19)}Z`;
+    if (w.officeDates === 'minute') parts.push(`both times in UTC with the seconds set to 00, as in ${iso.slice(0, 17)}00Z`);
+    else parts.push(`both times in UTC to the second, as in ${iso}`);
+  }
+  const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
+  return `Matches a real ${preset.appName} file: ${list}.`;
+}
+
+// One plain line on what the saved file will share with a real file from
+// the preset's app: for a PDF the header, XMP and how the dates are
+// written; for an Office file the app strings and the dates. null when the
+// preset has no file-level traits.
 export function presetMatchLine(preset, offsetAt = deviceOffsetAt, now = new Date()) {
   const w = preset?.write;
   if (!w) return null;
+  if (w.officeDates) return officeMatchLine(preset, now);
   const parts = [];
   if (w.pdfVersion) parts.push(`PDF version ${w.pdfVersion} in the header`);
   if (w.xmp === false) parts.push('no XMP block');
@@ -292,11 +352,22 @@ export function changesForSave(fields, initial, current, { removeAll = false, pr
   if (removeAll || !preset?.write) return changes;
   changes.write = { ...preset.write };
   for (const f of fields) {
-    if (f.type !== 'date' || f.key in changes.info) continue;
-    const iso = formToIso(current[f.key]);
-    if (iso) changes.info[f.key] = iso;
+    if (f.type !== 'date') continue;
+    if (!(f.key in changes.info)) {
+      const iso = formToIso(current[f.key]);
+      if (iso) changes.info[f.key] = iso;
+    }
+    // Word's created and modified: the seconds set to 00, also when typed in later.
+    const iso = changes.info[f.key];
+    if (iso && zeroesSeconds(preset, f)) changes.info[f.key] = formToIso(toMinute(isoToFormKeepZone(iso)));
   }
   return changes;
+}
+
+// An ISO date as a form value in its own zone (no conversion).
+function isoToFormKeepZone(iso) {
+  const m = /^(.*?)(Z|[+-]\d{2}:\d{2})$/.exec(iso);
+  return m ? { local: m[1], offset: m[2] } : { local: iso, offset: 'Z' };
 }
 
 // The values a reader would see after these changes (for the warnings).
@@ -315,7 +386,9 @@ const FUTURE_SLACK_MS = 5 * 60000;
 
 /**
  * Plain warnings about the form; none of them blocks saving.
- * Each: { id, text, action?: { label, type: 'clear'|'zone'|'add'|'copy', key, value } }
+ * Each: { id, key?, text, action?: { label, type: 'clear'|'zone'|'add'|'copy'|'set', key, value } }
+ *   key: the field the warning is about, so the UI can show it under that
+ *   row; none for warnings about a field the form doesn't have yet.
  *   preset: resolvePreset(...) or null; kind: 'pdf' or an Office kind.
  */
 export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new Date(), removeAll = false } = {}) {
@@ -332,30 +405,45 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
   for (const f of fields) {
     if (f.type !== 'date') continue;
     const v = formToIso(form[f.key]);
-    if (v === undefined) out.push({ id: `invalid-${f.key}`, text: `“${f.label}” isn't a complete date and time, so it will be left as it is.` });
+    if (v === undefined) out.push({ id: `invalid-${f.key}`, key: f.key, text: `“${f.label}” isn't a complete date and time, so it will be left as it is.` });
     else if (v && instantOf(v) > now.getTime() + FUTURE_SLACK_MS) {
-      out.push({ id: `future-${f.key}`, text: `“${f.label}” is in the future. Anyone who looks will notice that.` });
+      out.push({ id: `future-${f.key}`, key: f.key, text: `“${f.label}” is in the future. Anyone who looks will notice that.` });
     }
   }
   if (cIso && mIso && instantOf(mIso) < instantOf(cIso)) {
     out.push({
       id: 'modified-before-created',
+      key: modified.key,
       text: `“${modified.label}” is earlier than “${created.label}”. No app writes it that way.`,
       action: { label: `Use the created time for both`, type: 'copy', key: modified.key, from: created.key },
     });
   }
-  if (!preset || kind !== 'pdf') return out;
+  if (!preset) return out;
 
   for (const key of preset.absent) {
-    const v = form[key];
-    const set = v && typeof v === 'object' ? !!v.local : !!v;
-    if (set) {
+    if (isFilled(form[key])) {
       out.push({
         id: `absent-${key}`,
+        key,
         text: `${preset.label} normally leaves “${label(key)}” empty, but it is filled in.`,
         action: { label: 'Remove it', type: 'clear', key },
       });
     }
+  }
+  if (kind !== 'pdf') {
+    // Office files hold UTC whatever zone the form shows, so only Word's
+    // seconds are worth a note.
+    for (const f of [created, modified]) {
+      if (!f || !zeroesSeconds(preset, f) || !hasSeconds(form[f.key])) continue;
+      const fixed = toMinute(form[f.key]);
+      out.push({
+        id: `seconds-${f.key}`,
+        key: f.key,
+        text: `${preset.appName} writes times with the seconds set to 00, so “${f.label}” will be saved as ${fixed.local.slice(11)}.`,
+        action: { label: 'Set the seconds to 00', type: 'set', key: f.key, value: fixed },
+      });
+    }
+    return out;
   }
   const utcWanted = preset.dates === 'utc-z' ? 'Z' : preset.dates === 'utc-offset' ? '+00:00' : null;
   if (utcWanted) {
@@ -364,6 +452,7 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
       if (v?.local && formToIso(v) && v.offset !== utcWanted) {
         out.push({
           id: `zone-${f.key}`,
+          key: f.key,
           text: `${preset.label} writes times in UTC, but “${f.label}” is set to UTC${v.offset === 'Z' ? '' : v.offset}.`,
           action: { label: 'Switch to UTC', type: 'zone', key: f.key, value: utcWanted },
         });
@@ -373,6 +462,7 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
   if (preset.sameDates && cIso && mIso && instantOf(cIso) !== instantOf(mIso) && !out.some((w) => w.id === 'modified-before-created')) {
     out.push({
       id: 'same-dates',
+      key: modified.key,
       text: `${preset.label} writes the same time for “${created.label}” and “${modified.label}”.`,
       action: { label: 'Use the created time for both', type: 'copy', key: modified.key, from: created.key },
     });
@@ -414,8 +504,10 @@ const SKIP_XMP = /^(dc:format|pdf:PDFVersion|pdfaid:|xmpTPg:|xmp:Rating)/;
  *   old: { key: value } of the file before (dates in any stored form)
  *   oldExtra: further [label, value] pairs, e.g. XMP fields
  *   after: { key: value } the new file holds
+ *   older: [{ key, raw }] values only an earlier revision held; their
+ *          items say older: true
  */
-export function oldValuesToCheck(fields, old, after, oldExtra = []) {
+export function oldValuesToCheck(fields, old, after, oldExtra = [], older = []) {
   const kept = [];
   for (const [key, v] of Object.entries(after)) {
     if (v == null) continue;
@@ -425,11 +517,11 @@ export function oldValuesToCheck(fields, old, after, oldExtra = []) {
   const isKept = (t) => kept.some((k) => k.includes(t));
   const items = [];
   const seen = new Set();
-  const add = (label, shown, terms) => {
+  const add = (label, shown, terms, extra) => {
     terms = [...new Set(terms)].filter((t) => t.length >= 3 && !IGNORED.has(t) && !isKept(t) && !seen.has(t));
     if (!terms.length) return;
     terms.forEach((t) => seen.add(t));
-    items.push({ label, shown, terms });
+    items.push({ label, shown, terms, ...extra });
   };
   for (const [key, v] of Object.entries(old)) {
     if (v == null || v === '') continue;
@@ -438,6 +530,14 @@ export function oldValuesToCheck(fields, old, after, oldExtra = []) {
     const s = String(v);
     if (f?.type === 'date' || dateTerms(s).length && /date/i.test(key)) add(label, s, dateTerms(s));
     else add(label, s, [s]);
+  }
+  for (const { key, raw } of older) {
+    if (raw == null || raw === '') continue;
+    const f = fields.find((x) => x.key === key);
+    const label = `${f?.label ?? key}, earlier version`;
+    const s = String(raw);
+    const isDate = f?.type === 'date' || /date/i.test(key);
+    add(label, s, isDate ? dateTerms(s) : [s], { older: true, date: isDate });
   }
   for (const [key, v] of oldExtra) {
     if (SKIP_XMP.test(key)) continue;
@@ -448,4 +548,159 @@ export function oldValuesToCheck(fields, old, after, oldExtra = []) {
     }
   }
   return items;
+}
+
+// ---------------------------------------------------------------- the page
+
+// A stored date (ISO or PDF) as its moment and the offset it is written
+// with; null when empty or unreadable.
+function momentOf(stored) {
+  if (stored == null || stored === '') return null;
+  const s = String(stored);
+  const p = /^\s*D:/.test(s) ? parsePdfDate(s) : parseIsoDate(s) ?? parsePdfDate(s);
+  if (!p) return s;
+  const off = p.tz ? parseOffset(p.tz) : null;
+  return `${Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - (off ?? 0) * 60000}|${off}`;
+}
+
+// Whether two stored dates say the same: the same moment in the same zone.
+// UTC written as Z or as +00:00 is the same to anyone reading it.
+export const sameDateValue = (a, b) => momentOf(a) === momentOf(b);
+
+// The keys whose form value differs from the one filled in from the file:
+// text compared as typed, dates by moment and zone (so the same moment
+// shown in another zone counts, as the file then says another time).
+export function changedKeys(fields, initial, form) {
+  const out = new Set();
+  for (const f of fields) {
+    const a = initial[f.key];
+    const b = form[f.key];
+    if (f.type === 'date' || (a && typeof a === 'object') || (b && typeof b === 'object')) {
+      const ia = formToIso(a);
+      const ib = formToIso(b);
+      if (ia === undefined || ib === undefined ? ia !== ib || a?.local !== b?.local : !sameDateValue(ia, ib)) out.add(f.key);
+    } else if ((a ?? '') !== (b ?? '')) out.add(f.key);
+  }
+  return out;
+}
+
+const clip = (s, n = 40) => {
+  const t = String(s).replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t;
+};
+
+const PLATFORM = [
+  [/Macintosh|Mac OS X|MacOSX|macOS|Darwin/i, 'on a Mac'],
+  [/Windows|Win64|WNT|Win32/i, 'on Windows'],
+  [/Android/i, 'on Android'],
+  [/iPhone|iPad|iOS/i, 'on an iPhone or iPad'],
+  [/Linux|X11|Unix/i, 'on Linux'],
+];
+const platformOf = (s) => PLATFORM.find(([re]) => re.test(s))?.[1] ?? null;
+const withPlatform = (name, s) => {
+  const p = platformOf(s);
+  return p ? `${name} ${p}` : name;
+};
+
+// A short, plain name for the app a file says made it ("Chrome on a Mac",
+// "Word", "LibreOffice on a Mac"), or the stored text cut to 40 characters.
+// null when the value is empty.
+export function appShortName(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return null;
+  if (/Mozilla\/5\.0/.test(s)) {
+    const browser = /Edg\//.test(s) ? 'Edge' : /OPR\//.test(s) ? 'Opera' : /Chrome\//.test(s) ? 'Chrome'
+      : /Firefox\//.test(s) ? 'Firefox' : /Safari\//.test(s) ? 'Safari' : 'a web browser';
+    return withPlatform(browser, s);
+  }
+  if (/^Skia\/PDF/i.test(s)) return 'Chrome';
+  if (/LibreOffice|OpenOffice/i.test(s)) return withPlatform('LibreOffice', s);
+  const ms = /Microsoft[®\s]*(?:Office\s+)?(Word|Excel|PowerPoint)/i.exec(s);
+  if (ms) return ms[1][0].toUpperCase() + ms[1].slice(1).toLowerCase();
+  if (/Google Docs/i.test(s)) return 'Google Docs';
+  if (/^Pages\b/i.test(s)) return 'Pages';
+  if (/^Keynote\b/i.test(s)) return 'Keynote';
+  if (/^Numbers\b/i.test(s)) return 'Numbers';
+  if (/LaTeX|pdfTeX|XeTeX|LuaTeX/i.test(s)) return 'LaTeX';
+  if (/Quartz PDFContext/i.test(s)) return 'a Mac';
+  return clip(s);
+}
+
+const KEYS = {
+  pdf: { who: ['Author'], app: ['Creator', 'Producer'], dates: ['CreationDate', 'ModDate'] },
+  office: { who: ['creator', 'lastModifiedBy', 'Company', 'Manager'], app: ['Application'], dates: ['created', 'modified', 'lastPrinted'] },
+};
+
+const listOf = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]);
+
+/**
+ * One sentence on what a file says about who made it, with which app and
+ * when, built from the values it has:
+ *   "This file names Jane Doe, says it came from Chrome on a Mac, and dates
+ *    itself to the second."
+ * Falls back to a general line when it names no one, no app and no date,
+ * and to "says nothing" when it holds no metadata at all.
+ */
+export function verdictLine(kind, values = {}) {
+  const k = kind === 'pdf' ? KEYS.pdf : KEYS.office;
+  const has = (key) => values[key] != null && String(values[key]).trim() !== '';
+  if (!Object.keys(values).some(has)) return 'This file says nothing about who made it, with which app, or when.';
+
+  const parts = [];
+  const names = [];
+  for (const key of k.who) {
+    if (!has(key)) continue;
+    const n = clip(values[key]);
+    if (!names.includes(n)) names.push(n);
+  }
+  if (names.length) {
+    const shown = names.slice(0, 2);
+    if (names.length > 2) shown.push(names.length === 3 ? 'one more name' : `${names.length - 2} more names`);
+    parts.push(`names ${listOf(shown)}`);
+  }
+  const appKey = k.app.find(has);
+  if (appKey) parts.push(`says it came from ${appShortName(values[appKey])}`);
+  const dates = k.dates.filter(has).map((key) => {
+    const s = String(values[key]);
+    return (/^\s*D:/.test(s) ? parsePdfDate(s) : parseIsoDate(s) ?? parsePdfDate(s));
+  });
+  if (dates.length) {
+    // A date alone (or exactly midnight) says less than a time to the second.
+    if (dates.some((p) => p?.s)) parts.push('dates itself to the second');
+    else if (dates.some((p) => p && (p.h || p.mi))) parts.push('dates itself to the minute');
+    else parts.push('carries a date');
+  }
+  if (!parts.length) return 'Here is what this file says about who made it.';
+  if (parts.length === 1) return `This file ${parts[0]}.`;
+  return `This file ${parts.slice(0, -1).join(', ')}${parts.length > 2 ? ',' : ''} and ${parts.at(-1)}.`;
+}
+
+// The short mark and name on a preset's tile (the full label is the tile's
+// accessible name). Office files show the app that saves that kind.
+const TILES = {
+  'word-m365-win': { sym: 'Wd', name: 'Word', byKind: { xlsx: { sym: 'Xl', name: 'Excel' }, pptx: { sym: 'Pp', name: 'PowerPoint' } } },
+  'pages-mac': { sym: 'Pg', name: 'Pages', os: 'Mac' },
+  'mac-print': { sym: 'Pr', name: 'Print to PDF', os: 'Mac' },
+  'libreoffice-writer': { sym: 'Lo', name: 'LibreOffice' },
+  'google-docs': { sym: 'Gd', name: 'Google Docs' },
+  'chrome-pdf': { sym: 'Ch', name: 'Chrome' },
+  latex: { sym: 'Tx', name: 'LaTeX' },
+};
+
+export function presetTile(id, kind = 'pdf', label = id) {
+  const t = TILES[id];
+  if (!t) {
+    const name = String(label).replace(/ \(.*\)$/, '');
+    const letters = name.replace(/[^A-Za-z]/g, '');
+    return { sym: letters.slice(0, 1).toUpperCase() + letters.slice(1, 2).toLowerCase(), name, os: null };
+  }
+  const k = t.byKind?.[kind] ?? {};
+  return { sym: k.sym ?? t.sym, name: k.name ?? t.name, os: t.os ?? null };
+}
+
+// The line next to the change count on the save bar.
+export function changeCountText(n, removeAll = false) {
+  if (removeAll) return 'Everything will be removed.';
+  if (n === 0) return 'No changes yet.';
+  return n === 1 ? '1 change.' : `${n} changes.`;
 }

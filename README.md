@@ -1,19 +1,59 @@
 # metaset
 
-Set a document's metadata yourself and get the file back with those values as its real metadata. It runs in your browser, so nothing is uploaded.
+**metaset shows what a PDF or Office file says about who made it, with which app and when, and lets you change that in your browser without uploading the file.**
 
-Open it at https://unicornkiller42.github.io/metaset/. Drop in a PDF, Word, Excel or PowerPoint file, see who and which app the file says made it and when, change any of it or pick an app preset such as Word or Pages, and save a new copy. metaset then reads the saved copy back, shows what someone opening it will see, and checks that the old values are gone from the whole file.
+Try it: https://unicornkiller42.github.io/metaset/ (press "Try the sample CV" or "Try the sample cover letter" if you have no file at hand)
 
-It does not change names inside the document itself, such as the text of a letter, comment authors or tracked changes. For Office files it tells you when those are there.
+![metaset with the sample CV open and the Pages (Mac) preset picked](docs/screenshot.png)
 
-## PDF core
+## Why
+
+Most documents carry details that never show on the page. A PDF exported from Word names the author from your Office account, the exact app and often the operating system version, and the creation and modification times down to the second. Office files add the company name, the person who saved last and the total editing time. When a file was edited after its first save, the earlier values are often still inside it, because many tools append changes to the end of the file instead of writing it again. A CV you call "final" can still hold the draft's author name and the date you started it.
+
+## How to use
+
+1. Open https://unicornkiller42.github.io/metaset/ and choose a PDF, Word, Excel or PowerPoint file, or drop it on the page.
+2. Read "What the file says now". If an earlier version of a PDF is still inside the file, a note at the top says which old values it holds.
+3. Change the fields you want. Leave a box empty to remove that detail, or tick "Remove all metadata".
+4. Optionally pick an app under "Make it look like it came from", such as Word, Pages, Chrome or LaTeX, so the app details match what that app really writes.
+5. Save a new copy. Your original file stays as it was.
+6. Check the read-back below the form. It shows what someone opening the new copy will see, and whether any old value is still anywhere in it.
+
+## What it does not change
+
+- Text on the page. If your old name is in the letter itself, it stays there, and the read-back check tells you it found it.
+- Comments, tracked changes, attachments and scripts, unless you ask. metaset tells you when a file has them, and a checkbox under each note can put another name on comments and tracked changes, or remove attached files, scripts and the first-page picture of an Office file. Tracked changes stay tracked: metaset doesn't accept or reject them.
+- The "Where from" note that macOS Finder shows for downloaded files. That note is kept by your Mac next to the file, not inside it, so it is not sent when you upload the file somewhere.
+
+## How it works
+
+- **Full rewrite.** Every save writes the whole file again instead of appending an update. For PDFs the new file holds only the objects the document still uses, so earlier revisions, the old Info dictionary and the old XMP packet are left out. For Office files only the metadata parts change, and every other part is copied byte for byte.
+- **Read-back check.** After saving, metaset opens the new copy, shows its metadata, and searches every byte for each old value, including inside compressed streams and zip entries. Values that only an earlier PDF revision held are part of that search.
+- **Presets from real files.** The app presets use the exact strings that apps write, taken from real files and from the apps' source code. A preset also sets file-level details where they matter, such as the PDF version in the header, whether there is an XMP packet, and how dates are written. For Word, Excel and PowerPoint files it sets the app name and version the app stores, and writes the dates as that app does: Word, for example, stores them in UTC with the seconds set to 00. A line under the preset says what the new copy will share with a real file from that app.
+
+## Privacy
+
+metaset makes no network requests with your files. Everything runs in the page on your device, and it keeps nothing after you close it. The only requests it makes are for its own files, such as the scripts and the sample files. After the first visit it also works offline.
+
+## Tests
+
+```sh
+npm test
+```
+
+The tests build their own small PDFs and Office files, rewrite them, and check that the old values are gone from every byte, including inside compressed streams. They also check that Info and XMP agree, and that pdf.js (vendored in `vendor/pdfjs`) still opens each file with the same pages and text. If a few PDFs that ship with macOS are present, the tests rewrite those as well.
+
+The sample files in `examples/` (a PDF CV and a Word cover letter with a comment in it) are made with `npm run sample`. Their names and dates are made up, and tests check that the committed files match what the script writes.
+
+## PDF core API
 
 ```js
 import { readMetadata, writeMetadata } from './src/pdf.js';
 
 const meta = readMetadata(bytes);
 // { info: { Title, Author, CreationDate: '2024-02-03T10:11:12+01:00', ... },
-//   raw, xmp, xmpFields, encrypted, signed, pdfVersion, pageCount, revisions }
+//   raw, xmp, xmpFields, encrypted, signed, pdfVersion, pageCount, revisions,
+//   older: [{ key, raw, value, revision }] }  // values only earlier revisions hold
 
 const out = writeMetadata(bytes, {
   info: { Author: 'Jürgen Müller', Producer: 'Microsoft® Word for Microsoft 365', ModDate: new Date() },
@@ -26,14 +66,6 @@ When you pass a string, the key is set. When you pass `null` or `''`, the key is
 Every save writes the whole file again; nothing is appended as an incremental update. The new file has one cross-reference table and only the objects the document still uses. Earlier revisions, the old Info dictionary and the old XMP packet are left out, and so are XMP packets on pages and images and app private data (`/PieceInfo`, `/LastModified`). Objects stored inside object streams are written out as plain objects. A new XMP packet is built to match the Info dictionary, and the document gets a new `/ID`.
 
 metaset refuses to rewrite encrypted files. Signed files can still be saved, but `readMetadata` reports `signed: true` because saving breaks the signature.
-
-## Tests
-
-```sh
-npm test
-```
-
-The tests create their own small PDFs, rewrite them, and check that the old values are gone from every byte, including inside compressed streams. They also check that Info and XMP agree, and that pdf.js (vendored in `vendor/pdfjs`) still opens each file with the same pages and text. If a few PDFs that ship with macOS are present, the tests rewrite those as well.
 
 ## License
 

@@ -180,8 +180,14 @@ describe('presets carry file-level traits', () => {
     assert.match(t25.expected['PTEX.Fullbanner'], /TeX Live 2025/);
   });
 
-  test('Office kinds get no PDF write options', () => {
-    assert.equal(resolvePreset('word-m365-win', {}, 'docx').write, null);
+  test('Office kinds get no PDF write options, only their date style', () => {
+    assert.deepEqual(resolvePreset('word-m365-win', {}, 'docx').write, { officeDates: 'minute', datesResearched: true });
+    for (const kind of ['docx', 'xlsx', 'pptx']) {
+      for (const id of ['word-m365-win', 'libreoffice-writer']) {
+        const w = resolvePreset(id, {}, kind).write;
+        for (const k of ['pdfVersion', 'xmp', 'dateStyle', 'infoOrder', 'trailerId']) assert.ok(!(k in w), `${id} ${kind} ${k}`);
+      }
+    }
   });
 });
 

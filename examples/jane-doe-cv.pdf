@@ -1,0 +1,71 @@
+%PDF-1.4
+%׃כיב
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 738 >>
+stream
+BT
+/F2 28 Tf 1 0 0 1 72 700 Tm (Jane Doe) Tj
+/F1 12 Tf 1 0 0 1 72 676 Tm (Product designer, Exampletown) Tj
+/F1 10 Tf 1 0 0 1 72 654 Tm (jane.doe@example.com    +00 000 0000 000) Tj
+/F2 14 Tf 1 0 0 1 72 618 Tm (Experience) Tj
+/F1 10 Tf 1 0 0 1 72 596 Tm (2023 to now    Senior product designer, Example Widgets Ltd.) Tj
+/F1 10 Tf 1 0 0 1 72 574 Tm (2019 to 2023   Designer, Sample & Co.) Tj
+/F1 10 Tf 1 0 0 1 72 552 Tm (2017 to 2019   Junior designer, Placeholder Studio) Tj
+/F2 14 Tf 1 0 0 1 72 516 Tm (Education) Tj
+/F1 10 Tf 1 0 0 1 72 494 Tm (2017    B.A. Interaction Design, University of Exampletown) Tj
+/F2 14 Tf 1 0 0 1 72 458 Tm (Skills) Tj
+/F1 10 Tf 1 0 0 1 72 436 Tm (Research, prototyping, design systems, accessibility) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+7 0 obj
+<< /Title <FEFF004A0061006E006500200044006F006500202013002000430056> /Author (J. Doe \(draft\)) /Creator (Mozilla/5.0 \(Macintosh; Intel Mac OS X 10_15_7\) AppleWebKit/537.36 \(KHTML, like Gecko\) Chrome/142.0.0.0 Safari/537.36) /Producer (Skia/PDF m142) /CreationDate (D:20261103091512+00'00') /ModDate (D:20261103091512+00'00') >>
+endobj
+xref
+0 1
+0000000000 65535 f
+1 1
+0000000015 00000 n
+2 1
+0000000064 00000 n
+3 1
+0000000121 00000 n
+4 1
+0000000257 00000 n
+5 1
+0000001046 00000 n
+6 1
+0000001143 00000 n
+7 1
+0000001245 00000 n
+trailer
+<< /Size 8 /Root 1 0 R /Info 7 0 R >>
+startxref
+1593
+%%EOF
+7 0 obj
+<< /Title <FEFF004A0061006E006500200044006F006500202013002000430056> /Author (Jane Doe) /Creator (Mozilla/5.0 \(Macintosh; Intel Mac OS X 10_15_7\) AppleWebKit/537.36 \(KHTML, like Gecko\) Chrome/142.0.0.0 Safari/537.36) /Producer (Skia/PDF m142) /CreationDate (D:20261103091512+00'00') /ModDate (D:20261110174233+00'00') >>
+endobj
+xref
+7 1
+0000001857 00000 n
+trailer
+<< /Size 8 /Root 1 0 R /Info 7 0 R /Prev 1593 >>
+startxref
+2197
+%%EOF

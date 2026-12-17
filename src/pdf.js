@@ -1,7 +1,10 @@
 // metaset PDF core: read a PDF's metadata, and write a fresh copy of the
 // file with new metadata.
 //
-//   readMetadata(bytes)            -> { info, raw, xmp, xmpFields, encrypted, signed, pdfVersion, pageCount, revisions }
+//   readMetadata(bytes)            -> { info, raw, xmp, xmpFields, encrypted, signed, pdfVersion, pageCount, revisions, older, warnings }
+//
+// warnings: [{ type, message, names, count }] for what else in the file can
+// name people (comment authors, attachments...), see pdf-warnings.js.
 //   writeMetadata(bytes, changes)  -> Uint8Array
 //
 // The writer never appends an incremental update. It writes a new file
@@ -14,6 +17,7 @@ import {
 } from './objects.js';
 import { DATE_STYLES, decodeText, encodeText, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
+import { MARKUP, pdfWarnings } from './pdf-warnings.js';
 
 export { PDFError };
 export { DATE_STYLES, decodeText, encodeText, parsePdfDate, pdfDateToIso, partsToIso, partsToPdf, toDateParts } from './text.js';
@@ -50,6 +54,38 @@ function infoValueText(doc, v) {
   if (v instanceof PDFName) return v.name;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
   return null;
+}
+
+// Info values that only an earlier revision still holds: an incremental
+// update replaced them, but the old bytes are still in the file and any
+// PDF tool can read them. [{ key, raw, value, revision }], oldest last;
+// revision 1 is the one just before the current one.
+function olderInfo(doc, current) {
+  const out = [];
+  const seen = new Set();
+  const sections = doc.sections ?? [];
+  for (let i = 1; i < sections.length; i++) {
+    const ref = sections[i].trailer.get('Info') ?? sections[0].trailer.get('Info');
+    if (!(ref instanceof PDFRef)) continue;
+    // The Info object as this revision saw it: the newest entry at or before it.
+    const entry = sections.slice(i).map((s) => s.entries.get(ref.num)).find(Boolean);
+    if (!entry || entry.type !== 'n') continue;
+    let dict;
+    try {
+      dict = doc.parseIndirectAt(entry.offset)?.value;
+    } catch {
+      continue;
+    }
+    if (!(dict instanceof PDFDict)) continue;
+    for (const key of dict.keys()) {
+      const text = infoValueText(doc, dict.get(key));
+      if (text == null || text === '' || text === current[key] || seen.has(`${key}\n${text}`)) continue;
+      seen.add(`${key}\n${text}`);
+      const parts = DATE_KEYS.has(key) ? parsePdfDate(text) : null;
+      out.push({ key, raw: text, value: parts ? partsToIso(parts) : text, revision: i });
+    }
+  }
+  return out;
 }
 
 function readXmpText(doc) {
@@ -132,11 +168,19 @@ function readFromDocument(doc) {
   const xmp = encrypted ? null : readXmpText(doc);
   let signed = false;
   let pageCount = null;
+  let warnings = [];
   try {
     signed = isSigned(doc);
     pageCount = pageCountOf(doc);
   } catch {
     // encrypted or damaged: leave the defaults
+  }
+  if (!encrypted) {
+    try {
+      warnings = pdfWarnings(doc);
+    } catch {
+      // damaged: report nothing rather than fail to open the file
+    }
   }
   return {
     info,
@@ -148,7 +192,9 @@ function readFromDocument(doc) {
     pdfVersion: pdfVersionOf(doc),
     pageCount,
     revisions: doc.revisions,
+    older: encrypted ? [] : olderInfo(doc, raw),
     repaired: doc.repaired,
+    warnings,
   };
 }
 
@@ -203,6 +249,18 @@ const randomHex = (n) => {
  *   binaryComment: '%\xc4\xe5…', // the second line, as latin1 (default %\xe2\xe3\xcf\xd3)
  *   infoOrder: ['Title', 'Producer', ...], // these Info keys first, in this order
  *   trailerId: true,       // the trailer /ID: true (upper hex), 'lower', or false (none)
+ *
+ *   // Opt-in fixes for what pdf-warnings.js reports (all off by default):
+ *   annotationAuthors: 'replace' | 'remove', // the author (/T) of comments, markups and
+ *                          // their popups: set to annotationAuthorName, or taken off. Their
+ *                          // dates (/M, /CreationDate) become the new ModDate, or go when
+ *                          // there is none. What the comments say is kept.
+ *   annotationAuthorName,  // for 'replace' (default: the new Author; empty: taken off)
+ *   removeEmbeddedFiles: false, // drop the EmbeddedFiles name tree, file attachment
+ *                          // annotations (and their popups), /AF, /Collection and the
+ *                          // file data (/EF) of any file specification
+ *   removeJavaScript: false, // drop Names/JavaScript, the catalog /AA, and JavaScript
+ *                          // actions anywhere (/OpenAction, /A, /AA entries, /Next)
  * }
  */
 export function writeMetadata(bytes, changes = {}) {
@@ -211,7 +269,12 @@ export function writeMetadata(bytes, changes = {}) {
   const {
     info: set = {}, removeAll = false, keepNestedXmp = false, keepPieceInfo = false, xmp: wantXmp = true,
     xmpIds = 'random', pdfVersion, dateStyle = 'standard', binaryComment, infoOrder, trailerId = true,
+    annotationAuthors, annotationAuthorName, removeEmbeddedFiles = false, removeJavaScript = false,
   } = changes;
+  if (annotationAuthors != null && annotationAuthors !== 'replace' && annotationAuthors !== 'remove') {
+    throw new TypeError(`annotationAuthors: 'replace' or 'remove', not ${annotationAuthors}`);
+  }
+  if (annotationAuthorName != null && typeof annotationAuthorName !== 'string') throw new TypeError('annotationAuthorName: expected a string');
   if (!DATE_STYLES.includes(dateStyle)) throw new TypeError(`dateStyle: unknown style ${dateStyle}`);
   if (pdfVersion !== undefined && !/^[12]\.\d$/.test(String(pdfVersion))) throw new TypeError(`pdfVersion: not a PDF version: ${pdfVersion}`);
   if (binaryComment !== undefined && !/^%[^\r\n]*$/.test(binaryComment)) throw new TypeError('binaryComment: one line starting with %');
@@ -276,6 +339,27 @@ export function writeMetadata(bytes, changes = {}) {
       })
     : null;
 
+  // ---- opt-in fixes for comments, attachments and scripts
+  let annotName = null; // the new /T, or null to take it off
+  if (annotationAuthors === 'replace') {
+    const name = annotationAuthorName ?? text('Author') ?? '';
+    annotName = name ? encodeText(name) : null;
+  }
+  const annotDate = info.get('ModDate') instanceof PDFString ? info.get('ModDate') : null;
+  const isAnnot = (d) => d instanceof PDFDict && d.has('Rect') && (!d.has('Type') || isName(d.get('Type'), 'Annot'));
+  const isMarkup = (d) => isAnnot(d) && (MARKUP.has(d.nameOf('Subtype')) || d.nameOf('Subtype') === 'Popup');
+  // A file attachment annotation, or the popup that belongs to one.
+  const isAttachment = (d) => {
+    if (!isAnnot(d)) return false;
+    if (d.nameOf('Subtype') === 'FileAttachment') return true;
+    const parent = d.nameOf('Subtype') === 'Popup' ? doc.resolve(d.get('Parent')) : null;
+    return isAnnot(parent) && parent.nameOf('Subtype') === 'FileAttachment';
+  };
+  const isScript = (v) => {
+    const d = doc.resolve(v);
+    return d instanceof PDFDict && d.nameOf('S') === 'JavaScript';
+  };
+
   // ---- objects reachable from the new catalog
   const dropped = new Set();
   const oldMeta = catalog.get('Metadata');
@@ -302,6 +386,7 @@ export function writeMetadata(bytes, changes = {}) {
         const target = doc.getObject(v.num, v.gen);
         if (target === null || target === undefined) return null;
         if (target instanceof PDFStream && (isName(target.dict.get('Type'), 'XRef') || isName(target.dict.get('Type'), 'ObjStm'))) return null;
+        if (removeEmbeddedFiles && isAttachment(target)) return null;
         newNum.set(v.key, next++);
         order.push([v.key, null]);
         queue.push([v.key, target]);
@@ -311,9 +396,43 @@ export function writeMetadata(bytes, changes = {}) {
     if (Array.isArray(v)) return v.map((x) => prune(x, depth + 1));
     if (v instanceof PDFDict) {
       const out = new PDFDict();
+      const markup = annotationAuthors && isMarkup(v);
       for (const [k, x] of v.map) {
         if (k === 'Metadata' && !keepNestedXmp) continue;
         if ((k === 'PieceInfo' || k === 'LastModified') && !keepPieceInfo) continue;
+        if (removeEmbeddedFiles) {
+          if (k === 'EF' || k === 'AF') continue;
+          if (k === 'Annots') {
+            const list = doc.resolve(x);
+            if (Array.isArray(list)) {
+              out.set(k, prune(list.filter((a) => !isAttachment(doc.resolve(a))), depth + 1));
+              continue;
+            }
+          }
+        }
+        if (removeJavaScript) {
+          if ((k === 'A' || k === 'OpenAction' || k === 'Next') && isScript(x)) continue;
+          if (k === 'Next' && Array.isArray(doc.resolve(x))) {
+            out.set(k, prune(doc.resolve(x).filter((a) => !isScript(a)), depth + 1));
+            continue;
+          }
+          if (k === 'AA') {
+            const aa = doc.resolve(x);
+            if (aa instanceof PDFDict) {
+              const kept = new PDFDict(new Map([...aa.map].filter(([, a]) => !isScript(a))));
+              if (kept.keys().length) out.set(k, prune(kept, depth + 1));
+              continue;
+            }
+          }
+        }
+        if (markup && k === 'T') {
+          if (annotName) out.set(k, annotName);
+          continue;
+        }
+        if (markup && (k === 'M' || k === 'CreationDate')) {
+          if (annotDate) out.set(k, annotDate);
+          continue;
+        }
         out.set(k, prune(x, depth + 1));
       }
       return out;
@@ -327,7 +446,18 @@ export function writeMetadata(bytes, changes = {}) {
   };
 
   const values = new Map();
-  const newCatalog = prune(catalog);
+  const catalogIn = new PDFDict(new Map(catalog.map));
+  const oldNames = doc.resolve(catalog.get('Names'));
+  if ((removeEmbeddedFiles || removeJavaScript) && oldNames instanceof PDFDict) {
+    const names = new PDFDict(new Map(oldNames.map));
+    if (removeEmbeddedFiles) names.delete('EmbeddedFiles');
+    if (removeJavaScript) names.delete('JavaScript');
+    if (names.keys().length) catalogIn.set('Names', names);
+    else catalogIn.delete('Names');
+  }
+  if (removeEmbeddedFiles) catalogIn.delete('Collection'); // a portfolio of the attached files
+  if (removeJavaScript) catalogIn.delete('AA');
+  const newCatalog = prune(catalogIn);
   newCatalog.delete('Metadata');
   if (pdfVersion !== undefined) {
     const cv = doc.resolve(newCatalog.get('Version'));

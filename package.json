@@ -10,6 +10,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "sample": "node scripts/make-sample.mjs"
   }
 }

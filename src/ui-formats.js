@@ -34,14 +34,34 @@ export function detectKind(name, bytes) {
 
 // ---------------------------------------------------------------- PDF
 
+const PDF_LABELS = { CreationDate: 'Created', ModDate: 'Last changed', Creator: 'Made with', Producer: 'PDF made by' };
+
+// A note for values that only an earlier saved version inside the file holds.
+export function olderNote(older) {
+  if (!older?.length) return null;
+  const isDate = (o) => /Date$/.test(o.key);
+  const named = older.filter((o) => !isDate(o));
+  const parts = named.slice(0, 3).map((o) => `${PDF_LABELS[o.key] ?? o.key} “${o.value}”`);
+  if (named.length > 3) parts.push(`${named.length - 3} more`);
+  const dates = older.length - named.length;
+  if (dates) parts.push(dates === 1 ? 'an older date' : 'older dates');
+  const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
+  return `This file was changed after it was first saved, and the earlier version is still inside it. Any PDF tool can read its old details: ${list}. A new copy from metaset leaves the earlier versions out.`;
+}
+
 function pdfView(meta) {
+  const older = meta.older ?? [];
+  const note = olderNote(older);
+  const hidden = hiddenNotes(meta.warnings, 'pdf');
   return {
     values: { ...meta.info },
     raw: { ...meta.raw },
     extra: Object.entries(meta.xmpFields ?? {}),
+    older,
     flags: { encrypted: meta.encrypted, signed: meta.signed },
     facts: { pages: meta.pageCount, version: meta.pdfVersion, revisions: meta.revisions },
-    notes: [],
+    notes: [...(note ? [note] : []), ...hidden.map((n) => n.text)],
+    hidden,
   };
 }
 
@@ -51,9 +71,12 @@ function openPdf(bytes) {
     kind: 'pdf',
     ...pdfView(meta),
     // changes.write: a preset's file-level options (header, XMP, date style...).
-    write: (changes) => writeMetadata(bytes, changes.removeAll
-      ? { removeAll: true, info: changes.info }
-      : { ...(changes.write ?? {}), info: changes.info }),
+    // changes.fixes: the ticked fixes under the notes, see fixOptions.
+    write: (changes) => writeMetadata(bytes, {
+      ...(changes.removeAll ? { removeAll: true } : changes.write ?? {}),
+      info: changes.info,
+      ...fixOptions('pdf', changes.fixes),
+    }),
     reread: (out) => pdfView(readMetadata(out)),
   };
 }
@@ -75,11 +98,181 @@ async function loadOffice() {
 const CUSTOM = 'custom: ';
 const APP_KEYS = ['Application', 'AppVersion', 'Company', 'Manager', 'Template', 'TotalTime', 'HyperlinkBase'];
 
+// ---------------------------------------------------------------- hidden names
+// Notes for what else in a file can name people or tell its history, from
+// readOfficeMetadata().warnings and readMetadata().warnings (PDF). Both
+// have the shape { type, message, names, count }.
+
 const PEOPLE_TEXT = {
   'comment-authors': 'Comments in this file name the people who wrote them',
   'tracked-change-authors': 'Tracked changes in this file name the people who made them',
   people: 'This file keeps a list of the people who commented or edited',
 };
+const OFFICE_TEXT = {
+  thumbnail: () => 'The file keeps a small picture of its first page, as it looked when the file was last saved.',
+  'embedded-files': (w) => `${plural(w.parts?.length ?? 0, 'A file is', '# files are')} embedded in this document. ${plural(w.parts?.length ?? 0, 'It keeps its', 'Each keeps its')} own metadata, which metaset doesn't change.`,
+};
+
+const plural = (n, one, many) => (n === 1 ? one : many.replace('#', String(n)));
+const day = (iso) => String(iso).slice(0, 10);
+const namesOf = (w, max = 6) => {
+  const names = (w.names ?? []).slice(0, max);
+  const more = (w.names?.length ?? 0) - names.length;
+  return names.length ? `${names.join(', ')}${more > 0 ? ` and ${more} more` : ''}` : '';
+};
+// " dated 2024-05-03" or " dated between 2023-01-02 and 2024-05-03", or ''.
+const datedText = (dates) => {
+  const d = [...new Set((dates ?? []).filter(Boolean).map(day))].sort();
+  if (!d.length) return '';
+  return d.length === 1 ? ` dated ${d[0]}` : ` dated between ${d[0]} and ${d.at(-1)}`;
+};
+
+const PDF_TEXT = {
+  'annotation-authors': (w) => {
+    const names = namesOf(w);
+    const n = plural(w.count, 'a comment or markup', '# comments or markups');
+    // Only popup notes carry a name (no comment of their own): no count.
+    if (!w.count) return `Notes in this PDF${datedText(w.dates)} name who wrote them${names ? `: ${names}` : ''}.`;
+    const lead = names
+      ? `This PDF has ${n}${datedText(w.dates)}, and ${plural(w.count, 'it names who wrote it', 'they name who wrote them')}: ${names}.`
+      : `This PDF has ${n}${datedText(w.dates)}.`;
+    return lead;
+  },
+  'embedded-files': (w) => {
+    const names = namesOf(w);
+    const dated = datedText((w.files ?? []).flatMap((f) => [f.created, f.modified]));
+    return `This PDF has ${plural(w.count, 'an attached file', '# attached files')}${names ? `: ${names}` : ''}.`
+      + ` ${plural(w.count, 'It keeps its', 'Each keeps its')} own name${dated ? ' and dates' : ''} and can carry ${plural(w.count, 'its', 'their')} own metadata${dated ? ` (${dated.trim()})` : ''}.`;
+  },
+  'form-fields': (w) => `${plural(w.count, 'A form field in this PDF is', '# form fields in this PDF are')} filled in. metaset doesn't change what is typed into them, so check the values before you send the file.`,
+  javascript: (w) => `This PDF contains ${plural(w.count, 'a script', '# scripts')} (JavaScript), which can run when the file is opened.`,
+  'page-app-data': (w) => `${plural(w.count, 'A page', '# pages')} in this PDF ${plural(w.count, 'keeps', 'keep')} private data from the app that made ${plural(w.count, 'it', 'them')}, such as an editable copy or a last-changed date. metaset leaves this out of the new copy.`,
+  'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
+};
+
+// Short names, for the line that says what the new copy no longer has.
+const HIDDEN_LABEL = {
+  'page-app-data': 'app private data on pages',
+  'image-xmp': 'XMP metadata on images',
+  'embedded-files': 'attached files',
+  javascript: 'scripts',
+  thumbnail: 'picture of the first page',
+  'comment-authors': 'comments',
+  'tracked-change-authors': 'tracked changes',
+  people: 'list of people',
+  'annotation-authors': 'comments',
+};
+
+// ---------------------------------------------------------------- fixes
+// The opt-in fixes a note can offer, as a checkbox under it (off until
+// ticked). name: the fix takes a name to put in place of the old ones.
+
+// The hint under a name box: which name an empty box gives, then the
+// fix's own sentences (tail). author: the author the new copy will name,
+// or null when not known yet.
+export function fixHint(fix, kind, author = null) {
+  if (!fix?.name) return fix?.hint;
+  const a = author == null ? null : String(author).trim();
+  let lead;
+  if (a) lead = `Leave the name empty to use the author, “${a}”.`;
+  else if (a === '') {
+    lead = kind === 'pdf'
+      ? 'The new copy names no author, so if you leave the name empty the comments keep no name.'
+      : 'The new copy names no author, so if you leave the name empty they will say “Author”.';
+  } else {
+    lead = kind === 'pdf'
+      ? 'Leave the name empty to use the author of the new copy. If it names none, the comments keep no name.'
+      : 'Leave the name empty to use the author of the new copy, or “Author” if it names none.';
+  }
+  return `${lead} ${fix.tail}`;
+}
+
+const withHint = (fix, kind) => ({ ...fix, hint: fixHint(fix, kind) });
+
+function fixFor(w, kind) {
+  if (kind === 'pdf') {
+    if (w.type === 'annotation-authors') {
+      return withHint({
+        id: w.type, name: true,
+        label: w.count ? plural(w.count, 'Change the name on this comment', 'Change the name on these comments') : 'Change the name on these notes',
+        tail: 'Their dates become the “Last changed” time. What the comments say stays as it is.',
+      }, kind);
+    }
+    if (w.type === 'embedded-files') return { id: w.type, label: plural(w.count, 'Remove the attached file', 'Remove the attached files') };
+    if (w.type === 'javascript') return { id: w.type, label: plural(w.count, 'Remove the script', 'Remove the scripts') };
+    return null;
+  }
+  if (w.type === 'comment-authors') {
+    return withHint({ id: w.type, name: true, label: 'Change the name on the comments', tail: 'What the comments say stays as it is.' }, kind);
+  }
+  // Word's tracked changes only (an Excel revision history is not changed).
+  if (w.type === 'tracked-change-authors' && (w.parts ?? []).every((p) => /^word\//i.test(p))) {
+    return withHint({
+      id: w.type, name: true, label: 'Change the name on the tracked changes',
+      tail: "The changes stay as they are: metaset doesn't accept or reject them, so they still show as changes.",
+    }, kind);
+  }
+  if (w.type === 'thumbnail') return { id: w.type, label: 'Remove the picture' };
+  return null;
+}
+
+/**
+ * The writer options for the ticked fixes.
+ *   fixes: { [fix id]: { on: boolean, name: string } }
+ *   author: the author the new copy will name (Office: the fallback name)
+ */
+export function fixOptions(kind, fixes, author = '') {
+  const on = (id) => !!fixes?.[id]?.on;
+  const name = (id) => String(fixes?.[id]?.name ?? '').trim();
+  const out = {};
+  if (kind === 'pdf') {
+    if (on('annotation-authors')) {
+      out.annotationAuthors = 'replace';
+      if (name('annotation-authors')) out.annotationAuthorName = name('annotation-authors');
+    }
+    if (on('embedded-files')) out.removeEmbeddedFiles = true;
+    if (on('javascript')) out.removeJavaScript = true;
+    return out;
+  }
+  const fallback = String(author ?? '').trim() || 'Author';
+  if (on('comment-authors')) out.commentAuthors = name('comment-authors') || fallback;
+  if (on('tracked-change-authors')) out.trackedChangeAuthors = name('tracked-change-authors') || fallback;
+  if (on('thumbnail')) out.removeThumbnail = true;
+  return out;
+}
+
+/** [{ type, text, dropped, fix }] for the warnings the UI shows, Office and PDF alike. */
+export function hiddenNotes(warnings, kind = 'office') {
+  const out = [];
+  const offered = new Set();
+  const withFix = (w, note) => {
+    const fix = fixFor(w, kind);
+    if (fix && !offered.has(fix.id)) {
+      offered.add(fix.id);
+      note.fix = fix;
+    }
+    out.push(note);
+  };
+  for (const w of warnings ?? []) {
+    if (PEOPLE_TEXT[w.type]) {
+      const names = (w.names ?? []).slice(0, 6);
+      const fix = fixFor(w, kind);
+      const advice = fix ? '' : " metaset doesn't change those, so remove or resolve them in the app before you send the file.";
+      withFix(w, { type: w.type, text: `${PEOPLE_TEXT[w.type]}${names.length ? `: ${names.join(', ')}` : ''}.${advice}` });
+    } else if (kind !== 'pdf' && OFFICE_TEXT[w.type]) {
+      withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w) });
+    } else if (kind === 'pdf' && PDF_TEXT[w.type]) {
+      withFix(w, { type: w.type, text: PDF_TEXT[w.type](w), dropped: !!w.dropped });
+    }
+  }
+  return out;
+}
+
+/** Labels of the notes `before` had that `after` no longer has. */
+export function hiddenGone(before, after) {
+  const still = new Set((after ?? []).map((n) => n.type));
+  return [...new Set((before ?? []).filter((n) => !still.has(n.type)).map((n) => HIDDEN_LABEL[n.type] ?? n.type))];
+}
 
 function officeView(m) {
   const values = {};
@@ -91,14 +284,8 @@ function officeView(m) {
     if (APP_KEYS.includes(k)) values[k] = raw[k] = String(v);
   }
   for (const [k, v] of Object.entries(m.custom ?? {})) if (v != null && v !== '') values[CUSTOM + k] = raw[CUSTOM + k] = String(v);
-  const notes = [];
-  for (const w of m.warnings ?? []) {
-    const lead = PEOPLE_TEXT[w.type];
-    if (!lead) continue;
-    const names = (w.names ?? []).slice(0, 6);
-    notes.push(`${lead}${names.length ? `: ${names.join(', ')}` : ''}. metaset doesn't change those, so remove or resolve them in the app before you send the file.`);
-  }
-  return { values, raw, extra: [], flags: { encrypted: false, signed: false }, facts: {}, notes };
+  const hidden = hiddenNotes(m.warnings, m.kind);
+  return { values, raw, extra: [], older: [], flags: { encrypted: false, signed: false }, facts: {}, notes: hidden.map((n) => n.text), hidden };
 }
 
 function splitOfficeChanges(info) {
@@ -111,6 +298,13 @@ function splitOfficeChanges(info) {
   return out;
 }
 
+// The author the new copy will name: the changed one, else the file's own.
+function authorAfter(creator, changes) {
+  const info = changes.info ?? {};
+  if (info.creator !== undefined) return info.creator ?? '';
+  return changes.removeAll ? '' : creator ?? '';
+}
+
 async function openOffice(name, bytes) {
   const office = await loadOffice();
   if (!office) throw new OfficeComingSoon();
@@ -119,7 +313,11 @@ async function openOffice(name, bytes) {
   return {
     kind,
     ...officeView(m),
-    write: (changes) => office.writeOfficeMetadata(bytes, splitOfficeChanges(changes.info), { removeAll: !!changes.removeAll }),
+    // changes.write: a preset's date style (Word: seconds set to 00).
+    write: (changes) => office.writeOfficeMetadata(bytes, splitOfficeChanges(changes.info), {
+      removeAll: !!changes.removeAll, dates: changes.write?.officeDates,
+      ...fixOptions(kind, changes.fixes, authorAfter(m.core?.creator, changes)),
+    }),
     reread: (out) => officeView(office.readOfficeMetadata(out)),
   };
 }
