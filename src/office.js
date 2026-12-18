@@ -531,7 +531,21 @@ function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, kee
 // An external relationship target that is a path on the author's computer
 // or network: file: URLs, drive letters, \\server\share, /Users/..., ~/...
 const LOCAL_TARGET = /^(?:file:|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var)\/|~[\\/])/i;
-const isLocalTarget = (t) => LOCAL_TARGET.test(t) || (!/^[a-z][a-z0-9+.-]*:/i.test(t) && /(?:^|[\\/])(?:Users|Documents and Settings)[\\/]/i.test(t));
+// Office for Mac (2011 and older, and files they saved) writes classic Mac
+// paths with colons: "Macintosh HD:Users:jdoe:Desktop:list.xlsx", sometimes
+// as file:///Macintosh%20HD:... A volume name, then a top folder of the
+// disk and two more names, or a volume name with a space and at least two
+// colons; no slashes. (mailto:jdoe@example.com or urn:Users:x has neither.)
+const HFS_PATH = /^(?:[^:\\/\s]+:(?:Users|Applications|Library|System|Volumes|Shared|private):[^:\\/]+:|[^:\\/\s]+(?:\s+[^:\\/\s]+)+:[^\\/]*:)[^\\/]*$/i;
+const unpercent = (t) => {
+  try {
+    return decodeURIComponent(t);
+  } catch {
+    return t;
+  }
+};
+const isHfsPath = (t) => HFS_PATH.test(unpercent(t).replace(/^file:(?:\/\/localhost)?\/*/i, ''));
+const isLocalTarget = (t) => LOCAL_TARGET.test(t) || isHfsPath(t) || (!/^[a-z][a-z0-9+.-]*:/i.test(t) && /(?:^|[\\/])(?:Users|Documents and Settings)[\\/]/i.test(t));
 
 // For the note: the path as a person would write it.
 function showTarget(t) {
@@ -541,7 +555,8 @@ function showTarget(t) {
   } catch {
     // keep as is
   }
-  return s.replace(/^file:\/\/\/(?=[A-Za-z]:)/i, '').replace(/^file:\/\/\//i, '/').replace(/^file:\/\//i, '\\\\').replace(/^file:/i, '');
+  if (isHfsPath(s)) return s.replace(/^file:(?:\/\/localhost)?\/*/i, '');
+  return s.replace(/^file:\/\/localhost\//i, 'file:///').replace(/^file:\/\/\/(?=[A-Za-z]:)/i, '').replace(/^file:\/\/\//i, '/').replace(/^file:\/\//i, '\\\\').replace(/^file:/i, '');
 }
 
 // The file name alone (and any #fragment): Word and Excel look for it next to
@@ -549,7 +564,8 @@ function showTarget(t) {
 function shortTarget(t) {
   const hash = t.indexOf('#');
   const path = hash >= 0 ? t.slice(0, hash) : t;
-  const base = path.split(/[\\/]/).filter(Boolean).pop() ?? '';
+  let base = path.split(/[\\/]/).filter(Boolean).pop() ?? '';
+  if (base.includes(':') && isHfsPath(base)) base = base.split(':').filter(Boolean).pop() ?? '';
   return `${base && !base.includes(':') ? base : '.'}${hash >= 0 ? t.slice(hash) : ''}`;
 }
 
