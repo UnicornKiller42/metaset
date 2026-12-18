@@ -609,12 +609,100 @@ const shortenConnPaths = (k, v) => {
   return CONN_TEXT_ATTRS.has(k) ? shortenMergePaths(v) : v;
 };
 
+// A Word field that links to a file keeps the path in its field code, as
+// text: INCLUDEPICTURE, INCLUDETEXT (INCLUDE), LINK (Paste Link from Excel),
+// HYPERLINK, DDE / DDEAUTO, IMPORT and RD. A complex field's code is the text
+// of the w:instrText runs between its begin and separate (or end) w:fldChar,
+// often split over several runs; a simple field has it in w:fldSimple
+// w:instr. Paths are written with every backslash doubled, in quotes or not.
+const FIELD_PARTS = WORD_TEXT_PARTS;
+const LINK_FIELD = /^(\s*(?:INCLUDEPICTURE|INCLUDETEXT|INCLUDE|LINK|HYPERLINK|DDEAUTO|DDE|IMPORT|RD)(?=\s))(.*)$/is;
+const FIELD_ARG = /"([^"]*)"|(\S+)/g;
+const fieldArgPath = (q, u) => {
+  const v = q ?? u;
+  if (u != null && /^\\[^\\]/.test(u)) return null; // a switch (\d, \* MERGEFORMAT)
+  const p = v.replace(/\\\\/g, '\\');
+  return p && isLocalTarget(p) ? p : null;
+};
+const fieldPaths = (instr) => {
+  const m = LINK_FIELD.exec(instr);
+  return m ? [...m[2].matchAll(FIELD_ARG)].map((a) => fieldArgPath(a[1], a[2])).filter(Boolean) : [];
+};
+const shortenField = (instr) => {
+  const m = LINK_FIELD.exec(instr);
+  if (!m) return instr;
+  return m[1] + m[2].replace(FIELD_ARG, (s, q, u) => {
+    const p = fieldArgPath(q, u);
+    if (!p) return s;
+    const short = shortTarget(p);
+    return q != null ? `"${short}"` : short;
+  });
+};
+const FIELD_RUN_RE = /<(?:[\w.-]+:)?fldChar\b(?:[^<>"']|"[^"]*"|'[^']*')*?fldCharType\s*=\s*["'](begin|separate|end)["'](?:[^<>"']|"[^"]*"|'[^']*')*>|<((?:[\w.-]+:)?)instrText\b((?:[^<>"']|"[^"]*"|'[^']*')*?)(?:\/>|>([^<]*)<\/\2instrText>)/g;
+const fldSimpleRe = () => tagRe('fldSimple'); // tagRe is defined further down
+// The complex fields of a part: [{ code, runs: [{ index, length, prefix, attrs }] }].
+function complexFields(t) {
+  const fields = [];
+  const open = [];
+  for (const m of t.matchAll(FIELD_RUN_RE)) {
+    if (m[1] === 'begin') {
+      const f = { code: '', runs: [], done: false };
+      fields.push(f);
+      open.push(f);
+    } else if (m[1]) {
+      const f = open.at(-1);
+      if (f) f.done = true;
+      if (m[1] === 'end') open.pop();
+    } else {
+      const f = open.at(-1);
+      if (!f || f.done) continue;
+      f.code += unescapeXml(m[4] ?? '');
+      f.runs.push({ index: m.index, length: m[0].length, prefix: m[2], attrs: m[3] });
+    }
+  }
+  return fields;
+}
+// The field codes of a part, as text.
+function fieldCodes(t) {
+  if (!/instrText|fldSimple/.test(t)) return [];
+  const out = complexFields(t).map((f) => f.code);
+  for (const tag of t.match(fldSimpleRe()) ?? []) out.push(relAttrs(tag).instr ?? '');
+  return out;
+}
+// The part with the local paths in its link fields shortened to the file
+// name. A changed complex field gets its whole code in its first w:instrText
+// run; the others stay, empty.
+function shortenFieldCodes(t) {
+  if (!/instrText|fldSimple/.test(t)) return t;
+  const edits = [];
+  for (const f of complexFields(t)) {
+    const now = shortenField(f.code);
+    if (now === f.code || !f.runs.length) continue;
+    f.runs.forEach((r, i) => {
+      const attrs = /\sxml:space\s*=/.test(r.attrs) ? r.attrs : `${r.attrs} xml:space="preserve"`;
+      edits.push({ ...r, text: `<${r.prefix}instrText${attrs}>${i === 0 ? escText(now) : ''}</${r.prefix}instrText>` });
+    });
+  }
+  let out = t;
+  for (const e of edits.sort((a, b) => b.index - a.index)) out = out.slice(0, e.index) + e.text + out.slice(e.index + e.length);
+  return out.replace(fldSimpleRe(), (tag) => editTagAttrs(tag, (k, v) => {
+    if (k !== 'instr') return undefined;
+    const s = shortenField(v);
+    return s === v ? undefined : s;
+  }));
+}
+
 // [{ part, target }] for the local external links in the package's rels
-// parts, the mail merge paths in word/settings.xml and the data sources in
-// xl/connections.xml.
+// parts, the mail merge paths in word/settings.xml, the data sources in
+// xl/connections.xml and the link fields in Word's text parts.
 function localLinks(pkg, warnings) {
   const out = [];
   for (const e of pkg.zip.entries) {
+    if (FIELD_PARTS.test(e.name)) {
+      for (const c of fieldCodes(safeText(pkg, e, warnings))) {
+        for (const target of fieldPaths(c)) out.push({ part: e.name, target });
+      }
+    }
     if (CONN_PARTS.test(e.name)) {
       for (const tag of safeText(pkg, e, warnings).match(connTagRe()) ?? []) {
         for (const [k, v] of Object.entries(relAttrs(tag))) {
@@ -1395,6 +1483,15 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
         const s = shortenMergePaths(v);
         return s === v ? undefined : s;
       }));
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+    // Word link fields (INCLUDEPICTURE, LINK...): only the paths change.
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!FIELD_PARTS.test(e.name) || removed.has(key)) continue;
+      const src = replaced.get(key) ?? e.read();
+      const before = decodeXmlBytes(src);
+      const after = shortenFieldCodes(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
     // Excel data connections in xl/connections.xml: only the paths change.
