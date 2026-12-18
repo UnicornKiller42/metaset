@@ -4,7 +4,8 @@
 // (JPXDecode) the same in XML and UUID boxes. None of it changes the
 // picture, and PDF readers ignore it. A PNG (in Office media parts) keeps
 // text in tEXt, zTXt and iTXt chunks (Author, Software, XMP) and EXIF in eXIf,
-// and a WebP keeps EXIF and XMP in chunks of their own.
+// a WebP keeps EXIF and XMP in chunks of their own, and a GIF keeps XMP,
+// Photoshop and IPTC data in application extensions and text in comments.
 //
 //   jpegMetadata(bytes) -> ['EXIF', 'XMP', ...]  what a JPEG carries ([] if none)
 //   stripJpeg(bytes)    -> Uint8Array | null     without it; null: nothing to
@@ -15,7 +16,9 @@
 //                                                gets a new eXIf chunk and CRC)
 //   webpMetadata(bytes), stripWebp(bytes)        the same for WebP (the VP8X
 //                                                flags and RIFF size follow)
-//   fileMetadata(bytes), stripFile(bytes)        any of the four, by its signature
+//   gifMetadata(bytes), stripGif(bytes)          the same for GIF (whole
+//                                                extension blocks go)
+//   fileMetadata(bytes), stripFile(bytes)        any of the five, by its signature
 //
 // Kept on purpose: JFIF (APP0), ICC colour profiles (APP2), Adobe (APP14,
 // it says how the colours are stored), tables and scans, and the comment a
@@ -425,19 +428,83 @@ export function stripWebp(d) {
   return concat([new Uint8Array([0x52, 0x49, 0x46, 0x46]), le32(body.length + 4), new Uint8Array([0x57, 0x45, 0x42, 0x50]), body]);
 }
 
+// ---------------------------------------------------------------- GIF
+
+// "GIF87a"/"GIF89a", the screen descriptor (7 bytes) and its colour table,
+// then blocks: extensions (0x21, a label, data in sub-blocks that end with an
+// empty one), images (0x2C, a 9-byte descriptor, a colour table, the LZW
+// code size and sub-blocks) and the trailer (0x3B). Photoshop and ExifTool
+// put XMP in an application extension ("XMP DataXMP", the packet followed by
+// a 258-byte ramp so it walks as sub-blocks), ImageMagick its Photoshop and
+// IPTC profiles ("MGK8BIM0000", "MGKIPTC0000"), and GIMP and others write a
+// comment extension (0xFE). Kept: the looping (NETSCAPE2.0, ANIMEXTS1.0) and
+// ICC (ICCRGBG1012) extensions, frame timing, plain text drawn on the
+// picture, and the frames.
+const GIF_APP = { 'XMP DataXMP': 'XMP', MGK8BIM0000: 'Photoshop', MGKIPTC0000: 'IPTC' };
+
+// Blocks: { parts: [[start, end, kind|null]], end } or null when it does not walk.
+function walkGif(d) {
+  if (!(d instanceof Uint8Array) || d.length < 13 || !/^GIF8[79]a$/.test(latin(d, 0, 6))) return null;
+  const table = (packed) => (packed & 0x80 ? 3 << ((packed & 7) + 1) : 0);
+  // Past the sub-blocks that start at p, or -1 when they run off the end.
+  const blocks = (p) => {
+    while (p < d.length && d[p] !== 0) p += 1 + d[p];
+    return p < d.length ? p + 1 : -1;
+  };
+  let p = 13 + table(d[10]);
+  const parts = [[0, p, null]];
+  while (p < d.length) {
+    const b = d[p];
+    if (b === 0x3b) {
+      parts.push([p, p + 1, null]);
+      return { parts, end: p + 1 };
+    }
+    let next;
+    let kind = null;
+    if (b === 0x21 && p + 2 < d.length) {
+      next = blocks(p + 2);
+      if (d[p + 1] === 0xfe) kind = 'comment';
+      else if (d[p + 1] === 0xff && d[p + 2] === 11) kind = GIF_APP[latin(d, p + 3, 11)] ?? null;
+    } else if (b === 0x2c && p + 10 < d.length) {
+      next = blocks(p + 10 + table(d[p + 9]) + 1);
+    } else return null;
+    if (next < 0) return null;
+    parts.push([p, next, kind]);
+    p = next;
+  }
+  return null;
+}
+
+export function gifMetadata(d) {
+  const w = walkGif(d);
+  if (!w) return [];
+  const kinds = new Set(w.parts.map(([, , k]) => k).filter(Boolean));
+  if (trailing(d, w.end)) kinds.add('appended data');
+  return [...kinds];
+}
+
+export function stripGif(d) {
+  const w = walkGif(d);
+  if (!w) return null;
+  if (w.parts.every(([, , k]) => !k) && !trailing(d, w.end)) return null;
+  return concat(w.parts.filter(([, , k]) => !k).map(([a, b]) => d.subarray(a, b)));
+}
+
 // ---------------------------------------------------------------- by signature
 
-// 'jpeg', 'png', 'jpx', 'webp' or null, from the first 12 bytes.
+// 'jpeg', 'png', 'jpx', 'webp', 'gif' or null, from the first 12 bytes.
 export const pictureType = (d) => {
   if (!(d instanceof Uint8Array) || d.length < 8) return null;
   if (d[0] === 0xff && d[1] === 0xd8) return 'jpeg';
   if (PNG_SIG.every((b, i) => d[i] === b)) return 'png';
   if (latin(d, 4, 4) === 'jP  ') return 'jpx';
   if (d.length >= 12 && latin(d, 0, 4) === 'RIFF' && latin(d, 8, 4) === 'WEBP') return 'webp';
+  if (/^GIF8[79]a$/.test(latin(d, 0, 6))) return 'gif';
   return null;
 };
 const BY = {
   jpeg: [jpegMetadata, stripJpeg], png: [pngMetadata, stripPng], jpx: [jpxMetadata, stripJpx], webp: [webpMetadata, stripWebp],
+  gif: [gifMetadata, stripGif],
 };
 export const fileMetadata = (d) => (BY[pictureType(d)]?.[0](d) ?? []);
 export const stripFile = (d) => (BY[pictureType(d)]?.[1](d) ?? null);
