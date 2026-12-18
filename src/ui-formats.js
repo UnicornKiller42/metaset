@@ -128,6 +128,10 @@ const OFFICE_TEXT = {
     const shown = (w.targets ?? []).slice(0, 2).join(', ');
     return `${plural(w.count, 'A link in this document points', '# links in this document point')} to files on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
   },
+  'saved-folder': (w) => {
+    const shown = (w.folders ?? []).slice(0, 2).join(', ');
+    return `The workbook remembers the folder it was last saved in${shown ? `, ${shown},` : ''} which can show a user name and folder names. metaset leaves this out of the new copy.`;
+  },
   'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or a PNG's text, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
 };
 
@@ -182,6 +186,7 @@ const HIDDEN_LABEL = {
   'figure-info': 'details of included figures',
   'embedded-documents': 'metadata of embedded documents',
   'local-file-links': 'links to files on this computer',
+  'saved-folder': 'folder it was saved in',
   'embedded-files': 'attached files',
   javascript: 'scripts',
   thumbnail: 'picture of the first page',

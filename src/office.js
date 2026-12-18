@@ -520,9 +520,10 @@ const filled = (v) => v != null && v !== '';
 const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some((k) => filled(m.app[k])) || Object.keys(m.custom).length > 0;
 
 // Does an embedded package (its readOfficeMetadata result) need rewriting?
-function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail }) {
+function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder }) {
   return hasProps(m) || m.warnings.some((w) => w.type === 'embedded-documents'
     || (w.type === 'image-camera-data' && !keepImageMeta)
+    || (w.type === 'saved-folder' && !keepSavedFolder)
     || (w.type === 'local-file-links' && shorten)
     || (w.type === 'thumbnail' && removeThumbnail));
 }
@@ -601,7 +602,7 @@ function embeddedWarnings(pkg, depth, warnings) {
       continue;
     }
     const w = Object.fromEntries(m.warnings.map((x) => [x.type, x]));
-    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data']) {
+    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data'] || w['saved-folder']) {
       docs.push(e.name);
       names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []));
     }
@@ -683,6 +684,50 @@ function mediaWarnings(pkg) {
   }];
 }
 
+// ---------------------------------------------------------------- the folder a workbook was saved in
+
+// Excel (2013 and later, Windows and Mac) writes the folder it last saved
+// the workbook in to xl/workbook.xml, as <x15ac:absPath url="C:\Users\jdoe\
+// Documents\"/>, usually alone in an mc:AlternateContent. It names the
+// author's account and folders, and Excel does not need it to open the file.
+const WORKBOOK_PARTS = /^xl\/[^/]+\.xml$/i;
+const ATTRS = '(?:[^<>"\']|"[^<"]*"|\'[^<\']*\')*';
+const ABS_PATH = `<(?:[\\w.-]+:)?absPath(?=[\\s/>])${ATTRS}?(?:/>|>[^<]*</(?:[\\w.-]+:)?absPath\\s*>)`;
+const absPathRe = () => new RegExp(ABS_PATH, 'g');
+// An mc:AlternateContent that holds only the absPath, in one mc:Choice.
+const absPathWrapperRe = () => new RegExp(`<((?:[\\w.-]+:)?)AlternateContent(?=[\\s/>])${ATTRS}>\\s*<\\1Choice(?=[\\s/>])${ATTRS}>\\s*${ABS_PATH}\\s*</\\1Choice\\s*>\\s*</\\1AlternateContent\\s*>`, 'g');
+
+function savedFolderWarnings(pkg, warnings) {
+  const parts = [];
+  const folders = [];
+  for (const e of xmlParts(pkg, WORKBOOK_PARTS)) {
+    const t = safeText(pkg, e, warnings);
+    if (!t.includes('absPath')) continue;
+    const found = (t.match(absPathRe()) ?? []).map((tag) => relAttrs(tag).url).filter(filled);
+    if (!found.length) continue;
+    parts.push(e.name);
+    pushAll(folders, found);
+  }
+  if (!parts.length) return [];
+  const list = uniq(folders);
+  return [{
+    type: 'saved-folder',
+    message: `The workbook names the folder it was last saved in (${list.join(', ')}); metaset leaves it out of the new copy.`,
+    parts,
+    names: [],
+    folders: list,
+    count: list.length,
+    dropped: true,
+  }];
+}
+
+// The workbook text without the absPath (and its wrapper), or null if it has none.
+function withoutSavedFolder(text) {
+  if (!text.includes('absPath')) return null;
+  const out = text.replace(absPathWrapperRe(), '').replace(absPathRe(), '');
+  return out === text ? null : out;
+}
+
 // ---------------------------------------------------------------- public: read
 
 /**
@@ -713,6 +758,7 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   const kind = detectKind(pkg);
   pushAll(warnings, findPeople(pkg, kind, depth));
   pushAll(warnings, mediaWarnings(pkg));
+  pushAll(warnings, savedFolderWarnings(pkg, warnings));
   return {
     kind,
     core,
@@ -1012,6 +1058,8 @@ function nextRelId(rels) {
  *   keepImageMeta,        // keep EXIF, XMP, Photoshop data and comments in JPEG media
  *                         // parts and text and EXIF chunks in PNG ones (by default
  *                         // they are taken out, as in PDF images; the picture is the same)
+ *   keepSavedFolder,      // keep Excel's x15ac:absPath, the folder the workbook was last
+ *                         // saved in (by default it is taken out of xl/workbook.xml)
  * }
  * Only the parts these change are rewritten; every other part is copied byte for byte.
  */
@@ -1214,6 +1262,17 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
+  // The folder Excel last saved the workbook in: only that element goes.
+  if (!options.keepSavedFolder) {
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!WORKBOOK_PARTS.test(e.name) || removed.has(key) || replaced.has(key)) continue;
+      const src = e.read();
+      const after = withoutSavedFolder(decodeXmlBytes(src));
+      if (after != null) replaced.set(key, encodeLike(src, after));
+    }
+  }
+
   if (relsChanged) replaced.set('_rels/.rels', toXmlBytes(relsTree));
   if (ctChanged) replaced.set('[content_types].xml', toXmlBytes(ctRoot));
   if (relsChanged && !relsRoot) added.push('_rels/.rels');
@@ -1229,9 +1288,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       try {
         const d = e.read();
         const m = readOfficeMetadata(d, { depth: depth + 1 });
-        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail })) continue;
+        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder })) continue;
         replaced.set(key, writeOfficeMetadata(d, {}, {
-          removeAll: true, keepImageMeta: options.keepImageMeta, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
+          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
         }));
       } catch (err) {
         if (err instanceof ZipLimitError) throw err;
