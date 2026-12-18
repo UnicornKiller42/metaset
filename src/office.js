@@ -520,10 +520,11 @@ const filled = (v) => v != null && v !== '';
 const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some((k) => filled(m.app[k])) || Object.keys(m.custom).length > 0;
 
 // Does an embedded package (its readOfficeMetadata result) need rewriting?
-function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder }) {
+function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy }) {
   return hasProps(m) || m.warnings.some((w) => w.type === 'embedded-documents'
     || (w.type === 'image-camera-data' && !keepImageMeta)
     || (w.type === 'saved-folder' && !keepSavedFolder)
+    || (w.type === 'reserved-by' && !keepReservedBy)
     || (w.type === 'local-file-links' && shorten)
     || (w.type === 'thumbnail' && removeThumbnail));
 }
@@ -758,9 +759,9 @@ function embeddedWarnings(pkg, depth, warnings) {
       continue;
     }
     const w = Object.fromEntries(m.warnings.map((x) => [x.type, x]));
-    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data'] || w['saved-folder']) {
+    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data'] || w['saved-folder'] || w['reserved-by']) {
       docs.push(e.name);
-      names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []));
+      names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []), ...(w['reserved-by']?.names ?? []));
     }
     for (const p of w['embedded-files']?.parts ?? []) others.push(`${e.name} > ${p}`);
     ole += w['embedded-files']?.ole ?? 0;
@@ -884,6 +885,45 @@ function withoutSavedFolder(text) {
   return out === text ? null : out;
 }
 
+// ---------------------------------------------------------------- the name on a workbook's reservation
+
+// "Password to modify" and "Read-only recommended" (Save As > General
+// Options) make Excel write <fileSharing userName="Jane Doe" .../> to
+// xl/workbook.xml: the name of whoever set them, which Excel shows as
+// "reserved by" when the file is opened. The attribute is optional; the
+// password and the recommendation work without it.
+const fileSharingRe = () => tagRe('fileSharing');
+
+function reservedByWarnings(pkg, warnings) {
+  const parts = [];
+  const names = [];
+  for (const e of xmlParts(pkg, WORKBOOK_PARTS)) {
+    const t = safeText(pkg, e, warnings);
+    if (!t.includes('fileSharing')) continue;
+    const found = (t.match(fileSharingRe()) ?? []).map((tag) => relAttrs(tag).userName).filter(filled);
+    if (!found.length) continue;
+    parts.push(e.name);
+    pushAll(names, found);
+  }
+  if (!parts.length) return [];
+  const list = uniq(names);
+  return [{
+    type: 'reserved-by',
+    message: `The workbook names the person who set its password to modify or read-only recommendation (${list.join(', ')}); metaset leaves the name out of the new copy.`,
+    parts,
+    names: list,
+    count: list.length,
+    dropped: true,
+  }];
+}
+
+// The workbook text without the fileSharing userName, or null if it has none.
+function withoutReservedBy(text) {
+  if (!text.includes('fileSharing')) return null;
+  const out = text.replace(fileSharingRe(), (tag) => editTagAttrs(tag, (k) => (k === 'userName' ? null : undefined)));
+  return out === text ? null : out;
+}
+
 // ---------------------------------------------------------------- public: read
 
 /**
@@ -915,6 +955,7 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   pushAll(warnings, findPeople(pkg, kind, depth));
   pushAll(warnings, mediaWarnings(pkg));
   pushAll(warnings, savedFolderWarnings(pkg, warnings));
+  pushAll(warnings, reservedByWarnings(pkg, warnings));
   return {
     kind,
     core,
@@ -1218,6 +1259,8 @@ function nextRelId(rels) {
  *                         // they are taken out, as in PDF images; the picture is the same)
  *   keepSavedFolder,      // keep Excel's x15ac:absPath, the folder the workbook was last
  *                         // saved in (by default it is taken out of xl/workbook.xml)
+ *   keepReservedBy,       // keep Excel's fileSharing userName, the person who set the
+ *                         // password to modify (by default it is taken out of xl/workbook.xml)
  * }
  * Only the parts these change are rewritten; every other part is copied byte for byte.
  */
@@ -1420,14 +1463,23 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
-  // The folder Excel last saved the workbook in: only that element goes.
-  if (!options.keepSavedFolder) {
+  // The folder Excel last saved the workbook in and the name on its
+  // reservation: only that element and that attribute go.
+  if (!options.keepSavedFolder || !options.keepReservedBy) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!WORKBOOK_PARTS.test(e.name) || removed.has(key) || replaced.has(key)) continue;
       const src = e.read();
-      const after = withoutSavedFolder(decodeXmlBytes(src));
-      if (after != null) replaced.set(key, encodeLike(src, after));
+      let text = decodeXmlBytes(src);
+      let changed = false;
+      for (const [keep, fn] of [[options.keepSavedFolder, withoutSavedFolder], [options.keepReservedBy, withoutReservedBy]]) {
+        const after = keep ? null : fn(text);
+        if (after != null) {
+          text = after;
+          changed = true;
+        }
+      }
+      if (changed) replaced.set(key, encodeLike(src, text));
     }
   }
 
@@ -1446,9 +1498,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       try {
         const d = e.read();
         const m = readOfficeMetadata(d, { depth: depth + 1 });
-        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder })) continue;
+        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder, keepReservedBy: !!options.keepReservedBy })) continue;
         replaced.set(key, writeOfficeMetadata(d, {}, {
-          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
+          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, keepReservedBy: options.keepReservedBy, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
         }));
       } catch (err) {
         if (err instanceof ZipLimitError) throw err;

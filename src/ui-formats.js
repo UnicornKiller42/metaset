@@ -132,6 +132,10 @@ const OFFICE_TEXT = {
     const shown = (w.folders ?? []).slice(0, 2).join(', ');
     return `The workbook remembers the folder it was last saved in${shown ? `, ${shown},` : ''} which can show a user name and folder names. metaset leaves this out of the new copy.`;
   },
+  'reserved-by': (w) => {
+    const names = namesOf(w);
+    return `The workbook names the person who set its password to modify or read-only recommendation${names ? `, ${names},` : ''} and Excel shows that name when the file is opened. metaset leaves the name out of the new copy; the password and the recommendation stay.`;
+  },
   'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or a PNG's text, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
 };
 
@@ -187,6 +191,7 @@ const HIDDEN_LABEL = {
   'embedded-documents': 'metadata of embedded documents',
   'local-file-links': 'links to files on this computer',
   'saved-folder': 'folder it was saved in',
+  'reserved-by': 'name on the password to modify',
   'embedded-files': 'attached files',
   javascript: 'scripts',
   thumbnail: 'picture of the first page',
