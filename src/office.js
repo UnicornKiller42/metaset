@@ -589,11 +589,40 @@ const shortenMergePaths = (v) => v.replace(MERGE_PATH, (p) => {
   return t ? shortTarget(t) + p.slice(t.length) : p;
 });
 
+// An Excel data import keeps its source in xl/connections.xml as text, not
+// as a relationship: textPr sourceFile (From Text/CSV), the odcFile and
+// sourceFile of a connection (an .odc data source), webPr url (a web query
+// on a file), and the dbPr / olapPr connection string and command ("...;Data
+// Source=C:\Users\jdoe\Documents\Orders.accdb;..."). The first three are a
+// path as a whole, the last two hold paths among other text. A Power Query
+// connection ("Data Source=$Workbook$") names no file.
+const CONN_PARTS = /^xl\/connections\.xml$/i;
+const connTagRe = () => tagRe('connection|dbPr|olapPr|textPr|webPr'); // tagRe is defined further down
+const CONN_PATH_ATTRS = new Set(['sourceFile', 'odcFile', 'url']);
+const CONN_TEXT_ATTRS = new Set(['connection', 'command']);
+const connPaths = (k, v) => {
+  if (CONN_PATH_ATTRS.has(k)) return v && isLocalTarget(v) ? [v] : [];
+  return CONN_TEXT_ATTRS.has(k) ? mergePaths(v) : [];
+};
+const shortenConnPaths = (k, v) => {
+  if (CONN_PATH_ATTRS.has(k)) return v && isLocalTarget(v) ? shortTarget(v) : v;
+  return CONN_TEXT_ATTRS.has(k) ? shortenMergePaths(v) : v;
+};
+
 // [{ part, target }] for the local external links in the package's rels
-// parts, and the mail merge paths in word/settings.xml.
+// parts, the mail merge paths in word/settings.xml and the data sources in
+// xl/connections.xml.
 function localLinks(pkg, warnings) {
   const out = [];
   for (const e of pkg.zip.entries) {
+    if (CONN_PARTS.test(e.name)) {
+      for (const tag of safeText(pkg, e, warnings).match(connTagRe()) ?? []) {
+        for (const [k, v] of Object.entries(relAttrs(tag))) {
+          for (const target of connPaths(k, v)) out.push({ part: e.name, target });
+        }
+      }
+      continue;
+    }
     if (MERGE_PARTS.test(e.name)) {
       const t = safeText(pkg, e, warnings);
       if (!t.includes('mailMerge')) continue;
@@ -1093,7 +1122,8 @@ function nextRelId(rels) {
  *                         // (EMBED_DEPTH); OLE objects (.bin) are copied as they are.
  *   shortenLocalLinks,    // external links (rels TargetMode="External") to local paths
  *                         // (file:, C:\, \\server, /Users/...) and the paths of a Word
- *                         // mail merge data source in word/settings.xml become the file
+ *                         // mail merge data source in word/settings.xml and of Excel
+ *                         // data connections in xl/connections.xml become the file
  *                         // name alone; default: on with removeAll, off otherwise
  *   keepImageMeta,        // keep EXIF, XMP, Photoshop data and comments in JPEG media
  *                         // parts and text and EXIF chunks in PNG ones (by default
@@ -1363,6 +1393,18 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       const after = before.replace(mergeTagRe(), (tag) => editTagAttrs(tag, (k, v) => {
         if (k !== 'val') return undefined;
         const s = shortenMergePaths(v);
+        return s === v ? undefined : s;
+      }));
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+    // Excel data connections in xl/connections.xml: only the paths change.
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!CONN_PARTS.test(e.name) || removed.has(key)) continue;
+      const src = replaced.get(key) ?? e.read();
+      const before = decodeXmlBytes(src);
+      const after = before.replace(connTagRe(), (tag) => editTagAttrs(tag, (k, v) => {
+        const s = shortenConnPaths(k, v);
         return s === v ? undefined : s;
       }));
       if (after !== before) replaced.set(key, encodeLike(src, after));
