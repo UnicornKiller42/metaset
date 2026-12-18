@@ -3,7 +3,8 @@
 // Photoshop resources and comments in its own segments, and a JPEG 2000
 // (JPXDecode) the same in XML and UUID boxes. None of it changes the
 // picture, and PDF readers ignore it. A PNG (in Office media parts) keeps
-// text in tEXt, zTXt and iTXt chunks (Author, Software, XMP) and EXIF in eXIf.
+// text in tEXt, zTXt and iTXt chunks (Author, Software, XMP) and EXIF in eXIf,
+// and a WebP keeps EXIF and XMP in chunks of their own.
 //
 //   jpegMetadata(bytes) -> ['EXIF', 'XMP', ...]  what a JPEG carries ([] if none)
 //   stripJpeg(bytes)    -> Uint8Array | null     without it; null: nothing to
@@ -12,7 +13,9 @@
 //   pngMetadata(bytes), stripPng(bytes)          the same for PNG (whole chunks
 //                                                go; only a kept Orientation
 //                                                gets a new eXIf chunk and CRC)
-//   fileMetadata(bytes), stripFile(bytes)        any of the three, by its signature
+//   webpMetadata(bytes), stripWebp(bytes)        the same for WebP (the VP8X
+//                                                flags and RIFF size follow)
+//   fileMetadata(bytes), stripFile(bytes)        any of the four, by its signature
 //
 // Kept on purpose: JFIF (APP0), ICC colour profiles (APP2), Adobe (APP14,
 // it says how the colours are stored), tables and scans, and the comment a
@@ -353,18 +356,88 @@ export function stripPng(d) {
   return concat(pieces);
 }
 
+// ---------------------------------------------------------------- WebP
+
+// A RIFF file: "RIFF", the size of what follows (little-endian), "WEBP", then
+// chunks (FourCC, size, data, a pad byte when the size is odd). An extended
+// file starts with a VP8X chunk whose flags say whether EXIF and XMP chunks
+// follow (0x08 and 0x04). Kept: VP8X, ICCP, ALPH, ANIM/ANMF and the image.
+const WEBP_DROP = { EXIF: 'EXIF', 'XMP ': 'XMP' };
+const u32le = (d, o) => (d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)) >>> 0;
+const le32 = (n) => new Uint8Array([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, n >>> 24]);
+
+// Chunks: { parts: [[start, end, type]], end } or null when it does not walk.
+function walkWebp(d) {
+  if (!(d instanceof Uint8Array) || d.length < 20 || latin(d, 0, 4) !== 'RIFF' || latin(d, 8, 4) !== 'WEBP') return null;
+  const end = 8 + u32le(d, 4);
+  if (end > d.length || end % 2) return null;
+  const parts = [];
+  let p = 12;
+  while (p < end) {
+    if (p + 8 > end) return null;
+    const type = latin(d, p, 4);
+    const next = p + 8 + u32le(d, p + 4) + (u32le(d, p + 4) % 2);
+    if (!/^[\x20-\x7e]{4}$/.test(type) || next > end) return null;
+    parts.push([p, next, type]);
+    p = next;
+  }
+  return parts.length ? { parts, end } : null;
+}
+
+// The TIFF block of an EXIF chunk (some writers start it with "Exif\0\0").
+const webpTiff = (d, a, b) => (latin(d, a + 8, 6) === 'Exif\0\0' ? d.subarray(a + 14, b) : d.subarray(a + 8, b));
+const webpKind = (d, [a, b, t]) => (t === 'EXIF' && orientationOnly(webpTiff(d, a, b)) ? null : WEBP_DROP[t] ?? null);
+
+export function webpMetadata(d) {
+  const w = walkWebp(d);
+  if (!w) return [];
+  const kinds = new Set(w.parts.map((x) => webpKind(d, x)).filter(Boolean));
+  if (trailing(d, w.end)) kinds.add('appended data');
+  return [...kinds];
+}
+
+export function stripWebp(d) {
+  const w = walkWebp(d);
+  if (!w) return null;
+  if (w.parts.every((x) => !webpKind(d, x)) && !trailing(d, w.end)) return null;
+  const pieces = [];
+  let exif = false;
+  let xmp = false;
+  for (const x of w.parts) {
+    const [a, b, t] = x;
+    if (!webpKind(d, x)) {
+      pieces.push(d.subarray(a, b));
+      exif ||= t === 'EXIF';
+      xmp ||= t === 'XMP ';
+    } else if (t === 'EXIF') {
+      const v = orientation(webpTiff(d, a, b));
+      if (v) {
+        const tiff = orientationTiff(v);
+        pieces.push(new Uint8Array([0x45, 0x58, 0x49, 0x46]), le32(tiff.length), tiff);
+        exif = true;
+      }
+    }
+  }
+  const body = concat(pieces);
+  // The VP8X flags say only what is still there.
+  const vp8x = w.parts[0][2] === 'VP8X' && w.parts[0][1] - w.parts[0][0] >= 9 ? 8 : -1;
+  if (vp8x >= 0) body[vp8x] = (body[vp8x] & ~0x0c) | (exif ? 0x08 : 0) | (xmp ? 0x04 : 0);
+  return concat([new Uint8Array([0x52, 0x49, 0x46, 0x46]), le32(body.length + 4), new Uint8Array([0x57, 0x45, 0x42, 0x50]), body]);
+}
+
 // ---------------------------------------------------------------- by signature
 
-// 'jpeg', 'png', 'jpx' or null, from the first 8 bytes.
+// 'jpeg', 'png', 'jpx', 'webp' or null, from the first 12 bytes.
 export const pictureType = (d) => {
   if (!(d instanceof Uint8Array) || d.length < 8) return null;
   if (d[0] === 0xff && d[1] === 0xd8) return 'jpeg';
   if (PNG_SIG.every((b, i) => d[i] === b)) return 'png';
   if (latin(d, 4, 4) === 'jP  ') return 'jpx';
+  if (d.length >= 12 && latin(d, 0, 4) === 'RIFF' && latin(d, 8, 4) === 'WEBP') return 'webp';
   return null;
 };
 const BY = {
-  jpeg: [jpegMetadata, stripJpeg], png: [pngMetadata, stripPng], jpx: [jpxMetadata, stripJpx],
+  jpeg: [jpegMetadata, stripJpeg], png: [pngMetadata, stripPng], jpx: [jpxMetadata, stripJpx], webp: [webpMetadata, stripWebp],
 };
 export const fileMetadata = (d) => (BY[pictureType(d)]?.[0](d) ?? []);
 export const stripFile = (d) => (BY[pictureType(d)]?.[1](d) ?? null);

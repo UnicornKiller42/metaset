@@ -646,13 +646,13 @@ function embeddedWarnings(pkg, depth, warnings) {
 
 // ---------------------------------------------------------------- pictures
 
-// Pictures in the document (JPEG, PNG, JPEG 2000 by their bytes, whatever the
+// Pictures in the document (JPEG, PNG, JPEG 2000, WebP by their bytes, whatever the
 // name): word/media, xl/media, ppt/media, theme/media in .thmx, and deeper ones.
 const MEDIA_PARTS = /(?:^|\/)media\/[^/]+$/i;
 
 // Is a media part a picture? Its first bytes say so, without unpacking a
 // video or sound file (which can be larger than the read limits allow).
-const isPicture = (e) => pictureType(e.head(8)) !== null;
+const isPicture = (e) => pictureType(e.head(12)) !== null;
 
 // EXIF, XMP, Photoshop data, comments and PNG text inside media parts.
 function mediaWarnings(pkg) {
