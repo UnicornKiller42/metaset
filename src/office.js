@@ -559,10 +559,33 @@ const relAttrs = (tag) => {
   return out;
 };
 
-// [{ part, target }] for the local external links in the package's rels parts.
+// A Word mail merge keeps its data source in word/settings.xml as text too:
+// <w:connectString> and the ODSO copy <w:udl> ("...;Data Source=C:\Users\
+// jdoe\Documents\list.xlsx;..."), and <w:query> ("SELECT * FROM C:\...\
+// list.docx" for a Word or text list). A path there runs to the next ; ` or
+// quote, or to the end of the value.
+const MERGE_PARTS = /^word\/settings\.xml$/i;
+const mergeTagRe = () => tagRe('connectString|query|udl'); // tagRe is defined further down
+const MERGE_PATH = /(?<![\w.])(?:file:\/*)?(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var)\/)[^;`"'<>|\r\n]*/g;
+const mergePaths = (v) => (v.match(MERGE_PATH) ?? []).map((p) => p.trimEnd()).filter(Boolean);
+const shortenMergePaths = (v) => v.replace(MERGE_PATH, (p) => {
+  const t = p.trimEnd();
+  return t ? shortTarget(t) + p.slice(t.length) : p;
+});
+
+// [{ part, target }] for the local external links in the package's rels
+// parts, and the mail merge paths in word/settings.xml.
 function localLinks(pkg, warnings) {
   const out = [];
   for (const e of pkg.zip.entries) {
+    if (MERGE_PARTS.test(e.name)) {
+      const t = safeText(pkg, e, warnings);
+      if (!t.includes('mailMerge')) continue;
+      for (const tag of t.match(mergeTagRe()) ?? []) {
+        for (const target of mergePaths(relAttrs(tag).val ?? '')) out.push({ part: e.name, target });
+      }
+      continue;
+    }
     if (!RELS_PARTS.test(e.name)) continue;
     for (const tag of safeText(pkg, e, warnings).match(relationshipRe()) ?? []) {
       const a = relAttrs(tag);
@@ -1053,8 +1076,9 @@ function nextRelId(rels) {
  *                         // save sets (so no old name survives). Two levels deep
  *                         // (EMBED_DEPTH); OLE objects (.bin) are copied as they are.
  *   shortenLocalLinks,    // external links (rels TargetMode="External") to local paths
- *                         // (file:, C:\, \\server, /Users/...) become the file name
- *                         // alone; default: on with removeAll, off otherwise
+ *                         // (file:, C:\, \\server, /Users/...) and the paths of a Word
+ *                         // mail merge data source in word/settings.xml become the file
+ *                         // name alone; default: on with removeAll, off otherwise
  *   keepImageMeta,        // keep EXIF, XMP, Photoshop data and comments in JPEG media
  *                         // parts and text and EXIF chunks in PNG ones (by default
  *                         // they are taken out, as in PDF images; the picture is the same)
@@ -1311,6 +1335,20 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
         if (a.TargetMode !== 'External' || !a.Target || !isLocalTarget(a.Target)) return tag;
         return editTagAttrs(tag, (k, v) => (k === 'Target' ? shortTarget(v) : undefined));
       });
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+    // The mail merge data source in word/settings.xml: only the paths change.
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!MERGE_PARTS.test(e.name) || removed.has(key)) continue;
+      const src = replaced.get(key) ?? e.read();
+      const before = decodeXmlBytes(src);
+      if (!before.includes('mailMerge')) continue;
+      const after = before.replace(mergeTagRe(), (tag) => editTagAttrs(tag, (k, v) => {
+        if (k !== 'val') return undefined;
+        const s = shortenMergePaths(v);
+        return s === v ? undefined : s;
+      }));
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
   }
