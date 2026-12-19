@@ -58,7 +58,7 @@ import { readMetadata, writeMetadata } from './src/pdf.js';
 
 const meta = readMetadata(bytes);
 // { info: { Title, Author, CreationDate: '2024-02-03T10:11:12+01:00', ... },
-//   raw, xmp, xmpFields, encrypted, signed, pdfVersion, pageCount, revisions,
+//   raw, xmp, xmpFields, xmpOnly, encrypted, signed, pdfVersion, pageCount, revisions,
 //   older: [{ key, raw, value, revision }] }  // values only earlier revisions hold
 
 const out = writeMetadata(bytes, {
@@ -67,7 +67,7 @@ const out = writeMetadata(bytes, {
 const bare = writeMetadata(bytes, { removeAll: true });
 ```
 
-When you pass a string, the key is set. When you pass `null` or `''`, the key is removed. Keys you leave out stay as they are. Dates can be a `Date`, an ISO 8601 string or a PDF date string.
+When you pass a string, the key is set. When you pass `null` or `''`, the key is removed. Keys you leave out stay as they are. A title, author, app or date that only the XMP packet holds (a PDF 2.0 file may have no Info dictionary at all) is read as the file's value, its key listed in `xmpOnly`, and a save keeps it in both Info and XMP unless you change it. Dates can be a `Date`, an ISO 8601 string or a PDF date string.
 
 Every save writes the whole file again; nothing is appended as an incremental update. The new file has one cross-reference table and only the objects the document still uses. Earlier revisions, the old Info dictionary and the old XMP packet are left out, and so are XMP packets on pages and images and app private data (`/PieceInfo`, `/LastModified`). Inside JPEG images the EXIF, XMP and Photoshop segments, comments and appended pictures are taken out (JFIF, ICC colour profiles and the Adobe segment stay, so the picture is the same), and so are the XML and UUID boxes of JPEG 2000 images and the file links of placed images and forms (`/OPI`, `/Ref`, `/ID`). The Info and file name that pdfTeX and LuaTeX copy from an included PDF figure (`/PTEX.InfoDict`, `/PTEX.FileName`) are left out too. Objects stored inside object streams are written out as plain objects. A new XMP packet is built to match the Info dictionary, and the document gets a new `/ID`.
 

@@ -1,7 +1,10 @@
 // metaset PDF core: read a PDF's metadata, and write a fresh copy of the
 // file with new metadata.
 //
-//   readMetadata(bytes)            -> { info, raw, xmp, xmpFields, encrypted, signed, pdfVersion, pageCount, revisions, older, warnings }
+//   readMetadata(bytes)            -> { info, raw, xmp, xmpFields, xmpOnly, encrypted, signed, pdfVersion, pageCount, revisions, older, warnings }
+//
+// info holds the Info dictionary's values, and the standard ones only the
+// XMP packet holds (their keys in xmpOnly); a save keeps those in both.
 //
 // warnings: [{ type, message, names, count }] for what else in the file can
 // name people (comment authors, attachments...), see pdf-warnings.js.
@@ -102,6 +105,30 @@ function readXmpText(doc) {
   }
 }
 
+// Where the XMP packet keeps each standard Info value. A file can hold a value
+// in XMP alone: PDF 2.0 deprecates the Info dictionary, and some tools update
+// only one of the two.
+const XMP_FOR_INFO = {
+  Title: 'dc:title', Author: 'dc:creator', Subject: 'dc:description', Keywords: 'pdf:Keywords',
+  Creator: 'xmp:CreatorTool', Producer: 'pdf:Producer', CreationDate: 'xmp:CreateDate', ModDate: 'xmp:ModifyDate',
+};
+
+// The standard values only the XMP fields hold (has(key): Info has it), as
+// { key: text }; several dc:creator names are joined with "; ", as Acrobat
+// shows them. Dates stay as XMP writes them (ISO 8601); unreadable ones are left out.
+function xmpOnlyValues(fields, has) {
+  const out = {};
+  for (const [key, q] of Object.entries(XMP_FOR_INFO)) {
+    if (has(key)) continue;
+    let v = fields[q];
+    if (Array.isArray(v)) v = v.map((x) => x.trim()).filter(Boolean).join('; ');
+    if (typeof v !== 'string' || !v.trim()) continue;
+    if (DATE_KEYS.has(key) && !toDateParts(v.trim())) continue;
+    out[key] = DATE_KEYS.has(key) ? v.trim() : v;
+  }
+  return out;
+}
+
 function pdfVersionOf(doc) {
   let v = doc.headerVersion;
   const cat = doc.catalog;
@@ -170,6 +197,13 @@ function readFromDocument(doc) {
     }
   }
   const xmp = encrypted ? null : readXmpText(doc);
+  const xmpFields = xmp ? parseXmp(xmp) : {};
+  // Values only XMP holds are the file's values too: readers show them.
+  const xmpOnly = Object.entries(xmpOnlyValues(xmpFields, (key) => key in raw));
+  for (const [key, v] of xmpOnly) {
+    raw[key] = v;
+    info[key] = DATE_KEYS.has(key) ? partsToIso(toDateParts(v)) : v;
+  }
   let signed = false;
   let pageCount = null;
   let warnings = [];
@@ -192,7 +226,8 @@ function readFromDocument(doc) {
     info,
     raw,
     xmp,
-    xmpFields: xmp ? parseXmp(xmp) : {},
+    xmpFields,
+    xmpOnly: xmpOnly.map(([key]) => key),
     encrypted,
     signed,
     pdfVersion: pdfVersionOf(doc),
@@ -491,6 +526,9 @@ export function writeMetadata(bytes, changes = {}) {
       if (v instanceof PDFString || v instanceof PDFName || typeof v === 'number' || typeof v === 'boolean') info.set(key, v);
     }
   }
+  // A value only the old XMP held is kept unless changed, as readMetadata shows it.
+  const oldXmp = removeAll ? {} : parseXmp(readXmpText(doc));
+  for (const [key, v] of Object.entries(xmpOnlyValues(oldXmp, (k) => info.has(k)))) info.set(key, encodeInfoValue(key, v, dateStyle));
   for (const [key, v] of Object.entries(set)) {
     if (v === undefined) continue;
     if (v === null || v === '') info.delete(key);
@@ -513,7 +551,6 @@ export function writeMetadata(bytes, changes = {}) {
   }
 
   // ---- the new XMP packet, from the new Info
-  const oldXmp = removeAll ? {} : parseXmp(readXmpText(doc));
   const text = (key) => (info.has(key) ? infoValueText(doc, info.get(key)) : undefined);
   const iso = (key) => {
     const p = info.has(key) ? parsePdfDate(text(key)) : null;
