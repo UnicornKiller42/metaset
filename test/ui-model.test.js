@@ -292,7 +292,7 @@ describe('old values to look for after saving', () => {
   });
 
   test('values kept on purpose, or part of a new value, are not searched', () => {
-    const items = m.oldValuesToCheck(fields, { Author: 'Erik', CreationDate: '2024-02-03T10:11:12Z' }, { Author: 'Erik Eicke', CreationDate: '2024-02-03T10:11:12Z' });
+    const items = m.oldValuesToCheck(fields, { Author: 'Jane', CreationDate: '2024-02-03T10:11:12Z' }, { Author: 'Jane Doe', CreationDate: '2024-02-03T10:11:12Z' });
     assert.deepEqual(items, []);
   });
 
