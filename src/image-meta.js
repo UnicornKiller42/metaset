@@ -20,8 +20,9 @@
 //                                                extension blocks go)
 //   fileMetadata(bytes), stripFile(bytes)        any of the five, by its signature
 //
-// Kept on purpose: JFIF (APP0), ICC colour profiles (APP2), Adobe (APP14,
-// it says how the colours are stored), tables and scans, and the comment a
+// Kept on purpose: JFIF (APP0, but not a JFXX thumbnail), ICC colour
+// profiles (APP2), SPIFF (APP8), JPEG XT (APP11), Adobe (APP14, it says how
+// the colours are stored), tables and scans, and the comment a
 // JPEG 2000 codestream may hold (it names the encoder, not a person). A
 // photo turned by its EXIF Orientation keeps that one tag, in an EXIF block
 // that holds nothing else, so apps that honour it show the picture the same
@@ -90,7 +91,14 @@ function jpegKind(d, marker, at, len) {
     if (head.startsWith('http://ns.adobe.com/xap/') || head.startsWith('http://ns.adobe.com/xmp/')) return 'XMP';
     return 'APP1';
   }
+  if (marker === 0xe0 && head.startsWith('JFXX\0')) return 'thumbnail'; // a JFIF extension: a small copy, maybe from before a crop
   if (marker === 0xe2 && head.startsWith('MPF\0')) return 'MPF'; // offsets of pictures appended after the first
+  if (marker === 0xe2 && head.startsWith('FPXR\0')) return 'FlashPix'; // Kodak, Casio, Samsung: camera data and a preview
+  // APP3 to APP10 and APP15: camera makers' and apps' own data, such as
+  // Kodak "Meta", Ricoh "RMETA", GoPro (model, firmware and serial number),
+  // Pentax and Qualcomm camera settings. A SPIFF header (APP8) is a file
+  // header like JFIF and stays.
+  if ((marker >= 0xe3 && marker <= 0xea && !(marker === 0xe8 && head.startsWith('SPIFF\0'))) || marker === 0xef) return `APP${marker - 0xe0}`;
   if (marker === 0xec) return 'APP12'; // "Ducky" (Save for Web: quality and copyright) or old camera info
   if (marker === 0xed) return 'Photoshop';
   if (marker === 0xfe) return 'comment';
