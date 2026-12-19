@@ -158,16 +158,52 @@ function olderInfo(doc, current) {
   // (the file's header, %%EOF before an update), or at the start of the file.
   // The same text inside a string or a stream's data is not an object.
   const NEAR = 64;
+  // What comes before is read backwards, at most BACK bytes: any run of white
+  // space (blank lines, NUL padding) and comments, which may stand after
+  // endobj on its line or be indented. endobj may follow a delimiter
+  // (`>>endobj`); endstream may follow the data with no EOL before it.
+  const BACK = 1 << 16;
+  const LINE = 1024;
+  const src = doc.src;
+  const ws = (c) => c === 0 || c === 9 || c === 10 || c === 12 || c === 13 || c === 32;
+  const eol = (c) => c === 10 || c === 13;
+  const starts = new Map(); // offset -> boolean
+  // The file's header, which may follow up to 1 KB of other bytes, as the
+  // reader finds it.
+  const head = src.slice(0, 1024).search(/%PDF-\d+\.\d+/);
   const canStartAt = (at) => {
-    const from = Math.max(0, at - 256);
-    const all = doc.src.slice(from, at);
-    const before = all.replace(/[\0\t\n\f\r ]+$/, '');
-    if (before === '') return from === 0;
-    if (/(?:^|[\0\t\n\f\r ])end(?:obj|stream)$/.test(before)) return true;
-    // A comment runs to the end of its line: the header must start a new one.
-    const line = before.slice(Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\r')) + 1);
-    return line.startsWith('%') && /[\r\n]/.test(all.slice(before.length));
+    if (starts.has(at)) return starts.get(at);
+    const lo = Math.max(0, at - BACK);
+    let ok = false;
+    let pos = at;
+    let newLine = false; // an EOL lies between pos and the header
+    for (;;) {
+      while (pos > lo && ws(src.charCodeAt(pos - 1))) if (eol(src.charCodeAt(--pos))) newLine = true;
+      if (pos === 0) { ok = true; break; }
+      if (pos === lo) break;
+      if (/(?:^|[\0\t\n\f\r )>\]}])endobj$|endstream$/.test(src.slice(Math.max(0, pos - 10), pos))) { ok = true; break; }
+      // A comment runs to the end of its line: the header must start a new one.
+      // A line longer than LINE is not looked through for one.
+      const top = Math.max(lo, pos - LINE);
+      let ls = pos;
+      while (ls > top && !eol(src.charCodeAt(ls - 1))) ls--;
+      if (ls === top && ls > 0 && !eol(src.charCodeAt(ls - 1))) break;
+      const line = src.slice(ls, pos);
+      const c = line.indexOf('%');
+      if (c < 0 || !newLine) break;
+      pos = ls + c;
+      newLine = false;
+      // The file's header and %%EOF end what came before as endobj does:
+      // the first object of the file or of an update follows them.
+      if (pos === head || src.startsWith('%%EOF', pos)) { ok = true; break; }
+    }
+    starts.set(at, ok);
+    return ok;
   };
+  // Any `n g obj` header; the number is compared after. One pattern for
+  // all: a new one built for each number was compiled on its first use,
+  // about 150 us each, which made thousands of such offsets take seconds.
+  const HEADER = /(?<![0-9])(\d+)[\0\t\n\f\r ]+\d{1,5}[\0\t\n\f\r ]+obj(?![A-Za-z])/g;
   const nearby = new Map(); // `${offset} ${num}` -> { num, value } | null
   const objectAt = (offset, num) => {
     const o = parsedAt(offset);
@@ -176,9 +212,9 @@ function olderInfo(doc, current) {
     if (!nearby.has(key)) {
       const from = Math.max(0, offset - NEAR);
       const text = doc.src.slice(from, offset + NEAR + 32);
-      const re = new RegExp(`(?<![0-9])0*${num}[\\0\\t\\n\\f\\r ]+\\d{1,5}[\\0\\t\\n\\f\\r ]+obj(?![A-Za-z])`, 'g');
       let best = null;
-      for (const m of text.matchAll(re)) {
+      for (const m of text.matchAll(HEADER)) {
+        if (+m[1] !== num) continue;
         const at = from + m.index;
         if (Math.abs(at - offset) <= NEAR && canStartAt(at) && (best == null || Math.abs(at - offset) < Math.abs(best - offset))) best = at;
       }
