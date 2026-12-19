@@ -14,7 +14,7 @@
 // holding only the objects reachable from the new trailer, so earlier
 // revisions, the old Info dictionary and the old XMP packet are not in it.
 
-import { PDFDocument, PDFError, isLimitError } from './document.js';
+import { PDFDocument, PDFError, PDFLimitError, isLimitError } from './document.js';
 import {
   PDFDict, PDFName, PDFRef, PDFStream, PDFString, binaryToBytes, isName, nameToString, numberToString, serialize,
 } from './objects.js';
@@ -60,6 +60,15 @@ function infoValueText(doc, v) {
   return null;
 }
 
+// Earlier object streams olderInfo reads at most, and the most they may
+// unpack to in all.
+const OLDER_OBJSTMS = 32;
+const OLDER_OBJSTM_BYTES = 32 * 1024 * 1024;
+// The most earlier revisions' XMP packets may unpack to in all.
+const OLDER_XMP_BYTES = 32 * 1024 * 1024;
+// The most values olderInfo reads from earlier Info dictionaries in all.
+const OLDER_INFO_VALUES = 100000;
+
 // Info values that only an earlier revision still holds: an incremental
 // update replaced them, but the old bytes are still in the file and any
 // PDF tool can read them. The earlier revisions' XMP packets count too: a
@@ -97,40 +106,203 @@ function olderInfo(doc, current) {
     out.push({ key, raw: text, value, revision });
   };
   // The xref entry revision i used for object num: the newest at or before it.
-  const entryAsOf = (i, num) => sections.slice(i).map((s) => s.entries.get(num)).find(Boolean) ?? null;
+  // The sections that list each object, newest first, are indexed once: a
+  // look through every section for every object took minutes on a file with
+  // a thousand updates.
+  let listedIn = null; // num -> [section index], ascending
+  const entryAsOf = (i, num) => {
+    if (!listedIn) {
+      listedIn = new Map();
+      sections.forEach((s, k) => {
+        for (const n of s.entries.keys()) {
+          if (!listedIn.has(n)) listedIn.set(n, []);
+          listedIn.get(n).push(k);
+        }
+      });
+    }
+    const ks = listedIn.get(num);
+    if (!ks) return null;
+    let lo = 0;
+    let hi = ks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (ks[mid] < i) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < ks.length ? sections[ks[lo]].entries.get(num) : null;
+  };
+  // Two entries for the same bytes: the same entry, or the same offset (a
+  // writer that lists every object again in each update).
+  const sameEntry = (a, b) => a === b || (a?.type === 'n' && b?.type === 'n' && a.offset === b.offset);
+  // Objects read at an offset, by offset: each is read once, however many
+  // revisions share it (an Info dictionary no update touched).
+  const atOffset = new Map(); // offset -> { num, value } | null
+  const parsedAt = (offset) => {
+    if (!atOffset.has(offset)) {
+      let o = null;
+      try {
+        o = doc.parseIndirectAt(offset);
+      } catch (err) {
+        if (isLimitError(err)) throw err; // otherwise broken: not read again
+      }
+      atOffset.set(offset, o ? { num: o.num, value: o.value } : null);
+    }
+    return atOffset.get(offset);
+  };
+  // Object num at offset: { num, value } or null. An offset a few bytes off
+  // (into the number, or onto the end of the object before) is common, and
+  // readers fix it up: the nearest `num g obj` within NEAR bytes counts. An
+  // offset where some other object starts, further off, holds nothing for it.
+  // Only a header where one can stand counts: after the end of the object
+  // before (endobj, or endstream when that is missing), after a comment line
+  // (the file's header, %%EOF before an update), or at the start of the file.
+  // The same text inside a string or a stream's data is not an object.
+  const NEAR = 64;
+  const canStartAt = (at) => {
+    const from = Math.max(0, at - 256);
+    const all = doc.src.slice(from, at);
+    const before = all.replace(/[\0\t\n\f\r ]+$/, '');
+    if (before === '') return from === 0;
+    if (/(?:^|[\0\t\n\f\r ])end(?:obj|stream)$/.test(before)) return true;
+    // A comment runs to the end of its line: the header must start a new one.
+    const line = before.slice(Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\r')) + 1);
+    return line.startsWith('%') && /[\r\n]/.test(all.slice(before.length));
+  };
+  const nearby = new Map(); // `${offset} ${num}` -> { num, value } | null
+  const objectAt = (offset, num) => {
+    const o = parsedAt(offset);
+    if (o?.num === num) return o;
+    const key = `${offset} ${num}`;
+    if (!nearby.has(key)) {
+      const from = Math.max(0, offset - NEAR);
+      const text = doc.src.slice(from, offset + NEAR + 32);
+      const re = new RegExp(`(?<![0-9])0*${num}[\\0\\t\\n\\f\\r ]+\\d{1,5}[\\0\\t\\n\\f\\r ]+obj(?![A-Za-z])`, 'g');
+      let best = null;
+      for (const m of text.matchAll(re)) {
+        const at = from + m.index;
+        if (Math.abs(at - offset) <= NEAR && canStartAt(at) && (best == null || Math.abs(at - offset) < Math.abs(best - offset))) best = at;
+      }
+      const p = best == null ? null : parsedAt(best);
+      nearby.set(key, p?.num === num ? p : null);
+    }
+    return nearby.get(key);
+  };
+  // An object stream's objects by number, the first of each, built once: a
+  // member whose entry gives the wrong index is otherwise looked for through
+  // the whole stream, for each of thousands of values.
+  const byNum = new WeakMap(); // objs -> Map(num -> { num, value })
+  const memberOf = (objs, idx, num) => {
+    if (objs[idx]?.num === num) return objs[idx];
+    if (!byNum.has(objs)) {
+      const m = new Map();
+      for (const x of objs) if (!m.has(x.num)) m.set(x.num, x);
+      byNum.set(objs, m);
+    }
+    return byNum.get(objs).get(num) ?? null;
+  };
   // Object ref as revision i saw it: the newest entry at or before it.
   const asOf = (i, ref) => {
     if (!(ref instanceof PDFRef)) return null;
     const entry = entryAsOf(i, ref.num);
-    if (!entry || (entry.type !== 'n' && entry !== doc.xref.get(ref.num))) return null;
+    if (!entry || entry.type === 'f') return null;
     try {
-      // In an object stream: only when no later revision replaced it.
-      if (entry.type !== 'n') return doc.getObject(ref.num, ref.gen);
-      return doc.parseIndirectAt(entry.offset)?.value ?? null;
+      if (entry.type === 'n') return objectAt(entry.offset, ref.num)?.value ?? null;
+      // In an object stream: that stream as revision i saw it.
+      return memberOf(objectStreamAsOf(i, entry.stm), entry.idx, ref.num)?.value ?? null;
     } catch (err) {
       if (isLimitError(err)) throw err;
       return null;
     }
   };
+  // A value as revision i saw it: references followed through the objects
+  // that revision held, not the current ones. A string an update replaced on
+  // its own, under the same Info dictionary, is an older value too.
+  const valueAsOf = (i, v) => {
+    for (let depth = 0; v instanceof PDFRef && depth < 32; depth++) v = asOf(i, v);
+    return v instanceof PDFRef ? null : v;
+  };
+  // Object stream num as revision i saw it: [{ num, value }]. One the reader
+  // has already unpacked for the current objects is taken from it. Any other
+  // (replaced by a later revision, or no longer used by any current object)
+  // is read from its bytes here, at most OLDER_OBJSTMS of them and
+  // OLDER_OBJSTM_BYTES unpacked in all. One past either limit, or broken,
+  // holds nothing.
+  const olderStms = new Map(); // offset -> objects
+  let stmBytesLeft = OLDER_OBJSTM_BYTES;
+  const objectStreamAsOf = (i, num) => {
+    const entry = entryAsOf(i, num);
+    if (!entry || entry.type !== 'n') return [];
+    // The same entry, or one at the same offset (a writer that lists every
+    // object again in each update): the stream the reader already unpacked.
+    if (sameEntry(entry, doc.xref.get(num)) && doc.objStms.has(num)) return doc.objectStream(num);
+    if (olderStms.has(entry.offset)) return olderStms.get(entry.offset);
+    let objs = [];
+    if (olderStms.size < OLDER_OBJSTMS && stmBytesLeft > 0) {
+      // What it unpacked counts even when a later filter failed.
+      const tally = { bytes: 0 };
+      try {
+        const stm = objectAt(entry.offset, num);
+        if (stm?.num === num && stm.value instanceof PDFStream && isName(stm.value.dict.get('Type'), 'ObjStm')) {
+          const data = doc.decodeStream(stm.value, { max: Math.min(stmBytesLeft, doc.maxInflate), tally });
+          stmBytesLeft -= Math.max(1, tally.bytes);
+          tally.bytes = 0;
+          objs = doc.objectsIn(stm.value.dict, data);
+        }
+      } catch (err) {
+        // Past the allowance: no older object stream is read after this one.
+        if (err instanceof PDFLimitError) stmBytesLeft = 0;
+        else if (isLimitError(err)) throw err;
+        else stmBytesLeft -= tally.bytes;
+      }
+    }
+    olderStms.set(entry.offset, objs);
+    return objs;
+  };
   const currentCatalog = doc.catalog;
   const currentMetaRef = currentCatalog instanceof PDFDict ? currentCatalog.get('Metadata') : null;
+  // Earlier XMP packets share one allowance, as earlier object streams do:
+  // OLDER_XMP_BYTES unpacked in all. A packet past it, and any after, is skipped.
+  let xmpBytesLeft = OLDER_XMP_BYTES;
+  // Packets already read: one that several earlier revisions share is read,
+  // and counted against the allowance, once.
+  const packetsRead = new Set();
+  // Info dictionaries already read whose values are all direct: one that
+  // several revisions share says the same in each, and is read once.
+  const directDictsRead = new Set();
+  let infoValuesLeft = OLDER_INFO_VALUES;
   for (let i = 1; i < sections.length; i++) {
     const trailer = (k) => sections[i].trailer.get(k) ?? sections[0].trailer.get(k);
-    const dict = asOf(i, trailer('Info'));
-    if (dict instanceof PDFDict) {
-      for (const key of dict.keys()) add(key, infoValueText(doc, dict.get(key)), i);
+    const dict = valueAsOf(i, trailer('Info'));
+    if (dict instanceof PDFDict && !directDictsRead.has(dict)) {
+      let direct = true;
+      for (const key of dict.keys()) {
+        if (infoValuesLeft-- <= 0) break;
+        const v = dict.get(key);
+        if (v instanceof PDFRef) direct = false;
+        add(key, infoValueText(doc, valueAsOf(i, v)), i);
+      }
+      if (direct) directDictsRead.add(dict);
     }
-    const catalog = asOf(i, trailer('Root'));
+    const catalog = valueAsOf(i, trailer('Root'));
     const metaRef = catalog instanceof PDFDict ? catalog.get('Metadata') : null;
     // The packet the current catalog points at, unchanged since: not an older one.
-    if (metaRef instanceof PDFRef && metaRef.num === currentMetaRef?.num && entryAsOf(i, metaRef.num) === entryAsOf(0, metaRef.num)) continue;
-    const meta = catalog instanceof PDFDict ? asOf(i, metaRef) : null;
-    if (!(meta instanceof PDFStream)) continue;
+    if (metaRef instanceof PDFRef && metaRef.num === currentMetaRef?.num && sameEntry(entryAsOf(i, metaRef.num), entryAsOf(0, metaRef.num))) continue;
+    const meta = catalog instanceof PDFDict ? valueAsOf(i, metaRef) : null;
+    if (!(meta instanceof PDFStream) || xmpBytesLeft <= 0 || packetsRead.has(meta)) continue;
+    packetsRead.add(meta);
     let fields;
+    // What it unpacked counts even when a later filter failed.
+    const tally = { bytes: 0 };
     try {
-      fields = parseXmp(decodeXmpBytes(doc.decodeStream(meta)));
+      const data = doc.decodeStream(meta, { max: Math.min(xmpBytesLeft, doc.maxInflate), tally });
+      xmpBytesLeft -= Math.max(1, tally.bytes);
+      tally.bytes = 0;
+      fields = parseXmp(decodeXmpBytes(data));
     } catch (err) {
-      if (isLimitError(err)) throw err;
+      // Past the allowance: no older packet is read after this one.
+      if (err instanceof PDFLimitError) xmpBytesLeft = 0;
+      else if (isLimitError(err)) throw err;
+      else xmpBytesLeft -= tally.bytes;
       continue;
     }
     for (const [key, q] of Object.entries(XMP_FOR_INFO)) {

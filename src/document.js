@@ -441,11 +441,18 @@ export class PDFDocument {
     this.objStms.set(num, []); // guards against a stream that contains itself
     const stm = this.getObject(num);
     if (!(stm instanceof PDFStream) || !isName(stm.dict.get('Type'), 'ObjStm')) throw new PDFError(`object ${num} is not an object stream`);
-    const data = this.decodeStream(stm);
+    const objs = this.objectsIn(stm.dict, this.decodeStream(stm));
+    this.objStms.set(num, objs);
+    return objs;
+  }
+
+  // Objects in an object stream's unpacked data, given its dictionary:
+  // [{ num, value }].
+  objectsIn(dict, data) {
     // Unpacked bytes are new bytes to read: they get their share of the work limit.
     this.meter.left += WORK_PASSES * data.length;
-    const n = stm.dict.get('N');
-    const first = stm.dict.get('First');
+    const n = dict.get('N');
+    const first = dict.get('First');
     if (typeof n !== 'number' || typeof first !== 'number') throw new PDFError('bad object stream');
     const lx = new Lexer(data, 0, this.meter);
     const heads = [];
@@ -455,7 +462,7 @@ export class PDFDocument {
       if (a.t !== 'num' || b.t !== 'num') break;
       heads.push([a.v, b.v]);
     }
-    const objs = heads.map(([onum, off]) => {
+    return heads.map(([onum, off]) => {
       const vl = new Lexer(data, first + off, this.meter);
       let value;
       try {
@@ -466,8 +473,6 @@ export class PDFDocument {
       }
       return { num: onum, value };
     });
-    this.objStms.set(num, objs);
-    return objs;
   }
 
   resolve(v, depth = 0) {
@@ -477,27 +482,40 @@ export class PDFDocument {
 
   // Decoded data of a stream: FlateDecode (with PNG predictors),
   // ASCIIHexDecode, ASCII85Decode or none. Throws for anything else.
-  decodeStream(stream) {
+  // options.max: the most it may unpack to (the reader's limit by default).
+  // options.tally: { bytes }, for a caller with an allowance across streams:
+  // every filter's output is added to bytes as it is made, even when a later
+  // filter fails, and all of them together may come to max at most.
+  decodeStream(stream, { max = this.maxInflate, tally = null } = {}) {
     const d = stream.dict;
     let filters = this.resolve(d.get('Filter'));
     let parms = this.resolve(d.get('DecodeParms') ?? d.get('DP'));
-    if (!filters) return stream.data;
+    // No filter, or an empty list of them: the bytes as stored, which count
+    // all the same.
+    if (!filters || (Array.isArray(filters) && !filters.length)) {
+      if (tally) tally.bytes += stream.data.length;
+      return stream.data;
+    }
     if (!Array.isArray(filters)) {
       filters = [filters];
       parms = [parms];
     } else if (!Array.isArray(parms)) parms = filters.map(() => parms);
     let data = stream.data;
-    const tooBig = () => new PDFLimitError(`A compressed stream in this PDF unpacks to more than ${sizeText(this.maxInflate)}, more than metaset will hold in memory.`);
+    const tooBig = () => new PDFLimitError(`A compressed stream in this PDF unpacks to more than ${sizeText(max)}, more than metaset will hold in memory.`);
     filters.forEach((f, i) => {
       f = this.resolve(f);
       const name = f instanceof PDFName ? f.name : '';
+      const room = tally ? max - tally.bytes : max;
+      if (room <= 0) throw tooBig();
       if (name === 'FlateDecode' || name === 'Fl') {
         try {
-          data = inflate(data, { max: this.maxInflate });
+          data = inflate(data, { max: room });
         } catch (err) {
           if (err instanceof InflateLimitError) throw tooBig();
           throw err;
         }
+        // Counted before the predictor, which can still fail.
+        if (tally && (tally.bytes += data.length) > max) throw tooBig();
         const p = this.resolve(parms[i]);
         if (p instanceof PDFDict) {
           const pred = p.get('Predictor') ?? 1;
@@ -507,13 +525,14 @@ export class PDFDocument {
       } else if (name === 'ASCIIHexDecode' || name === 'AHx') data = asciiHex(data);
       else if (name === 'ASCII85Decode' || name === 'A85') {
         try {
-          data = ascii85(data, this.maxInflate);
+          data = ascii85(data, room);
         } catch (err) {
           if (err instanceof InflateLimitError) throw tooBig();
           throw err;
         }
       }
       else throw new PDFError(`filter ${name || '?'} not supported`);
+      if (tally && name !== 'FlateDecode' && name !== 'Fl' && (tally.bytes += data.length) > max) throw tooBig();
     });
     return data;
   }

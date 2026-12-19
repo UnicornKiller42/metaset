@@ -1259,7 +1259,7 @@ function retitleParts(root, oldTitle, newTitle) {
 }
 
 // The TitlesOfParts entries that Word's "Title" heading pair counts, as
-// { items, start, count }, or null. HeadingPairs is a vector of (name,
+// { items, start, count, n }, or null; n is the count the pair gives. HeadingPairs is a vector of (name,
 // count) pairs, and each count says how many TitlesOfParts entries belong to
 // that name, in order. Word names the Title pair in the app's language
 // ("Titel" in German Word), so the pair is found by its name in any of those
@@ -1268,7 +1268,7 @@ function retitleParts(root, oldTitle, newTitle) {
 // as many as the document has).
 const PART_STRINGS = ['lpstr', 'lpwstr', 'bstr'];
 const PART_COUNTS = ['i4', 'i2', 'i1', 'i8', 'int', 'ui4', 'ui2', 'ui1', 'ui8', 'uint'];
-const TITLE_NAMES = /^(title|titel|titre|título|titolo|tytuł|název|cím|otsikko|tittel|titulo|заголовок|название|标题|標題|タイトル|제목)$/i;
+const TITLE_NAMES = /^(title|titel|titre|título|titolo|tytuł|název|cím|otsikko|tittel|titulo|название|标题|標題|タイトル|제목)$/i;
 const childNamed = (el, name) => (el ? elements(el).find((c) => localName(c.name) === name) ?? null : null);
 function titlePartsRange(root) {
   const vector = childNamed(childNamed(root, 'HeadingPairs'), 'vector');
@@ -1291,7 +1291,7 @@ function titlePartsRange(root) {
       if (pair.n == null) return null;
       start += pair.n;
     }
-    return { items, start, count: Math.min(pairs[k].n, Math.max(0, items.length - start)) };
+    return { items, start, n: pairs[k].n, count: Math.min(pairs[k].n, Math.max(0, items.length - start)) };
   };
   const k = pairs.findIndex((pair) => pair.n != null && TITLE_NAMES.test(pair.name ?? ''));
   if (k >= 0) return range(k);
@@ -1300,9 +1300,11 @@ function titlePartsRange(root) {
 
 // The non-empty text of the entries under Word's Title heading pair: the
 // copy of the title, which can be stale when another app changed dc:title.
+// A pair that counts more than one entry holds headings (see setTitleParts):
+// they are not a copy of the title, and a normal save keeps them.
 function titleCopies(root) {
   const r = root ? titlePartsRange(root) : null;
-  if (!r) return [];
+  if (!r || r.n !== 1) return [];
   return r.items.slice(r.start, r.start + r.count)
     .filter((item) => PART_STRINGS.includes(localName(item.name)))
     .map((item) => textOf(item).trim()).filter(Boolean);
@@ -1311,14 +1313,17 @@ function titleCopies(root) {
 // Sets every entry under Word's Title heading pair to the title, or empties
 // it when there is none, as Word does on each save, whatever it held: a copy
 // left over from an older title does not match the current dc:title.
+// Word's Title pair counts one entry; a pair found by its name that counts
+// more is a pair of headings in that language ("标题" is both), so on a
+// normal save its entries stay. Remove everything empties them all the same.
 // Returns whether any changed.
-function setTitleParts(root, title) {
+function setTitleParts(root, title, removeAll = false) {
   const r = titlePartsRange(root);
-  if (!r) return false;
+  if (!r || (!removeAll && r.n !== 1)) return false;
   let changed = false;
   for (const item of r.items.slice(r.start, r.start + r.count)) {
     if (!PART_STRINGS.includes(localName(item.name))) continue;
-    if (textOf(item) === title) continue;
+    if (textOf(item).trim() === title.trim()) continue;
     item.children = title ? [title] : [];
     changed = true;
   }
@@ -1554,7 +1559,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     let retitled = titleSwap ? retitleParts(root, ...titleSwap) : false;
     // On every save, as Word does: the entries under the Title pair hold the
     // title the saved file has, whatever they held before.
-    if (titleAfter != null && existed && setTitleParts(root, titleAfter)) retitled = true;
+    if (titleAfter != null && existed && setTitleParts(root, titleAfter, removeAll)) retitled = true;
     const name = parts.app.name ?? DEFAULT_PART.app;
     if ((removeAll || touches(changes.app) || retitled) && (existed || elements(root).length)) {
       replaced.set(name.toLowerCase(), toXmlBytes(root));
