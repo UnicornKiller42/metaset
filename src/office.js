@@ -1168,6 +1168,25 @@ function editApp(root, changes, removeAll, order = null) {
   return root;
 }
 
+// Word (2007 and later, Windows and Mac) keeps a copy of the document title
+// in app.xml, under the heading pair "Title" (in the app's language):
+// <TitlesOfParts><vt:vector><vt:lpstr>The title</vt:lpstr>. The copy follows
+// dc:title: entries equal to the old title get the new one, or are emptied
+// as Word leaves them when there is no title. Returns whether any changed.
+function retitleParts(root, oldTitle, newTitle) {
+  let changed = false;
+  for (const top of elements(root).filter((c) => localName(c.name) === 'TitlesOfParts')) {
+    for (const vector of elements(top)) {
+      for (const item of elements(vector)) {
+        if (!['lpstr', 'lpwstr', 'bstr'].includes(localName(item.name)) || textOf(item).trim() !== oldTitle) continue;
+        item.children = newTitle ? [newTitle] : [];
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 function newCustomRoot() {
   return el('Properties', [['xmlns', NS.custom], ['xmlns:vt', NS.vt]], []);
 }
@@ -1358,8 +1377,22 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
+  // Word's copy of the title in app.xml: [old title, new title] when the title changes.
+  let titleSwap = null;
+  if (detectKind(pkg) === 'docx' && parts.core.name && parts.app.name && (removeAll || has(changes.core, 'title'))) {
+    let oldTitle = '';
+    try {
+      oldTitle = readCore(pkg.xml(parts.core.name)).core.title ?? '';
+    } catch {
+      oldTitle = ''; // unreadable: nothing to follow
+    }
+    const v = changes.core?.title;
+    const newTitle = v === undefined || isRemove(v) ? '' : cleanText(v);
+    if (oldTitle && newTitle.trim() !== oldTitle) titleSwap = [oldTitle, newTitle];
+  }
+
   // app.xml
-  if (removeAll || touches(changes.app)) {
+  if (removeAll || touches(changes.app) || titleSwap) {
     let root = null;
     if (parts.app.name) {
       try {
@@ -1370,8 +1403,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
     const existed = !!parts.app.name;
     root = editApp(root ?? newAppRoot(), changes.app, removeAll, options.appOrder ?? null);
+    const retitled = titleSwap ? retitleParts(root, ...titleSwap) : false;
     const name = parts.app.name ?? DEFAULT_PART.app;
-    if (existed || elements(root).length) {
+    if ((removeAll || touches(changes.app) || retitled) && (existed || elements(root).length)) {
       replaced.set(name.toLowerCase(), toXmlBytes(root));
       if (!existed) added.push(name);
       linkPart('app', name);
