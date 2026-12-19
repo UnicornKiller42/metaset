@@ -62,32 +62,66 @@ function infoValueText(doc, v) {
 
 // Info values that only an earlier revision still holds: an incremental
 // update replaced them, but the old bytes are still in the file and any
-// PDF tool can read them. [{ key, raw, value, revision }], oldest last;
-// revision 1 is the one just before the current one.
+// PDF tool can read them. The earlier revisions' XMP packets count too: a
+// file without Info (PDF 2.0) changes its title or author there alone.
+// [{ key, raw, value, revision }], oldest last; revision 1 is the one just
+// before the current one. An XMP value has its Info key (dc:creator is
+// Author) and its raw text as XMP writes it; each of several authors is one entry.
 function olderInfo(doc, current) {
   const out = [];
-  const seen = new Set();
   const sections = doc.sections ?? [];
-  for (let i = 1; i < sections.length; i++) {
-    const ref = sections[i].trailer.get('Info') ?? sections[0].trailer.get('Info');
-    if (!(ref instanceof PDFRef)) continue;
-    // The Info object as this revision saw it: the newest entry at or before it.
+  // A value as it is compared: dates as ISO 8601, whichever way they are written.
+  const norm = (key, text) => {
+    const parts = DATE_KEYS.has(key) ? parsePdfDate(text) ?? toDateParts(text) : null;
+    return parts ? partsToIso(parts) : text;
+  };
+  const seen = new Set();
+  for (const [key, text] of Object.entries(current)) {
+    seen.add(`${key}\n${norm(key, text)}`);
+    if (key === 'Author') for (const name of text.split('; ')) seen.add(`${key}\n${name}`);
+  }
+  const add = (key, text, revision) => {
+    if (text == null || text === '') return;
+    const value = norm(key, text);
+    if (seen.has(`${key}\n${value}`)) return;
+    seen.add(`${key}\n${value}`);
+    out.push({ key, raw: text, value, revision });
+  };
+  // Object ref as revision i saw it: the newest entry at or before it.
+  const asOf = (i, ref) => {
+    if (!(ref instanceof PDFRef)) return null;
     const entry = sections.slice(i).map((s) => s.entries.get(ref.num)).find(Boolean);
-    if (!entry || entry.type !== 'n') continue;
-    let dict;
+    if (!entry || (entry.type !== 'n' && entry !== doc.xref.get(ref.num))) return null;
     try {
-      dict = doc.parseIndirectAt(entry.offset)?.value;
+      // In an object stream: only when no later revision replaced it.
+      if (entry.type !== 'n') return doc.getObject(ref.num, ref.gen);
+      return doc.parseIndirectAt(entry.offset)?.value ?? null;
+    } catch (err) {
+      if (isLimitError(err)) throw err;
+      return null;
+    }
+  };
+  for (let i = 1; i < sections.length; i++) {
+    const trailer = (k) => sections[i].trailer.get(k) ?? sections[0].trailer.get(k);
+    const dict = asOf(i, trailer('Info'));
+    if (dict instanceof PDFDict) {
+      for (const key of dict.keys()) add(key, infoValueText(doc, dict.get(key)), i);
+    }
+    const catalog = asOf(i, trailer('Root'));
+    const meta = catalog instanceof PDFDict ? asOf(i, catalog.get('Metadata')) : null;
+    if (!(meta instanceof PDFStream)) continue;
+    let fields;
+    try {
+      fields = parseXmp(decodeXmpBytes(doc.decodeStream(meta)));
     } catch (err) {
       if (isLimitError(err)) throw err;
       continue;
     }
-    if (!(dict instanceof PDFDict)) continue;
-    for (const key of dict.keys()) {
-      const text = infoValueText(doc, dict.get(key));
-      if (text == null || text === '' || text === current[key] || seen.has(`${key}\n${text}`)) continue;
-      seen.add(`${key}\n${text}`);
-      const parts = DATE_KEYS.has(key) ? parsePdfDate(text) : null;
-      out.push({ key, raw: text, value: parts ? partsToIso(parts) : text, revision: i });
+    for (const [key, q] of Object.entries(XMP_FOR_INFO)) {
+      for (let v of [fields[q]].flat()) {
+        v = typeof v === 'string' ? v.trim() : '';
+        if (v && (!DATE_KEYS.has(key) || toDateParts(v))) add(key, v, i);
+      }
     }
   }
   return out;

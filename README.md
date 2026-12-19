@@ -13,7 +13,7 @@ Most documents carry details that never show on the page. A PDF exported from Wo
 ## How to use
 
 1. Open https://unicornkiller42.github.io/metaset/ and choose a PDF, Word, Excel or PowerPoint file, or drop it on the page.
-2. Read "What the file says now". If an earlier version of a PDF is still inside the file, a note at the top says which old values it holds.
+2. Read "What the file says now". If an earlier version of a PDF is still inside the file, a note at the top says which old values it holds, from its Info dictionary or its XMP packet.
 3. Change the fields you want. Leave a box empty to remove that detail, or tick "Remove all metadata".
 4. Optionally pick an app under "Make it look like it came from", such as Word, Pages, Chrome or LaTeX, so the app details match what that app really writes.
 5. Save a new copy. Your original file stays as it was.
@@ -59,7 +59,7 @@ import { readMetadata, writeMetadata } from './src/pdf.js';
 const meta = readMetadata(bytes);
 // { info: { Title, Author, CreationDate: '2024-02-03T10:11:12+01:00', ... },
 //   raw, xmp, xmpFields, xmpOnly, encrypted, signed, pdfVersion, pageCount, revisions,
-//   older: [{ key, raw, value, revision }] }  // values only earlier revisions hold
+//   older: [{ key, raw, value, revision }] }  // values only earlier revisions hold (Info or XMP)
 
 const out = writeMetadata(bytes, {
   info: { Author: 'Jürgen Müller', Producer: 'Microsoft® Word for Microsoft 365', ModDate: new Date() },
