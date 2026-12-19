@@ -520,11 +520,12 @@ const filled = (v) => v != null && v !== '';
 const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some((k) => filled(m.app[k])) || Object.keys(m.custom).length > 0;
 
 // Does an embedded package (its readOfficeMetadata result) need rewriting?
-function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy }) {
+function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy, keepRefreshedBy }) {
   return hasProps(m) || m.warnings.some((w) => w.type === 'embedded-documents'
     || (w.type === 'image-camera-data' && !keepImageMeta)
     || (w.type === 'saved-folder' && !keepSavedFolder)
     || (w.type === 'reserved-by' && !keepReservedBy)
+    || (w.type === 'refreshed-by' && !keepRefreshedBy)
     || (w.type === 'local-file-links' && shorten)
     || (w.type === 'thumbnail' && removeThumbnail));
 }
@@ -787,9 +788,9 @@ function embeddedWarnings(pkg, depth, warnings) {
       continue;
     }
     const w = Object.fromEntries(m.warnings.map((x) => [x.type, x]));
-    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data'] || w['saved-folder'] || w['reserved-by']) {
+    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data'] || w['saved-folder'] || w['reserved-by'] || w['refreshed-by']) {
       docs.push(e.name);
-      names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []), ...(w['reserved-by']?.names ?? []));
+      names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []), ...(w['reserved-by']?.names ?? []), ...(w['refreshed-by']?.names ?? []));
     }
     for (const p of w['embedded-files']?.parts ?? []) others.push(`${e.name} > ${p}`);
     ole += w['embedded-files']?.ole ?? 0;
@@ -954,6 +955,43 @@ function withoutReservedBy(text) {
   return out === text ? null : out;
 }
 
+// A pivot table's cache (xl/pivotCache/pivotCacheDefinition1.xml) names
+// whoever refreshed it last: <pivotCacheDefinition refreshedBy="Jane Doe"
+// .../>. The attribute is optional, and Excel writes it again at the next
+// refresh; the cached data and the refresh date stay.
+const PIVOT_PARTS = /^xl\/pivotCache\/pivotCacheDefinition[^/]*\.xml$/i;
+const pivotCacheRe = () => tagRe('pivotCacheDefinition');
+
+function refreshedByWarnings(pkg, warnings) {
+  const parts = [];
+  const names = [];
+  for (const e of xmlParts(pkg, PIVOT_PARTS)) {
+    const t = safeText(pkg, e, warnings);
+    if (!t.includes('refreshedBy')) continue;
+    const found = (t.match(pivotCacheRe()) ?? []).map((tag) => relAttrs(tag).refreshedBy).filter(filled);
+    if (!found.length) continue;
+    parts.push(e.name);
+    pushAll(names, found);
+  }
+  if (!parts.length) return [];
+  const list = uniq(names);
+  return [{
+    type: 'refreshed-by',
+    message: `${parts.length === 1 ? 'A pivot table names' : `${parts.length} pivot tables name`} the person who last refreshed ${parts.length === 1 ? 'it' : 'them'} (${list.join(', ')}); metaset leaves the name out of the new copy.`,
+    parts,
+    names: list,
+    count: parts.length,
+    dropped: true,
+  }];
+}
+
+// The pivot cache text without refreshedBy, or null if it has none.
+function withoutRefreshedBy(text) {
+  if (!text.includes('refreshedBy')) return null;
+  const out = text.replace(pivotCacheRe(), (tag) => editTagAttrs(tag, (k) => (k === 'refreshedBy' ? null : undefined)));
+  return out === text ? null : out;
+}
+
 // ---------------------------------------------------------------- public: read
 
 /**
@@ -986,6 +1024,7 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   pushAll(warnings, mediaWarnings(pkg));
   pushAll(warnings, savedFolderWarnings(pkg, warnings));
   pushAll(warnings, reservedByWarnings(pkg, warnings));
+  pushAll(warnings, refreshedByWarnings(pkg, warnings));
   return {
     kind,
     core,
@@ -1310,6 +1349,8 @@ function nextRelId(rels) {
  *                         // saved in (by default it is taken out of xl/workbook.xml)
  *   keepReservedBy,       // keep Excel's fileSharing userName, the person who set the
  *                         // password to modify (by default it is taken out of xl/workbook.xml)
+ *   keepRefreshedBy,      // keep the refreshedBy name in Excel's pivot caches, the person
+ *                         // who refreshed a pivot table last (by default it is taken out)
  * }
  * Only the parts these change are rewritten; every other part is copied byte for byte.
  */
@@ -1527,17 +1568,24 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
-  // The folder Excel last saved the workbook in and the name on its
-  // reservation: only that element and that attribute go.
-  if (!options.keepSavedFolder || !options.keepReservedBy) {
+  // The folder Excel last saved the workbook in, the name on its
+  // reservation and the name on each pivot cache's last refresh: only that
+  // element and those attributes go.
+  const partFixes = [
+    [WORKBOOK_PARTS, options.keepSavedFolder, withoutSavedFolder],
+    [WORKBOOK_PARTS, options.keepReservedBy, withoutReservedBy],
+    [PIVOT_PARTS, options.keepRefreshedBy, withoutRefreshedBy],
+  ].filter(([, keep]) => !keep);
+  if (partFixes.length) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
-      if (!WORKBOOK_PARTS.test(e.name) || removed.has(key) || replaced.has(key)) continue;
+      const fns = partFixes.filter(([re]) => re.test(e.name));
+      if (!fns.length || removed.has(key) || replaced.has(key)) continue;
       const src = e.read();
       let text = decodeXmlBytes(src);
       let changed = false;
-      for (const [keep, fn] of [[options.keepSavedFolder, withoutSavedFolder], [options.keepReservedBy, withoutReservedBy]]) {
-        const after = keep ? null : fn(text);
+      for (const [, , fn] of fns) {
+        const after = fn(text);
         if (after != null) {
           text = after;
           changed = true;
@@ -1562,9 +1610,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       try {
         const d = e.read();
         const m = readOfficeMetadata(d, { depth: depth + 1 });
-        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder, keepReservedBy: !!options.keepReservedBy })) continue;
+        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder, keepReservedBy: !!options.keepReservedBy, keepRefreshedBy: !!options.keepRefreshedBy })) continue;
         replaced.set(key, writeOfficeMetadata(d, {}, {
-          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, keepReservedBy: options.keepReservedBy, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
+          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, keepReservedBy: options.keepReservedBy, keepRefreshedBy: options.keepRefreshedBy, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
         }));
       } catch (err) {
         if (err instanceof ZipLimitError) throw err;

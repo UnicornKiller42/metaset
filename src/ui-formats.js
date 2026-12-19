@@ -136,6 +136,10 @@ const OFFICE_TEXT = {
     const names = namesOf(w);
     return `The workbook names the person who set its password to modify or read-only recommendation${names ? `, ${names},` : ''} and Excel shows that name when the file is opened. metaset leaves the name out of the new copy; the password and the recommendation stay.`;
   },
+  'refreshed-by': (w) => {
+    const names = namesOf(w);
+    return `${plural(w.count, 'A pivot table in this workbook names', '# pivot tables in this workbook name')} the person who last refreshed ${plural(w.count, 'it', 'them')}${names ? `, ${names}` : ''}. metaset leaves the name out of the new copy; the data and the refresh date stay.`;
+  },
   'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or a PNG's text, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
 };
 
@@ -192,6 +196,7 @@ const HIDDEN_LABEL = {
   'local-file-links': 'links to files on this computer',
   'saved-folder': 'folder it was saved in',
   'reserved-by': 'name on the password to modify',
+  'refreshed-by': 'name on the pivot table refresh',
   'embedded-files': 'attached files',
   javascript: 'scripts',
   thumbnail: 'picture of the first page',
