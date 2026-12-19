@@ -1017,7 +1017,8 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   };
   const { core, raw, warnings: coreWarnings } = readCore(load(corePart));
   pushAll(warnings, coreWarnings);
-  const app = readApp(load(appPart));
+  const appRoot = load(appPart);
+  const app = readApp(appRoot);
   const custom = readCustom(load(customPart));
   const kind = detectKind(pkg);
   pushAll(warnings, findPeople(pkg, kind, depth));
@@ -1031,6 +1032,7 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
     coreRaw: raw,
     app,
     custom,
+    titleCopies: kind === 'docx' ? titleCopies(appRoot) : [],
     hasCore: corePart.name != null,
     hasApp: appPart.name != null,
     hasCustom: customPart.name != null,
@@ -1256,6 +1258,73 @@ function retitleParts(root, oldTitle, newTitle) {
   return changed;
 }
 
+// The TitlesOfParts entries that Word's "Title" heading pair counts, as
+// { items, start, count }, or null. HeadingPairs is a vector of (name,
+// count) pairs, and each count says how many TitlesOfParts entries belong to
+// that name, in order. Word names the Title pair in the app's language
+// ("Titel" in German Word), so the pair is found by its name in any of those
+// languages; when no pair has such a name, the first pair counts only if it
+// holds one entry, as Word's Title pair does (a first pair of headings holds
+// as many as the document has).
+const PART_STRINGS = ['lpstr', 'lpwstr', 'bstr'];
+const PART_COUNTS = ['i4', 'i2', 'i1', 'i8', 'int', 'ui4', 'ui2', 'ui1', 'ui8', 'uint'];
+const TITLE_NAMES = /^(title|titel|titre|título|titolo|tytuł|název|cím|otsikko|tittel|titulo|заголовок|название|标题|標題|タイトル|제목)$/i;
+const childNamed = (el, name) => (el ? elements(el).find((c) => localName(c.name) === name) ?? null : null);
+function titlePartsRange(root) {
+  const vector = childNamed(childNamed(root, 'HeadingPairs'), 'vector');
+  const items = elements(childNamed(childNamed(root, 'TitlesOfParts'), 'vector') ?? { children: [] });
+  if (!vector || !items.length) return null;
+  const variants = elements(vector);
+  const pairs = [];
+  for (let i = 0; i + 1 < variants.length; i += 2) {
+    const name = elements(variants[i])[0];
+    const count = elements(variants[i + 1])[0];
+    const n = count && PART_COUNTS.includes(localName(count.name)) ? Number(textOf(count).trim()) : NaN;
+    pairs.push({
+      name: name && PART_STRINGS.includes(localName(name.name)) ? textOf(name).trim() : null,
+      n: Number.isInteger(n) && n >= 0 ? n : null,
+    });
+  }
+  const range = (k) => {
+    let start = 0;
+    for (const pair of pairs.slice(0, k)) {
+      if (pair.n == null) return null;
+      start += pair.n;
+    }
+    return { items, start, count: Math.min(pairs[k].n, Math.max(0, items.length - start)) };
+  };
+  const k = pairs.findIndex((pair) => pair.n != null && TITLE_NAMES.test(pair.name ?? ''));
+  if (k >= 0) return range(k);
+  return pairs[0]?.n === 1 ? range(0) : null;
+}
+
+// The non-empty text of the entries under Word's Title heading pair: the
+// copy of the title, which can be stale when another app changed dc:title.
+function titleCopies(root) {
+  const r = root ? titlePartsRange(root) : null;
+  if (!r) return [];
+  return r.items.slice(r.start, r.start + r.count)
+    .filter((item) => PART_STRINGS.includes(localName(item.name)))
+    .map((item) => textOf(item).trim()).filter(Boolean);
+}
+
+// Sets every entry under Word's Title heading pair to the title, or empties
+// it when there is none, as Word does on each save, whatever it held: a copy
+// left over from an older title does not match the current dc:title.
+// Returns whether any changed.
+function setTitleParts(root, title) {
+  const r = titlePartsRange(root);
+  if (!r) return false;
+  let changed = false;
+  for (const item of r.items.slice(r.start, r.start + r.count)) {
+    if (!PART_STRINGS.includes(localName(item.name))) continue;
+    if (textOf(item) === title) continue;
+    item.children = title ? [title] : [];
+    changed = true;
+  }
+  return changed;
+}
+
 function newCustomRoot() {
   return el('Properties', [['xmlns', NS.custom], ['xmlns:vt', NS.vt]], []);
 }
@@ -1448,22 +1517,30 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
-  // Word's copy of the title in app.xml: [old title, new title] when the title changes.
+  // Word's copy of the title in app.xml: [old title, new title] when the title
+  // changes; titleAfter, the title the saved docx has ('' for none), or null
+  // when it cannot be told (core.xml unreadable and kept as it is).
   let titleSwap = null;
-  if (detectKind(pkg) === 'docx' && parts.core.name && parts.app.name && (removeAll || has(changes.core, 'title'))) {
+  let titleAfter = null;
+  if (detectKind(pkg) === 'docx' && parts.app.name) {
     let oldTitle = '';
-    try {
-      oldTitle = readCore(pkg.xml(parts.core.name)).core.title ?? '';
-    } catch {
-      oldTitle = ''; // unreadable: nothing to follow
+    let readable = true;
+    if (parts.core.name) {
+      try {
+        oldTitle = readCore(pkg.xml(parts.core.name)).core.title ?? '';
+      } catch {
+        readable = false; // unreadable: nothing to follow; a rewrite starts over
+      }
     }
     const v = changes.core?.title;
-    const newTitle = v === undefined || isRemove(v) ? '' : cleanText(v);
+    const given = v === undefined || isRemove(v) ? '' : cleanText(v);
+    const newTitle = removeAll || has(changes.core, 'title') || !readable ? given : oldTitle;
     if (oldTitle && newTitle.trim() !== oldTitle) titleSwap = [oldTitle, newTitle];
+    if (readable || removeAll || touches(changes.core) || dates === 'minute') titleAfter = newTitle;
   }
 
   // app.xml
-  if (removeAll || touches(changes.app) || titleSwap) {
+  if (removeAll || touches(changes.app) || titleSwap || titleAfter != null) {
     let root = null;
     if (parts.app.name) {
       try {
@@ -1474,7 +1551,10 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
     const existed = !!parts.app.name;
     root = editApp(root ?? newAppRoot(), changes.app, removeAll, options.appOrder ?? null);
-    const retitled = titleSwap ? retitleParts(root, ...titleSwap) : false;
+    let retitled = titleSwap ? retitleParts(root, ...titleSwap) : false;
+    // On every save, as Word does: the entries under the Title pair hold the
+    // title the saved file has, whatever they held before.
+    if (titleAfter != null && existed && setTitleParts(root, titleAfter)) retitled = true;
     const name = parts.app.name ?? DEFAULT_PART.app;
     if ((removeAll || touches(changes.app) || retitled) && (existed || elements(root).length)) {
       replaced.set(name.toLowerCase(), toXmlBytes(root));

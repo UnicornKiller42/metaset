@@ -328,7 +328,10 @@ function officeView(m) {
   }
   for (const [k, v] of Object.entries(m.custom ?? {})) if (v != null && v !== '') values[CUSTOM + k] = raw[CUSTOM + k] = String(v);
   const hidden = hiddenNotes(m.warnings, m.kind);
-  return { values, raw, extra: [], older: [], flags: { encrypted: false, signed: false }, facts: {}, notes: hidden.map((n) => n.text), hidden };
+  // Word's copy of the title in app.xml: the read-back looks for it too, as it
+  // can still hold a title that core.xml no longer has.
+  const extra = (m.titleCopies ?? []).map((v) => ["Title, Word's copy in app.xml", v]);
+  return { values, raw, extra, older: [], flags: { encrypted: false, signed: false }, facts: {}, notes: hidden.map((n) => n.text), hidden };
 }
 
 function splitOfficeChanges(info) {

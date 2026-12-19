@@ -70,27 +70,38 @@ function infoValueText(doc, v) {
 function olderInfo(doc, current) {
   const out = [];
   const sections = doc.sections ?? [];
-  // A value as it is compared: dates as ISO 8601, whichever way they are written.
+  // A value as it is compared: dates as written, except that the two ways of
+  // writing UTC (Z and +00:00) are the same. Other zones stay apart even when
+  // they name the same moment: the zone says where the author was.
   const norm = (key, text) => {
     const parts = DATE_KEYS.has(key) ? parsePdfDate(text) ?? toDateParts(text) : null;
-    return parts ? partsToIso(parts) : text;
+    if (!parts) return text;
+    return partsToIso(parts.tz && /^[+-]00:00$/.test(parts.tz) ? { ...parts, tz: 'Z' } : parts);
   };
+  // Several authors are one value in Info ("A; B") and one each in XMP: each
+  // name counts as seen on its own.
+  const names = (key, text) => (key === 'Author' ? text.split('; ').map((n) => n.trim()).filter(Boolean) : []);
   const seen = new Set();
-  for (const [key, text] of Object.entries(current)) {
+  const see = (key, text) => {
     seen.add(`${key}\n${norm(key, text)}`);
-    if (key === 'Author') for (const name of text.split('; ')) seen.add(`${key}\n${name}`);
-  }
+    for (const name of names(key, text)) seen.add(`${key}\n${name}`);
+  };
+  for (const [key, text] of Object.entries(current)) see(key, text);
   const add = (key, text, revision) => {
     if (text == null || text === '') return;
-    const value = norm(key, text);
-    if (seen.has(`${key}\n${value}`)) return;
-    seen.add(`${key}\n${value}`);
+    const parts = DATE_KEYS.has(key) ? parsePdfDate(text) ?? toDateParts(text) : null;
+    const value = parts ? partsToIso(parts) : text;
+    const n = names(key, text);
+    if (seen.has(`${key}\n${norm(key, text)}`) || (n.length && n.every((name) => seen.has(`${key}\n${name}`)))) return;
+    see(key, text);
     out.push({ key, raw: text, value, revision });
   };
+  // The xref entry revision i used for object num: the newest at or before it.
+  const entryAsOf = (i, num) => sections.slice(i).map((s) => s.entries.get(num)).find(Boolean) ?? null;
   // Object ref as revision i saw it: the newest entry at or before it.
   const asOf = (i, ref) => {
     if (!(ref instanceof PDFRef)) return null;
-    const entry = sections.slice(i).map((s) => s.entries.get(ref.num)).find(Boolean);
+    const entry = entryAsOf(i, ref.num);
     if (!entry || (entry.type !== 'n' && entry !== doc.xref.get(ref.num))) return null;
     try {
       // In an object stream: only when no later revision replaced it.
@@ -101,6 +112,8 @@ function olderInfo(doc, current) {
       return null;
     }
   };
+  const currentCatalog = doc.catalog;
+  const currentMetaRef = currentCatalog instanceof PDFDict ? currentCatalog.get('Metadata') : null;
   for (let i = 1; i < sections.length; i++) {
     const trailer = (k) => sections[i].trailer.get(k) ?? sections[0].trailer.get(k);
     const dict = asOf(i, trailer('Info'));
@@ -108,7 +121,10 @@ function olderInfo(doc, current) {
       for (const key of dict.keys()) add(key, infoValueText(doc, dict.get(key)), i);
     }
     const catalog = asOf(i, trailer('Root'));
-    const meta = catalog instanceof PDFDict ? asOf(i, catalog.get('Metadata')) : null;
+    const metaRef = catalog instanceof PDFDict ? catalog.get('Metadata') : null;
+    // The packet the current catalog points at, unchanged since: not an older one.
+    if (metaRef instanceof PDFRef && metaRef.num === currentMetaRef?.num && entryAsOf(i, metaRef.num) === entryAsOf(0, metaRef.num)) continue;
+    const meta = catalog instanceof PDFDict ? asOf(i, metaRef) : null;
     if (!(meta instanceof PDFStream)) continue;
     let fields;
     try {

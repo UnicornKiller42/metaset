@@ -135,7 +135,8 @@ const appXml = (kind, o = OLD) =>
   `<Template>${o.template}</Template><TotalTime>731</TotalTime><Pages>1</Pages><Words>3</Words>` +
   `<Application>${kind === 'xlsx' ? 'Microsoft Excel' : kind === 'pptx' ? 'Microsoft Office PowerPoint' : 'Microsoft Office Word'}</Application><DocSecurity>0</DocSecurity>` +
   '<HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Title</vt:lpstr></vt:variant><vt:variant><vt:i4>1</vt:i4></vt:variant></vt:vector></HeadingPairs>' +
-  '<TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>Sheet1</vt:lpstr></vt:vector></TitlesOfParts>' +
+  // Word keeps its copy of the title under the Title pair, as Word writes it.
+  `<TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>${kind === 'docx' ? o.title : 'Sheet1'}</vt:lpstr></vt:vector></TitlesOfParts>` +
   `<Manager>${o.manager}</Manager><Company>${o.company}</Company><AppVersion>16.0000</AppVersion></Properties>`;
 
 const customXml = () =>
@@ -420,7 +421,7 @@ describe('writeOfficeMetadata', () => {
     assert.match(core, /<dcterms:created xsi:type="dcterms:W3CDTF">2024-02-03T09:11:12Z<\/dcterms:created>/);
     assert.match(core, /<dcterms:modified xsi:type="dcterms:W3CDTF">2024-02-04T08:09:00Z<\/dcterms:modified>/);
     assert.match(core, /^<\?xml version="1.0" encoding="UTF-8" standalone="yes"\?>/);
-    assert.match(texts['docProps/app.xml'], /<TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>Sheet1<\/vt:lpstr><\/vt:vector><\/TitlesOfParts>/);
+    assert.match(texts['docProps/app.xml'], /<TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>Bewerbung Projektleitung<\/vt:lpstr><\/vt:vector><\/TitlesOfParts>/);
   });
 
   test('missing keys keep, untouched parts of the package are not rewritten', () => {

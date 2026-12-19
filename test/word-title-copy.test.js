@@ -92,9 +92,14 @@ describe("Word's copy of the title in app.xml", () => {
   });
 
   test('an entry that is not the title stays', () => {
-    const input = pkg('docx', wordApp('Title', 'Something else'));
-    const out = writeOfficeMetadata(input, { core: { title: 'Neu' } });
-    assert.equal(text(out, 'docProps/app.xml'), wordApp('Title', 'Something else'));
+    // A second heading pair, as in a document whose headings Word lists too.
+    const app = wordApp('Title', OLD)
+      .replace('<vt:vector size="2" baseType="variant">', '<vt:vector size="4" baseType="variant">')
+      .replace('</vt:vector></HeadingPairs>', '<vt:variant><vt:lpstr>Headings</vt:lpstr></vt:variant><vt:variant><vt:i4>1</vt:i4></vt:variant></vt:vector></HeadingPairs>')
+      .replace('<vt:vector size="1" baseType="lpstr">', '<vt:vector size="2" baseType="lpstr">')
+      .replace('</vt:vector></TitlesOfParts>', '<vt:lpstr>Something else</vt:lpstr></vt:vector></TitlesOfParts>');
+    const out = writeOfficeMetadata(pkg('docx', app), { core: { title: 'Neu' } });
+    assert.deepEqual(titles(out), ['<vt:vector size="2" baseType="lpstr"><vt:lpstr>Neu</vt:lpstr><vt:lpstr>Something else</vt:lpstr></vt:vector>']);
   });
 
   test('PowerPoint slide titles are content, not a copy: they stay', () => {
