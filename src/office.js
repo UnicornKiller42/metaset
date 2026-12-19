@@ -610,6 +610,29 @@ const shortenConnPaths = (k, v) => {
   return CONN_TEXT_ATTRS.has(k) ? shortenMergePaths(v) : v;
 };
 
+// Word and PowerPoint keep a copy of every hyperlink in docProps/app.xml,
+// six variants per link (four numbers, the address and the place in it):
+// <HLinks><vt:vector><vt:variant><vt:lpwstr>C:\Users\jdoe\...</vt:lpwstr>.
+// A local address there is shortened with the link itself.
+const APP_PARTS = /^docProps\/app\.xml$/i;
+const HLINKS_RE = /<((?:[\w.-]+:)?)HLinks(?=[\s>])[^>]*>[\s\S]*?<\/\1HLinks\s*>/g;
+const HLINK_TEXT_RE = /<((?:[\w.-]+:)?(?:lpwstr|lpstr|bstr))>([^<]*)<\/\1\s*>/g;
+const hlinkPaths = (t) => {
+  if (!t.includes('HLinks')) return [];
+  const out = [];
+  for (const [block] of t.matchAll(HLINKS_RE)) {
+    for (const m of block.matchAll(HLINK_TEXT_RE)) {
+      const v = unescapeXml(m[2]);
+      if (v && isLocalTarget(v)) out.push(v);
+    }
+  }
+  return out;
+};
+const shortenHLinks = (t) => (t.includes('HLinks') ? t.replace(HLINKS_RE, (block) => block.replace(HLINK_TEXT_RE, (m, tag, s) => {
+  const v = unescapeXml(s);
+  return v && isLocalTarget(v) ? `<${tag}>${escText(shortTarget(v))}</${tag}>` : m;
+})) : t);
+
 // A Word field that links to a file keeps the path in its field code, as
 // text: INCLUDEPICTURE, INCLUDETEXT (INCLUDE), LINK (Paste Link from Excel),
 // HYPERLINK, DDE / DDEAUTO, IMPORT and RD. A complex field's code is the text
@@ -699,6 +722,11 @@ function shortenFieldCodes(t) {
 function localLinks(pkg, warnings) {
   const out = [];
   for (const e of pkg.zip.entries) {
+    if (APP_PARTS.test(e.name)) {
+      // Copies of links the rels parts hold too: not counted twice in the note.
+      for (const target of hlinkPaths(safeText(pkg, e, warnings))) out.push({ part: e.name, target, copy: true });
+      continue;
+    }
     if (FIELD_PARTS.test(e.name)) {
       for (const c of fieldCodes(safeText(pkg, e, warnings))) {
         for (const target of fieldPaths(c)) out.push({ part: e.name, target });
@@ -788,12 +816,14 @@ function embeddedWarnings(pkg, depth, warnings) {
   }
   if (links.length) {
     const targets = uniq(links.map((l) => l.shown)).sort();
+    const shownElsewhere = new Set(links.filter((l) => !l.copy).map((l) => l.shown));
+    const n = links.filter((l) => !l.copy || !shownElsewhere.has(l.shown)).length;
     out.push({
       type: 'local-file-links',
-      message: `${links.length === 1 ? '1 link points' : `${links.length} links point`} to files on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${links.length === 1 ? 'it' : 'them'} to the file name.`,
+      message: `${n === 1 ? '1 link points' : `${n} links point`} to files on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
       parts: uniq(links.map((l) => l.part)),
       names: [],
-      count: links.length,
+      count: n,
       targets,
       links,
     });
@@ -1578,6 +1608,15 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       const src = replaced.get(key) ?? e.read();
       const before = decodeXmlBytes(src);
       const after = shortenFieldCodes(before);
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+    // The copies of the links in app.xml (HLinks): only the paths change.
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!APP_PARTS.test(e.name) || removed.has(key)) continue;
+      const src = replaced.get(key) ?? e.read();
+      const before = decodeXmlBytes(src);
+      const after = shortenHLinks(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
     // Excel data connections in xl/connections.xml: only the paths change.
