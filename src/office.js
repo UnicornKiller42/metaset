@@ -516,8 +516,9 @@ const isOle = (d) => d.length >= 8 && d[0] === 0xd0 && d[1] === 0xcf && d[2] ===
 const isZipData = (d) => d.length >= 4 && d[0] === 0x50 && d[1] === 0x4b;
 const filled = (v) => v != null && v !== '';
 
-// Anything in docProps that can name a person, a company or a date.
-const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some((k) => filled(m.app[k])) || Object.keys(m.custom).length > 0;
+// Anything in docProps that can name a person, a company or a date, or
+// Word's copy of a title in app.xml (stale when core.xml has no title).
+const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some((k) => filled(m.app[k])) || Object.keys(m.custom).length > 0 || (m.titleCopies ?? []).length > 0;
 
 // Does an embedded package (its readOfficeMetadata result) need rewriting?
 function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy, keepRefreshedBy }) {
@@ -766,7 +767,7 @@ function embeddedWarnings(pkg, depth, warnings) {
   const links = localLinks(pkg, warnings).map((l) => ({ ...l, shown: showTarget(l.target) }));
   let ole = 0;
   for (const e of pkg.zip.entries) {
-    if (!EMBED_PARTS.test(e.name)) continue;
+    if (!EMBED_PARTS.test(e.name) || e.name.endsWith('/')) continue; // not a folder entry
     // The first bytes say what it is; only Office packages are unpacked whole.
     const head = e.head(8);
     if (isOle(head)) {

@@ -149,18 +149,46 @@ export function* eachZipEntry(bytes, limits = {}, report = {}) {
     }
   }
   if (eocd < 0) return;
-  const count = v.getUint16(eocd + 10, true);
+  let count = v.getUint16(eocd + 10, true);
   let p = v.getUint32(eocd + 16, true);
+  // ZIP64 (65,535 entries or more, as metaset writes then too): the count and
+  // the central directory's offset are in the ZIP64 end record.
+  if (eocd >= 20 && v.getUint32(eocd - 20, true) === 0x07064b50) {
+    const z = Number(v.getBigUint64(eocd - 12, true));
+    if (z + 56 <= bytes.length && v.getUint32(z, true) === 0x06064b50) {
+      count = Number(v.getBigUint64(z + 32, true));
+      p = Number(v.getBigUint64(z + 48, true));
+    }
+  }
   for (let n = 0; n < count && p + 46 <= bytes.length; n++) {
     if (v.getUint32(p, true) !== 0x02014b50) break;
     const method = v.getUint16(p + 10, true);
-    const size = v.getUint32(p + 20, true);
-    const usize = v.getUint32(p + 24, true);
+    let size = v.getUint32(p + 20, true);
+    let usize = v.getUint32(p + 24, true);
     const nameLen = v.getUint16(p + 28, true);
     const extraLen = v.getUint16(p + 30, true);
     const commentLen = v.getUint16(p + 32, true);
     const name = new TextDecoder().decode(bytes.subarray(p + 46, p + 46 + nameLen));
-    const local = v.getUint32(p + 42, true);
+    let local = v.getUint32(p + 42, true);
+    // The ZIP64 extra field holds, in this order, each of these that is 0xFFFFFFFF above.
+    for (let x = p + 46 + nameLen, xEnd = Math.min(bytes.length, x + extraLen); x + 4 <= xEnd;) {
+      const id = v.getUint16(x, true);
+      const len = v.getUint16(x + 2, true);
+      if (id === 0x0001) {
+        let q = x + 4;
+        const big = () => {
+          if (q + 8 > Math.min(xEnd, x + 4 + len)) return null;
+          const n64 = Number(v.getBigUint64(q, true));
+          q += 8;
+          return n64;
+        };
+        if (usize === 0xffffffff) usize = big() ?? usize;
+        if (size === 0xffffffff) size = big() ?? size;
+        if (local === 0xffffffff) local = big() ?? local;
+        break;
+      }
+      x += 4 + len;
+    }
     p += 46 + nameLen + extraLen + commentLen;
     if (local + 30 > bytes.length || v.getUint32(local, true) !== 0x04034b50) continue;
     const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);

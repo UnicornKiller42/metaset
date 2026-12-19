@@ -20,7 +20,7 @@
 //                                                extension blocks go)
 //   fileMetadata(bytes), stripFile(bytes)        any of the five, by its signature
 //
-// Kept on purpose: JFIF (APP0, but not a JFXX thumbnail), ICC colour
+// Kept on purpose: JFIF (APP0, without a thumbnail of its own or a JFXX one), ICC colour
 // profiles (APP2), SPIFF (APP8), JPEG XT (APP11), Adobe (APP14, it says how
 // the colours are stored), tables and scans, and the comment a
 // JPEG 2000 codestream may hold (it names the encoder, not a person). A
@@ -92,6 +92,9 @@ function jpegKind(d, marker, at, len) {
     return 'APP1';
   }
   if (marker === 0xe0 && head.startsWith('JFXX\0')) return 'thumbnail'; // a JFIF extension: a small copy, maybe from before a crop
+  // The JFIF header itself can carry an uncompressed thumbnail too (its
+  // width and height are the 13th and 14th bytes); stripJpeg keeps the header without it.
+  if (marker === 0xe0 && head.startsWith('JFIF\0') && len >= 16 && (d[at + 16] || d[at + 17])) return 'thumbnail';
   if (marker === 0xe2 && head.startsWith('MPF\0')) return 'MPF'; // offsets of pictures appended after the first
   if (marker === 0xe2 && head.startsWith('FPXR\0')) return 'FlashPix'; // Kodak, Casio, Samsung: camera data and a preview
   // APP3 to APP10 and APP15: camera makers' and apps' own data, such as
@@ -202,7 +205,10 @@ export function stripJpeg(d) {
   for (const [a, b, k, at, stray] of w.parts) {
     if (stray) continue;
     if (!k) pieces.push(d.subarray(a, b));
-    else if (k === 'EXIF' && !turned) {
+    else if (k === 'thumbnail' && latin(d, at + 4, 5) === 'JFIF\0') {
+      // The JFIF header stays, with no thumbnail (width and height 0).
+      pieces.push(new Uint8Array([0xff, 0xe0, 0, 16]), d.subarray(at + 4, at + 16), new Uint8Array([0, 0]));
+    } else if (k === 'EXIF' && !turned) {
       turned = true;
       const v = orientation(d.subarray(at + 10, b));
       if (v) {
