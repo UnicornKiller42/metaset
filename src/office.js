@@ -1129,6 +1129,43 @@ function printerWarnings(pkg) {
   }];
 }
 
+// ---------------------------------------------------------------- the macOS text system's generator
+
+// TextEdit, textutil and other apps that save Word files through the macOS
+// text system add docProps/meta.xml, outside the content types, with
+// <generator>CocoaOOXMLWriter/2685.7</generator>: the writer and its build,
+// which can tell the macOS release. Word does not read it.
+const COCOA_META = /^docProps\/meta\.xml$/i;
+const generatorRe = () => /<((?:[\w.-]+:)?)generator(?=[\s>])[^>]*>([^<]*)<\/\1generator\s*>/g;
+
+function generatorWarnings(pkg, warnings) {
+  const parts = [];
+  const found = [];
+  for (const e of xmlParts(pkg, COCOA_META)) {
+    const t = safeText(pkg, e, warnings);
+    const names = [...t.matchAll(generatorRe())].map((m) => unescapeXml(m[2]).trim()).filter(filled);
+    if (!names.length) continue;
+    parts.push(e.name);
+    pushAll(found, names);
+  }
+  if (!parts.length) return [];
+  const list = uniq(found);
+  return [{
+    type: 'app-generator',
+    message: `The file names the macOS text system that wrote it (${list.join(', ')}); metaset leaves it out when you remove everything or change Made with.`,
+    parts,
+    names: [],
+    generators: list,
+    count: list.length,
+  }];
+}
+
+// The part's text without its generator elements, or null if it has none.
+function withoutGenerator(text) {
+  const out = text.replace(generatorRe(), '');
+  return out === text ? null : out;
+}
+
 // The DEVMODE without the printer's name and the driver's private data, or
 // null if it has neither (or is not a DEVMODE).
 function withoutPrinter(d) {
@@ -1176,6 +1213,7 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   pushAll(warnings, reservedByWarnings(pkg, warnings));
   pushAll(warnings, refreshedByWarnings(pkg, warnings));
   pushAll(warnings, printerWarnings(pkg));
+  pushAll(warnings, generatorWarnings(pkg, warnings));
   return {
     kind,
     core,
@@ -1815,6 +1853,8 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     [WORKBOOK_PARTS, options.keepSavedFolder, withoutSavedFolder],
     [WORKBOOK_PARTS, options.keepReservedBy, withoutReservedBy],
     [PIVOT_PARTS, options.keepRefreshedBy, withoutRefreshedBy],
+    // The macOS text system's name and build: with removeAll, or once Made with changes.
+    [COCOA_META, !removeAll && !has(changes.app, 'Application'), withoutGenerator],
   ].filter(([, keep]) => !keep);
   if (partFixes.length) {
     for (const e of pkg.zip.entries) {

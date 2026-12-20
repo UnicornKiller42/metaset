@@ -157,6 +157,10 @@ const OFFICE_TEXT = {
     const shown = (w.printers ?? []).slice(0, 2).join(', ');
     return `The print setup names the printer it was last set up for${shown ? `, ${shown},` : ''} which can name a company, an office or a computer, and the printer driver can add its own data, sometimes with a user name. metaset leaves both out of the new copy; paper size and the rest of the print setup stay.`;
   },
+  'app-generator': (w) => {
+    const shown = (w.generators ?? []).slice(0, 2).join(', ');
+    return `The file names the macOS text system that wrote it${shown ? `, ${shown}` : ''}, as files from TextEdit and other Mac apps do, and its version can tell the macOS release. “Remove everything” leaves it out, as does changing “Made with”.`;
+  },
   'custom-xml': (w) => `The file has ${plural(w.parts?.length ?? 0, 'a custom XML part', '# custom XML parts')}, which add-ins such as SharePoint use to store their own data, and ${plural(w.parts?.length ?? 0, 'it', 'they')} can hold names or other details. metaset keeps ${plural(w.parts?.length ?? 0, 'it', 'them')} as ${plural(w.parts?.length ?? 0, 'it is', 'they are')}.`,
   // One note for all of each kind: w.all is every warning of that kind.
   'bad-date': (w) => {
@@ -294,6 +298,7 @@ const HIDDEN_LABEL = {
   'reserved-by': 'name on the password to modify',
   'refreshed-by': 'name on the pivot table refresh',
   printer: 'name of the printer',
+  'app-generator': 'name of the macOS text system',
   'embedded-files': 'attached files',
   javascript: 'scripts',
   thumbnail: 'picture of the first page',
