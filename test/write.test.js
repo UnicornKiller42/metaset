@@ -313,13 +313,13 @@ describe('options and edge cases', () => {
     });
   });
 
-  test('signed input: read reports signed, write is allowed', () => {
+  test('signed input: read reports signed, write is allowed and leaves the signature out', () => {
     const input = signedPdf();
     assert.equal(readMetadata(input).signed, true);
     assert.equal(readMetadata(FIXTURES.basic.pdf()).signed, false);
     const out = writeMetadata(input, { info: { Author: 'Someone Else' } });
     assert.equal(readMetadata(out).info.Author, 'Someone Else');
-    assert.equal(readMetadata(out).signed, true);
+    assert.equal(readMetadata(out).signed, false);
   });
 
   test('not a PDF: a clear error', () => {

@@ -179,6 +179,11 @@ const PDF_TEXT = {
   'page-app-data': (w) => `${plural(w.count, 'A page', '# pages')} in this PDF ${plural(w.count, 'keeps', 'keep')} private data from the app that made ${plural(w.count, 'it', 'them')}, such as an editable copy or a last-changed date. metaset leaves this out of the new copy.`,
   'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
   'image-camera-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or Photoshop data, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
+  'thread-info': (w) => {
+    const names = namesOf(w);
+    const dated = datedText(w.dates);
+    return `${plural(w.count, 'An article thread in this PDF keeps', '# article threads in this PDF keep')} ${plural(w.count, 'its', 'their')} own author and dates${names ? `: ${names}` : ''}${dated ? `,${dated}` : ''}. Acrobat fills these in when someone adds an article. metaset leaves them out of the new copy and keeps only the title.`;
+  },
   'figure-info': (w) => {
     const names = namesOf(w);
     const files = (w.files ?? []).slice(0, 2).join(', ');
@@ -192,6 +197,7 @@ const HIDDEN_LABEL = {
   'image-xmp': 'XMP metadata on images',
   'image-camera-data': 'camera data in images',
   'figure-info': 'details of included figures',
+  'thread-info': 'author and dates of article threads',
   'embedded-documents': 'metadata of embedded documents',
   'local-file-links': 'links to files on this computer',
   'saved-folder': 'folder it was saved in',

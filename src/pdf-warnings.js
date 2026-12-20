@@ -3,9 +3,10 @@
 // form fields, document JavaScript, app private data on pages, XMP on
 // images, camera data (EXIF and the like) inside JPEG images, and the Info
 // that pdfTeX and LuaTeX copy from an included PDF figure (/PTEX.InfoDict,
-// /PTEX.FileName). Read only: this module reports them. The writer leaves
-// out /PieceInfo, /LastModified, nested XMP, the camera data and the figure
-// Info, and on request (opt-in options of
+// /PTEX.FileName), and the author and dates of article threads (/I). Read
+// only: this module reports them. The writer leaves out /PieceInfo,
+// /LastModified, nested XMP, the camera data, the figure Info and all of a
+// thread's /I but its title, and on request (opt-in options of
 // writeMetadata) changes comment authors or removes attachments and scripts.
 //
 //   pdfWarnings(doc) -> [{ type, message, names, count, ...extra }]
@@ -15,6 +16,7 @@
 import { PDFDict, PDFName, PDFRef, PDFStream, PDFString } from './objects.js';
 import { decodeText, parsePdfDate, partsToIso } from './text.js';
 import { imageCodec, imageDataMetadata } from './image-meta.js';
+import { isLimitError } from './document.js';
 
 const MAX_DEPTH = 64;
 const MAX_NODES = 100000;
@@ -25,6 +27,40 @@ export const MARKUP = new Set([
   'Text', 'FreeText', 'Line', 'Square', 'Circle', 'Polygon', 'PolyLine', 'Highlight', 'Underline', 'Squiggly',
   'StrikeOut', 'Stamp', 'Caret', 'Ink', 'FileAttachment', 'Sound', 'Redact', 'Projection',
 ]);
+
+// The picture file inside an image stream: { codec ('jpeg' or 'jpx'), data,
+// wrapped, parms }. Also when ASCII85, ASCIIHex or Flate wraps the picture
+// before its own filter (ReportLab writes JPEGs as [/ASCII85Decode
+// /DCTDecode]): data is then unwrapped, wrapped is true, and parms is the
+// picture filter's own /DecodeParms as written (undefined for none). A
+// /DecodeParms that is one dictionary, not an array, applies to every
+// filter, as in pdf.js. null for any other stream, or one that won't decode.
+const WRAPPERS = new Set(['ASCII85Decode', 'A85', 'ASCIIHexDecode', 'AHx', 'FlateDecode', 'Fl']);
+export function imagePayload(doc, s) {
+  const f = doc.resolve(s.dict.get('Filter'));
+  const list = (Array.isArray(f) ? f : [f]).map((x) => doc.resolve(x));
+  const codec = imageCodec(list.at(-1));
+  if (!codec) return null;
+  if (list.length === 1) return { codec, data: s.data, wrapped: false };
+  if (!list.slice(0, -1).every((x) => x instanceof PDFName && WRAPPERS.has(x.name))) return null;
+  const raw = s.dict.get('DecodeParms') ?? s.dict.get('DP');
+  const parms = doc.resolve(raw);
+  const outer = new PDFDict(new Map([['Filter', list.slice(0, -1)]]));
+  let own;
+  if (Array.isArray(parms)) {
+    outer.set('DecodeParms', parms.slice(0, -1));
+    own = parms.at(-1) ?? undefined;
+  } else if (parms instanceof PDFDict) {
+    outer.set('DecodeParms', parms);
+    own = raw;
+  }
+  try {
+    return { codec, data: doc.decodeStream(new PDFStream(outer, s.data)), wrapped: true, parms: own };
+  } catch (err) {
+    if (isLimitError(err)) throw err;
+    return null;
+  }
+}
 
 const uniq = (a) => [...new Set(a.filter((x) => x != null && x !== ''))];
 
@@ -172,7 +208,8 @@ function imageFindings(doc, pages) {
   const kinds = new Set();
   const seen = new Set();
   const inData = (s, id) => {
-    const k = imageDataMetadata(imageCodec(doc.resolve(s.dict.get('Filter'))), s.data);
+    const p = imagePayload(doc, s);
+    const k = p ? imageDataMetadata(p.codec, p.data) : [];
     if (k.length) camera.add(id);
     for (const x of k) kinds.add(x);
   };
@@ -314,6 +351,31 @@ export function pdfWarnings(doc) {
       message: `The document has ${nScripts === 1 ? 'a script' : `${nScripts} scripts`} (JavaScript); metaset keeps them unless asked to remove them.`,
       names: [],
       count: nScripts,
+    });
+  }
+
+  // ---- article threads with their own Info (dropped on save, but the title)
+  const threadList = doc.resolve(catalog.get('Threads'));
+  const threadNames = [];
+  const threadDates = [];
+  let nThreads = 0;
+  for (const t of Array.isArray(threadList) ? threadList.slice(0, MAX_NODES) : []) {
+    const td = doc.resolve(t);
+    const info = td instanceof PDFDict ? doc.resolve(td.get('I')) : null;
+    if (!(info instanceof PDFDict) || !info.keys().some((k) => k !== 'Title')) continue;
+    nThreads++;
+    threadNames.push(textOf(doc, info.get('Author')));
+    threadDates.push(dateOf(doc, info.get('CreationDate')), dateOf(doc, info.get('ModDate')));
+  }
+  if (nThreads) {
+    const names = uniq(threadNames);
+    warnings.push({
+      type: 'thread-info',
+      message: `${nThreads === 1 ? '1 article thread has its' : `${nThreads} article threads have their`} own information dictionary (/I)${names.length ? ' with an author' : ''}${listDates(threadDates)}; metaset leaves it out of the new copy, all but the title.`,
+      names,
+      count: nThreads,
+      dates: uniq(threadDates).sort(),
+      dropped: true,
     });
   }
 

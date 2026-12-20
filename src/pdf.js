@@ -13,6 +13,9 @@
 // The writer never appends an incremental update. It writes a new file
 // holding only the objects reachable from the new trailer, so earlier
 // revisions, the old Info dictionary and the old XMP packet are not in it.
+// A rewrite breaks any digital signature, so the copy leaves signatures out:
+// the signer's name, place, reason, contact, time and certificate go with
+// them (the signature field stays, unsigned).
 
 import { PDFDocument, PDFError, PDFLimitError, isLimitError } from './document.js';
 import {
@@ -20,8 +23,8 @@ import {
 } from './objects.js';
 import { DATE_STYLES, decodeText, encodeText, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
-import { MARKUP, pdfWarnings } from './pdf-warnings.js';
-import { imageCodec, stripImageData } from './image-meta.js';
+import { MARKUP, imagePayload, pdfWarnings } from './pdf-warnings.js';
+import { stripImageData } from './image-meta.js';
 
 export { PDFError };
 export { DATE_STYLES, decodeText, encodeText, parsePdfDate, pdfDateToIso, partsToIso, partsToPdf, toDateParts } from './text.js';
@@ -730,6 +733,10 @@ const randomHex = (n) => {
  *   xmp: true,             // write an XMP packet that matches Info; false: no /Metadata at all
  *   xmpIds: 'random',      // xmpMM IDs: 'random' (two lowercase uuids), 'word' (one
  *                          // uppercase GUID for both, as Word writes) or 'none'
+ *   (signatures: always left out. A signed field keeps its place but loses its
+ *   value (/V, the signature dictionary with /Name, /Location, /Reason,
+ *   /ContactInfo, /M and the certificate in /Contents); /Perms (DocMDP, UR3),
+ *   the /DSS validation data and the AcroForm /SigFlags go too.)
  *   pdfVersion: '1.3',     // the %PDF- header (default: the file's own); a higher
  *                          // catalog /Version is dropped so readers see this one
  *   dateStyle: 'standard', // how dates are written, see DATE_STYLES in text.js;
@@ -855,6 +862,26 @@ export function writeMetadata(bytes, changes = {}) {
     const d = doc.resolve(v);
     return d instanceof PDFDict && d.nameOf('S') === 'JavaScript';
   };
+  // A signature field: /FT /Sig, on the field or inherited from a parent.
+  const isSigField = (d) => {
+    for (let i = 0; d instanceof PDFDict && i < 32; i++) {
+      if (d.has('FT')) return d.nameOf('FT') === 'Sig';
+      d = doc.resolve(d.get('Parent'));
+    }
+    return false;
+  };
+
+  // Article threads (/Threads in the catalog). Each can carry its own
+  // information dictionary (/I) with the same keys as Info: Acrobat fills in
+  // the author and dates. Only the thread's title stays, unless removeAll.
+  const threadList = doc.resolve(catalog.get('Threads'));
+  const threads = new Set(Array.isArray(threadList) ? threadList.map((t) => doc.resolve(t)) : []);
+  const isThread = (d) => threads.has(d) || isName(d.get('Type'), 'Thread');
+  const threadInfo = (x) => {
+    const i = doc.resolve(x);
+    const title = !removeAll && i instanceof PDFDict ? doc.resolve(i.get('Title')) : null;
+    return title instanceof PDFString ? new PDFDict().set('Title', title) : null;
+  };
 
   // ---- objects reachable from the new catalog
   const dropped = new Set();
@@ -899,6 +926,11 @@ export function writeMetadata(bytes, changes = {}) {
         // pdfTeX/LuaTeX: an included PDF figure's own Info and file name
         if (k.startsWith('PTEX.') && !keepNestedXmp) continue;
         if ((k === 'PieceInfo' || k === 'LastModified') && !keepPieceInfo) continue;
+        if (k === 'I' && !keepNestedXmp && isThread(v)) {
+          const kept = threadInfo(x);
+          if (kept) out.set(k, kept);
+          continue;
+        }
         // Links to the files an image or form was placed from (OPI, reference
         // XObjects, Web Capture IDs): not drawn, often a folder path.
         if (xobject && (k === 'OPI' || k === 'Ref' || k === 'ID') && !keepPieceInfo) continue;
@@ -927,6 +959,10 @@ export function writeMetadata(bytes, changes = {}) {
             }
           }
         }
+        // The copy is not signed: a signature field loses its value (the
+        // signature dictionary), and the form its signature flags.
+        if (k === 'V' && isSigField(v)) continue;
+        if (k === 'SigFlags' && v.has('Fields')) continue;
         if (markup && k === 'T') {
           if (annotName) out.set(k, annotName);
           continue;
@@ -942,14 +978,26 @@ export function writeMetadata(bytes, changes = {}) {
     if (v instanceof PDFStream) {
       const sub = v.dict.nameOf('Subtype');
       // /Length is set below; an indirect one would leave its number object behind.
-      const dict = new PDFDict(new Map([...v.dict.map].filter(([k]) => k !== 'Length')));
-      const d = prune(dict, depth + 1, sub === 'Image' || sub === 'Form');
+      const map = new Map([...v.dict.map].filter(([k]) => k !== 'Length'));
       let data = v.data;
       if (!keepNestedXmp) {
         // EXIF and the like inside JPEG and JPEG 2000 data; thumbnails have no /Subtype.
-        const codec = sub === undefined || sub === 'Image' ? imageCodec(doc.resolve(v.dict.get('Filter'))) : null;
-        if (codec) data = stripImageData(codec, data) ?? data;
+        // A picture wrapped in ASCII85, ASCIIHex or Flate is written unwrapped,
+        // under its own filter alone (and its own /DecodeParms), when
+        // something comes out of it.
+        const pic = sub === undefined || sub === 'Image' ? imagePayload(doc, v) : null;
+        const clean = pic ? stripImageData(pic.codec, pic.data) : null;
+        if (clean) {
+          data = clean;
+          if (pic.wrapped) {
+            map.set('Filter', new PDFName(pic.codec === 'jpeg' ? 'DCTDecode' : 'JPXDecode'));
+            map.delete('DecodeParms');
+            map.delete('DP');
+            if (pic.parms != null) map.set('DecodeParms', pic.parms);
+          }
+        }
       }
+      const d = prune(new PDFDict(map), depth + 1, sub === 'Image' || sub === 'Form');
       d.set('Length', data.length);
       return new PDFStream(d, data);
     }
@@ -968,6 +1016,10 @@ export function writeMetadata(bytes, changes = {}) {
   }
   if (removeEmbeddedFiles) catalogIn.delete('Collection'); // a portfolio of the attached files
   if (removeJavaScript) catalogIn.delete('AA');
+  // Signature permissions and validation data (certificates, revocation
+  // answers) belong to signatures the copy no longer has.
+  catalogIn.delete('Perms');
+  catalogIn.delete('DSS');
   const newCatalog = prune(catalogIn);
   newCatalog.delete('Metadata');
   if (pdfVersion !== undefined) {

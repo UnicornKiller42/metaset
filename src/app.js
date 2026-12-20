@@ -166,7 +166,7 @@ function renderFlags() {
   if (flags.signed) {
     box.append(h('div', { class: 'finding', role: 'note' },
       h('p', { class: 'finding-title', text: 'This file has a digital signature.' }),
-      h('p', { text: 'Saving a new copy breaks the signature: the copy will no longer show as signed. Your original file keeps it.' })));
+      h('p', { text: 'Saving a new copy breaks the signature, so the copy leaves it out, with the signer’s name, place, reason, contact details, signing time and certificate. The signature field stays, unsigned. Your original file keeps the signature.' })));
   }
   const hidden = state.doc.hidden ?? [];
   for (const n of notes) {
