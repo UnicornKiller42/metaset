@@ -6,6 +6,7 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { readMetadata, writeMetadata } from '../src/pdf.js';
 import { PDFDocument } from '../src/document.js';
 import { PDFDict } from '../src/objects.js';
@@ -100,5 +101,25 @@ describe('signed PDFs: the copy leaves the signature out', () => {
     const r = await pdfjsRead(writeMetadata(signed(), {}));
     assert.equal(r.pages, 1);
     assert.match(r.text[0], /Signed contract/);
+  });
+
+  test('what the signature shows on the page stays, and the note in the app says so', () => {
+    const shown = makePdf([
+      {
+        objects: [
+          [1, '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [10 0 R] /SigFlags 3 >> >>'],
+          ...pages(['Signed contract']).map(([n, b]) => (n === 3 ? [n, b.replace('/Resources', '/Annots [10 0 R] /Resources')] : [n, b])),
+          [10, '<< /FT /Sig /T (Signature1) /V 11 0 R /Rect [0 0 200 50] /Subtype /Widget /P 3 0 R /AP << /N 12 0 R >> >>'],
+          [11, sigDict],
+          [12, stream('/Type /XObject /Subtype /Form /BBox [0 0 200 50]', 'BT 2 30 Td (Digitally signed by Jana Signer) Tj ET')],
+        ],
+        trailer: '/Root 1 0 R',
+      },
+    ]);
+    const out = writeMetadata(shown, {});
+    assert.notDeepEqual(findValue(out, 'Digitally signed by Jana Signer'), []);
+    assertAbsent(out, LEAKS.slice(1));
+    const app = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+    assert.match(app, /signature field stays, unsigned, and so does what it shows on the page, which can include the signer’s name/);
   });
 });

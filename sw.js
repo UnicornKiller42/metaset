@@ -6,7 +6,7 @@
 // revalidation when nothing changed), so a new deploy shows on the next
 // visit. The cache answers only when the network fails or is very slow.
 
-const CACHE_VERSION = 'v47';
+const CACHE_VERSION = 'v49';
 const CACHE_NAME = `metaset-${CACHE_VERSION}`;
 const NETWORK_TIMEOUT_MS = 4000;
 

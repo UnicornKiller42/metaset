@@ -839,7 +839,7 @@ function embeddedWarnings(pkg, depth, warnings) {
   if (docs.length) {
     out.push({
       type: 'embedded-documents',
-      message: `${docs.length === 1 ? '1 embedded document keeps its' : `${docs.length} embedded documents keep their`} own author, company and dates (the spreadsheet behind a chart, for example); metaset leaves ${docs.length === 1 ? 'it' : 'them'} out of the new copy.`,
+      message: `${docs.length === 1 ? '1 embedded document keeps its' : `${docs.length} embedded documents keep their`} own metadata, which can include an author, a company and dates (the spreadsheet behind a chart, for example); metaset leaves ${docs.length === 1 ? 'it' : 'them'} out of the new copy.`,
       parts: docs,
       names: uniq(names),
       count: docs.length,

@@ -122,7 +122,7 @@ const OFFICE_TEXT = {
   },
   'embedded-documents': (w) => {
     const names = namesOf(w);
-    return `${plural(w.count, 'A document embedded in this one', '# documents embedded in this one')} (such as the spreadsheet behind a chart) ${plural(w.count, 'keeps its', 'keep their')} own author, company and dates${names ? `: ${names}` : ''}. metaset leaves this out of the new copy.`;
+    return `${plural(w.count, 'A document embedded in this one', '# documents embedded in this one')} (such as the spreadsheet behind a chart) ${plural(w.count, 'keeps its', 'keep their')} own metadata, which can include an author, a company and dates${names ? `. ${plural(w.count, 'It names', 'They name')} ${names}` : ''}. metaset leaves this out of the new copy.`;
   },
   'local-file-links': (w) => {
     const shown = (w.targets ?? []).slice(0, 2).join(', ');
@@ -167,6 +167,23 @@ const datedText = (dates) => {
   return d.length === 1 ? ` dated ${d[0]}` : ` dated between ${d[0]} and ${d.at(-1)}`;
 };
 
+// What an article thread's own /I holds besides its title, in words:
+// "author, subject and dates". keys: the /I keys other than Title.
+const THREAD_WORDS = [
+  ['author', ['Author']],
+  ['subject', ['Subject']],
+  ['keywords', ['Keywords']],
+  ['app names', ['Creator', 'Producer']],
+  ['dates', ['CreationDate', 'ModDate']],
+];
+const threadDetails = (keys) => {
+  if (!keys) return 'author and dates';
+  const words = THREAD_WORDS.filter(([, ks]) => ks.some((k) => keys.includes(k))).map(([word]) => word);
+  if (keys.some((k) => !THREAD_WORDS.some(([, ks]) => ks.includes(k)))) words.push('other details');
+  if (!words.length) return 'details';
+  return words.length === 1 ? words[0] : `${words.slice(0, -1).join(', ')} and ${words.at(-1)}`;
+};
+
 const PDF_TEXT = {
   'annotation-authors': (w) => {
     const names = namesOf(w);
@@ -192,12 +209,13 @@ const PDF_TEXT = {
   'thread-info': (w) => {
     const names = namesOf(w);
     const dated = datedText(w.dates);
-    return `${plural(w.count, 'An article thread in this PDF keeps', '# article threads in this PDF keep')} ${plural(w.count, 'its', 'their')} own author and dates${names ? `: ${names}` : ''}${dated ? `,${dated}` : ''}. Acrobat fills these in when someone adds an article. metaset leaves them out of the new copy and keeps only the title.`;
+    const what = threadDetails(w.keys);
+    return `${plural(w.count, 'An article thread in this PDF keeps', '# article threads in this PDF keep')} ${plural(w.count, 'its', 'their')} own ${what}${names ? `: ${names}` : ''}${dated ? `,${dated}` : ''}. Acrobat fills in the author and dates when someone adds an article. metaset leaves these details out of the new copy and keeps only the title.`;
   },
   'figure-info': (w) => {
     const names = namesOf(w);
     const files = (w.files ?? []).slice(0, 2).join(', ');
-    return `${plural(w.count, 'A figure in this PDF keeps', '# figures in this PDF keep')} the author, dates and file name of the PDF ${plural(w.count, 'it was', 'they were')} made from${names || files ? ` (${[names && `by ${names}`, files && `from ${files}`].filter(Boolean).join(', ')})` : ''}, because pdfTeX and LuaTeX copy them in. metaset leaves this out of the new copy.`;
+    return `${plural(w.count, 'A figure in this PDF keeps', '# figures in this PDF keep')} details of the PDF ${plural(w.count, 'it was', 'they were')} made from, such as its author, dates and file name${names || files ? ` (${[names && `by ${names}`, files && `from ${files}`].filter(Boolean).join(', ')})` : ''}, because pdfTeX and LuaTeX copy them in. metaset leaves this out of the new copy.`;
   },
 };
 
@@ -207,7 +225,7 @@ const HIDDEN_LABEL = {
   'image-xmp': 'XMP metadata on images',
   'image-camera-data': 'camera data in images',
   'figure-info': 'details of included figures',
-  'thread-info': 'author and dates of article threads',
+  'thread-info': 'details of article threads',
   'embedded-documents': 'metadata of embedded documents',
   'local-file-links': 'links to files on this computer',
   'saved-folder': 'folder it was saved in',

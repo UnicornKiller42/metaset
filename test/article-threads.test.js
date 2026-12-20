@@ -54,7 +54,27 @@ describe('article threads: their own author and dates', () => {
     const note = hiddenNotes([w], 'pdf')[0];
     assert.match(note.text, /2 article threads/);
     assert.match(note.text, /Jana Threadwriter/);
+    assert.match(note.text, /own author, subject, keywords, app names and dates:/);
     assert.equal(note.dropped, true);
+  });
+
+  test('the note names only what the threads hold', () => {
+    const pdf = makePdf([
+      {
+        objects: [
+          [1, '<< /Type /Catalog /Pages 2 0 R /Threads [10 0 R] >>'],
+          ...pages(['Article page']),
+          [10, '<< /Type /Thread /F 11 0 R /I << /Title (Story) /Subject (Draft for the board) >> >>'],
+          [11, '<< /Type /Bead /T 10 0 R /N 11 0 R /V 11 0 R /P 3 0 R /R [0 0 612 792] >>'],
+        ],
+        trailer: '/Root 1 0 R',
+      },
+    ]);
+    const w = readMetadata(pdf).warnings.find((x) => x.type === 'thread-info');
+    assert.deepEqual(w.keys, ['Subject']);
+    const note = hiddenNotes([w], 'pdf')[0];
+    assert.match(note.text, /keeps its own subject\./);
+    assert.doesNotMatch(note.text, /own author/);
   });
 
   test('a save keeps only the titles, and the threads still work', async () => {

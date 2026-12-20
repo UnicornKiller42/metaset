@@ -3,7 +3,7 @@
 // form fields, document JavaScript, app private data on pages, XMP on
 // images, camera data (EXIF and the like) inside JPEG images, and the Info
 // that pdfTeX and LuaTeX copy from an included PDF figure (/PTEX.InfoDict,
-// /PTEX.FileName), and the author and dates of article threads (/I). Read
+// /PTEX.FileName), and the details article threads keep (/I). Read
 // only: this module reports them. The writer leaves out /PieceInfo,
 // /LastModified, nested XMP, the camera data, the figure Info and all of a
 // thread's /I but its title, and on request (opt-in options of
@@ -358,12 +358,14 @@ export function pdfWarnings(doc) {
   const threadList = doc.resolve(catalog.get('Threads'));
   const threadNames = [];
   const threadDates = [];
+  const threadKeys = new Set();
   let nThreads = 0;
   for (const t of Array.isArray(threadList) ? threadList.slice(0, MAX_NODES) : []) {
     const td = doc.resolve(t);
     const info = td instanceof PDFDict ? doc.resolve(td.get('I')) : null;
     if (!(info instanceof PDFDict) || !info.keys().some((k) => k !== 'Title')) continue;
     nThreads++;
+    for (const k of info.keys()) if (k !== 'Title') threadKeys.add(k);
     threadNames.push(textOf(doc, info.get('Author')));
     threadDates.push(dateOf(doc, info.get('CreationDate')), dateOf(doc, info.get('ModDate')));
   }
@@ -375,6 +377,7 @@ export function pdfWarnings(doc) {
       names,
       count: nThreads,
       dates: uniq(threadDates).sort(),
+      keys: [...threadKeys].sort(),
       dropped: true,
     });
   }

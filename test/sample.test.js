@@ -47,7 +47,7 @@ describe('sample file', () => {
     assert.deepEqual(w['figure-info'].files, [FIGURE.file]);
     const doc = await openFile('jane-doe-cv.pdf', sampleBytes());
     assert.match(doc.notes[1], /^An image in this PDF carries camera data inside the picture file/);
-    assert.match(doc.notes[2], /^A figure in this PDF keeps the author, dates and file name of the PDF it was made from/);
+    assert.match(doc.notes[2], /^A figure in this PDF keeps details of the PDF it was made from, such as its author, dates and file name/);
     assert.ok(doc.notes[2].includes(FIGURE.file));
     for (const n of doc.notes) assert.doesNotMatch(n, /safe/i);
     const found = checkGone(sampleBytes(), [PHOTO.make, PHOTO.serial, PHOTO.software, FIGURE.creator, 'jdoe']);

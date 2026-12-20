@@ -215,7 +215,7 @@ describe('embedded documents', () => {
   test('the notes in the app', async () => {
     const doc = await openFile('cv.docx', cv());
     const notes = Object.fromEntries(doc.hidden.map((n) => [n.type, n]));
-    assert.match(notes['embedded-documents'].text, /^A document embedded in this one \(such as the spreadsheet behind a chart\) keeps its own author, company and dates: Jane Inner, Jane Inner Editor, Jane Deep\. metaset leaves this out of the new copy\.$/);
+    assert.match(notes['embedded-documents'].text, /^A document embedded in this one \(such as the spreadsheet behind a chart\) keeps its own metadata, which can include an author, a company and dates\. It names Jane Inner, Jane Inner Editor, Jane Deep\. metaset leaves this out of the new copy\.$/);
     assert.equal(notes['embedded-documents'].dropped, true);
     assert.match(notes['embedded-files'].text, /1 of them is an OLE object/);
     assert.match(notes['local-file-links'].text, /^4 links in this document point to files on the computer it was made on/);
