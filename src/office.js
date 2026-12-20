@@ -564,9 +564,10 @@ function showTarget(t) {
 }
 
 // The file name alone (and any #fragment): Word and Excel look for it next to
-// the document, as for any relative link.
-function shortTarget(t) {
-  const hash = t.indexOf('#');
+// the document, as for any relative link. A picture's path has no fragment
+// (fragment false): a '#' there is part of a folder or file name.
+function shortTarget(t, fragment = true) {
+  const hash = fragment ? t.indexOf('#') : -1;
   const path = hash >= 0 ? t.slice(0, hash) : t;
   let base = path.split(/[\\/]/).filter(Boolean).pop() ?? '';
   if (base.includes(':') && isHfsPath(base)) base = base.split(':').filter(Boolean).pop() ?? '';
@@ -746,7 +747,7 @@ const picturePaths = (t) => {
 };
 const shortenPicturePaths = (t) => {
   if (!/docPr|cNvPr|imagedata|<(?:[\w.-]+:)?shape\b/.test(t)) return t;
-  return t.replace(pictureTagRe(), (tag) => editTagAttrs(tag, (k, v) => (PICTURE_ATTRS.has(k) && v && isPicturePath(v) ? shortTarget(v) : undefined)));
+  return t.replace(pictureTagRe(), (tag) => editTagAttrs(tag, (k, v) => (PICTURE_ATTRS.has(k) && v && isPicturePath(v) ? shortTarget(v, false) : undefined)));
 };
 
 // [{ part, target }] for the local external links in the package's rels
@@ -1055,11 +1056,12 @@ const DM_NAME_BYTES = 64; // dmDeviceName, WCHAR[32]
 const DM_MIN_SIZE = 72; // up to dmFields
 
 // { name, size, extra } for a DEVMODEW, or null when the bytes are not one.
+// Driver data cut off at the end counts as far as it goes.
 function devmode(d) {
   if (d.length < DM_MIN_SIZE) return null;
   const size = d[68] | (d[69] << 8);
-  const extra = d[70] | (d[71] << 8);
-  if (size < DM_MIN_SIZE || size + extra > d.length) return null;
+  const extra = Math.min(d[70] | (d[71] << 8), d.length - size);
+  if (size < DM_MIN_SIZE || size > d.length) return null;
   let name = '';
   for (let i = 0; i < DM_NAME_BYTES; i += 2) {
     const c = d[i] | (d[i + 1] << 8);
