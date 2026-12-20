@@ -521,12 +521,13 @@ const filled = (v) => v != null && v !== '';
 const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some((k) => filled(m.app[k])) || Object.keys(m.custom).length > 0 || (m.titleCopies ?? []).length > 0;
 
 // Does an embedded package (its readOfficeMetadata result) need rewriting?
-function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy, keepRefreshedBy }) {
+function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy, keepRefreshedBy, keepPrinter }) {
   return hasProps(m) || m.warnings.some((w) => w.type === 'embedded-documents'
     || (w.type === 'image-camera-data' && !keepImageMeta)
     || (w.type === 'saved-folder' && !keepSavedFolder)
     || (w.type === 'reserved-by' && !keepReservedBy)
     || (w.type === 'refreshed-by' && !keepRefreshedBy)
+    || (w.type === 'printer' && !keepPrinter)
     || (w.type === 'local-file-links' && shorten)
     || (w.type === 'thumbnail' && removeThumbnail));
 }
@@ -789,7 +790,7 @@ function embeddedWarnings(pkg, depth, warnings) {
       continue;
     }
     const w = Object.fromEntries(m.warnings.map((x) => [x.type, x]));
-    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data'] || w['saved-folder'] || w['reserved-by'] || w['refreshed-by']) {
+    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data'] || w['saved-folder'] || w['reserved-by'] || w['refreshed-by'] || w.printer) {
       docs.push(e.name);
       names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []), ...(w['reserved-by']?.names ?? []), ...(w['refreshed-by']?.names ?? []));
     }
@@ -835,8 +836,8 @@ function embeddedWarnings(pkg, depth, warnings) {
 
 // ---------------------------------------------------------------- pictures
 
-// Pictures in the document (JPEG, PNG, JPEG 2000, WebP by their bytes, whatever the
-// name): word/media, xl/media, ppt/media, theme/media in .thmx, and deeper ones.
+// Pictures in the document (JPEG, PNG, JPEG 2000, WebP, GIF, SVG by their bytes,
+// whatever the name): word/media, xl/media, ppt/media, theme/media in .thmx, and deeper ones.
 const MEDIA_PARTS = /(?:^|\/)media\/[^/]+$/i;
 
 // Is a media part a picture? Its first bytes say so, without unpacking a
@@ -993,6 +994,72 @@ function withoutRefreshedBy(text) {
   return out === text ? null : out;
 }
 
+// ---------------------------------------------------------------- the printer a sheet was set up for
+
+// Excel and PowerPoint on Windows keep the print setup of each sheet or
+// deck in xl/printerSettings/*.bin (ppt/printerSettings/*.bin): a Windows
+// DEVMODE. It starts with the printer's name, 32 UTF-16 characters, often
+// a network name such as \\PRINT01\Finance-3rd-floor, and after the public
+// fields it can carry the driver's private data, where some drivers keep
+// the user name for job accounting or secure print. The name and that data
+// go; paper size, orientation, copies and the rest of the setup stay, and
+// every reference to the part stays valid. Excel picks the printer anew
+// when the name matches none it knows.
+const PRINTER_PARTS = /^(?:xl|ppt|word)\/printerSettings\/[^/]+\.bin$/i;
+const DM_NAME_BYTES = 64; // dmDeviceName, WCHAR[32]
+const DM_MIN_SIZE = 72; // up to dmFields
+
+// { name, size, extra } for a DEVMODEW, or null when the bytes are not one.
+function devmode(d) {
+  if (d.length < DM_MIN_SIZE) return null;
+  const size = d[68] | (d[69] << 8);
+  const extra = d[70] | (d[71] << 8);
+  if (size < DM_MIN_SIZE || size + extra > d.length) return null;
+  let name = '';
+  for (let i = 0; i < DM_NAME_BYTES; i += 2) {
+    const c = d[i] | (d[i + 1] << 8);
+    if (c === 0) break;
+    if (c < 0x20 || (c >= 0xd800 && c <= 0xdfff)) return null; // not text: not a DEVMODE
+    name += String.fromCharCode(c);
+  }
+  return { name, size, extra };
+}
+
+function printerWarnings(pkg) {
+  const parts = [];
+  const printers = [];
+  for (const e of pkg.zip.entries) {
+    if (!PRINTER_PARTS.test(e.name)) continue;
+    const dm = devmode(e.read());
+    if (!dm || (!dm.name && !dm.extra)) continue;
+    parts.push(e.name);
+    printers.push(dm.name);
+  }
+  if (!parts.length) return [];
+  const list = uniq(printers);
+  return [{
+    type: 'printer',
+    message: `The print setup names the printer it was last set up for${list.length ? ` (${list.join(', ')})` : ''}; metaset leaves the printer's name and its driver's private data out of the new copy.`,
+    parts,
+    names: [],
+    printers: list,
+    count: parts.length,
+    dropped: true,
+  }];
+}
+
+// The DEVMODE without the printer's name and the driver's private data, or
+// null if it has neither (or is not a DEVMODE).
+function withoutPrinter(d) {
+  const dm = devmode(d);
+  if (!dm || (!dm.name && !dm.extra)) return null;
+  const out = d.slice(0, dm.size);
+  out.fill(0, 0, DM_NAME_BYTES);
+  out[70] = 0;
+  out[71] = 0;
+  return out;
+}
+
 // ---------------------------------------------------------------- public: read
 
 /**
@@ -1027,6 +1094,7 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   pushAll(warnings, savedFolderWarnings(pkg, warnings));
   pushAll(warnings, reservedByWarnings(pkg, warnings));
   pushAll(warnings, refreshedByWarnings(pkg, warnings));
+  pushAll(warnings, printerWarnings(pkg));
   return {
     kind,
     core,
@@ -1426,6 +1494,9 @@ function nextRelId(rels) {
  *                         // password to modify (by default it is taken out of xl/workbook.xml)
  *   keepRefreshedBy,      // keep the refreshedBy name in Excel's pivot caches, the person
  *                         // who refreshed a pivot table last (by default it is taken out)
+ *   keepPrinter,          // keep the printer's name and the driver's private data in
+ *                         // xl/printerSettings and ppt/printerSettings (by default they go;
+ *                         // the rest of the print setup stays)
  * }
  * Only the parts these change are rewritten; every other part is copied byte for byte.
  */
@@ -1681,6 +1752,16 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
+  // The printer's name and its driver's private data in the print setup.
+  if (!options.keepPrinter) {
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!PRINTER_PARTS.test(e.name) || removed.has(key) || replaced.has(key)) continue;
+      const out = withoutPrinter(e.read());
+      if (out) replaced.set(key, out);
+    }
+  }
+
   if (relsChanged) replaced.set('_rels/.rels', toXmlBytes(relsTree));
   if (ctChanged) replaced.set('[content_types].xml', toXmlBytes(ctRoot));
   if (relsChanged && !relsRoot) added.push('_rels/.rels');
@@ -1696,9 +1777,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       try {
         const d = e.read();
         const m = readOfficeMetadata(d, { depth: depth + 1 });
-        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder, keepReservedBy: !!options.keepReservedBy, keepRefreshedBy: !!options.keepRefreshedBy })) continue;
+        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder, keepReservedBy: !!options.keepReservedBy, keepRefreshedBy: !!options.keepRefreshedBy, keepPrinter: !!options.keepPrinter })) continue;
         replaced.set(key, writeOfficeMetadata(d, {}, {
-          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, keepReservedBy: options.keepReservedBy, keepRefreshedBy: options.keepRefreshedBy, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
+          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, keepReservedBy: options.keepReservedBy, keepRefreshedBy: options.keepRefreshedBy, keepPrinter: options.keepPrinter, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
         }));
       } catch (err) {
         if (err instanceof ZipLimitError) throw err;

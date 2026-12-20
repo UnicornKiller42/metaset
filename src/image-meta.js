@@ -5,7 +5,8 @@
 // picture, and PDF readers ignore it. A PNG (in Office media parts) keeps
 // text in tEXt, zTXt and iTXt chunks (Author, Software, XMP) and EXIF in eXIf,
 // a WebP keeps EXIF and XMP in chunks of their own, and a GIF keeps XMP,
-// Photoshop and IPTC data in application extensions and text in comments.
+// Photoshop and IPTC data in application extensions and text in comments,
+// and an SVG keeps <metadata> and Inkscape's file names and paths.
 //
 //   jpegMetadata(bytes) -> ['EXIF', 'XMP', ...]  what a JPEG carries ([] if none)
 //   stripJpeg(bytes)    -> Uint8Array | null     without it; null: nothing to
@@ -18,7 +19,9 @@
 //                                                flags and RIFF size follow)
 //   gifMetadata(bytes), stripGif(bytes)          the same for GIF (whole
 //                                                extension blocks go)
-//   fileMetadata(bytes), stripFile(bytes)        any of the five, by its signature
+//   svgMetadata(bytes), stripSvg(bytes)          the same for SVG (elements
+//                                                and attributes are cut out)
+//   fileMetadata(bytes), stripFile(bytes)        any of the six, by its signature
 //
 // Kept on purpose: JFIF (APP0, without a thumbnail of its own or a JFXX one), ICC colour
 // profiles (APP2), SPIFF (APP8), JPEG XT (APP11), Adobe (APP14, it says how
@@ -504,9 +507,89 @@ export function stripGif(d) {
   return concat(w.parts.filter(([, , k]) => !k).map(([a, b]) => d.subarray(a, b)));
 }
 
+// ---------------------------------------------------------------- SVG
+
+// Office (365 and 2019 on) keeps an inserted SVG as it is, next to a PNG it
+// draws from it. Inkscape writes the drawing's file name and folders into
+// the root element (sodipodi:docname, the older sodipodi:docbase, and
+// sodipodi:absref and inkscape:export-filename, which can be full paths) and
+// an RDF <metadata> block with the creator, rights and title; Illustrator
+// puts XMP in <metadata> and, with "Preserve Illustrator Editing", its own
+// copy of the drawing in <i:pgf>. None of it is drawn. Those elements and
+// attributes go; comments (they name the app), the drawing and every other
+// byte stay. The bytes are cut, not decoded and encoded again, so any
+// encoding the file declares stays as it was.
+const SVG_ELEMENTS = new Map([['metadata', 'SVG metadata'], ['i:pgf', 'Illustrator data']]);
+const SVG_PATH_ATTR = /\s+(?:sodipodi:(?:docname|docbase|absref)|inkscape:export-filename)\s*=\s*(?:"[^"]*"|'[^']*')/g;
+// Comments, CDATA, processing instructions, the DOCTYPE (with its internal
+// subset) and tags, whose attribute values may hold '>'.
+const SVG_TOKEN = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE(?:[^>[]|\[[\s\S]*?\])*>|<(\/?)([^\s/>!?]+)(?:[^>"']|"[^"]*"|'[^']*')*>/g;
+
+// One character per byte, so string offsets are byte offsets.
+const bytesText = (d) => {
+  let s = '';
+  for (let i = 0; i < d.length; i += 0x8000) s += String.fromCharCode(...d.subarray(i, i + 0x8000));
+  return s;
+};
+
+// The ranges that go: { cuts: [[start, end, kind]] } or null when it is not
+// an SVG we can walk (no <svg> root, or an element left open).
+function walkSvg(d) {
+  if (!(d instanceof Uint8Array)) return null;
+  const s = bytesText(d);
+  const cuts = [];
+  let root = null;
+  let open = null; // { name, start, depth } of an element that goes
+  SVG_TOKEN.lastIndex = 0;
+  for (let m; (m = SVG_TOKEN.exec(s));) {
+    const [tag, slash, name] = m;
+    if (!name) continue;
+    const end = m.index + tag.length;
+    const empty = !slash && tag.endsWith('/>');
+    if (open) {
+      if (name === open.name && !empty) open.depth += slash ? -1 : 1;
+      if (open.depth === 0) {
+        if (/\S/.test(s.slice(open.inner, m.index))) cuts.push([open.start, end, open.kind]);
+        open = null;
+      }
+      continue;
+    }
+    if (slash) continue;
+    if (root === null) root = name.replace(/^[^:]*:/, '');
+    const kind = SVG_ELEMENTS.get(name) ?? SVG_ELEMENTS.get(name.replace(/^[^:]*:/, ''));
+    if (kind) {
+      if (!empty) open = { name, start: m.index, inner: end, depth: 1, kind };
+      continue;
+    }
+    for (const a of tag.matchAll(SVG_PATH_ATTR)) cuts.push([m.index + a.index, m.index + a.index + a[0].length, 'file paths']);
+  }
+  if (root !== 'svg' || open) return null;
+  return { cuts };
+}
+
+export function svgMetadata(d) {
+  const w = walkSvg(d);
+  return w ? [...new Set(w.cuts.map(([, , k]) => k))] : [];
+}
+
+export function stripSvg(d) {
+  const w = walkSvg(d);
+  if (!w || !w.cuts.length) return null;
+  const pieces = [];
+  let p = 0;
+  for (const [a, b] of w.cuts) {
+    pieces.push(d.subarray(p, a));
+    p = b;
+  }
+  pieces.push(d.subarray(p));
+  return concat(pieces);
+}
+
 // ---------------------------------------------------------------- by signature
 
-// 'jpeg', 'png', 'jpx', 'webp', 'gif' or null, from the first 12 bytes.
+// 'jpeg', 'png', 'jpx', 'webp', 'gif', 'svg' or null, from the first 12
+// bytes. 'svg' is any text that starts with '<' (after a UTF-8 byte order
+// mark and spaces): svgMetadata and stripSvg check for the <svg> root.
 export const pictureType = (d) => {
   if (!(d instanceof Uint8Array) || d.length < 8) return null;
   if (d[0] === 0xff && d[1] === 0xd8) return 'jpeg';
@@ -514,11 +597,12 @@ export const pictureType = (d) => {
   if (latin(d, 4, 4) === 'jP  ') return 'jpx';
   if (d.length >= 12 && latin(d, 0, 4) === 'RIFF' && latin(d, 8, 4) === 'WEBP') return 'webp';
   if (/^GIF8[79]a$/.test(latin(d, 0, 6))) return 'gif';
+  if (/^(?:\xef\xbb\xbf)?\s*<[?!a-zA-Z_]/.test(latin(d, 0, 12))) return 'svg';
   return null;
 };
 const BY = {
   jpeg: [jpegMetadata, stripJpeg], png: [pngMetadata, stripPng], jpx: [jpxMetadata, stripJpx], webp: [webpMetadata, stripWebp],
-  gif: [gifMetadata, stripGif],
+  gif: [gifMetadata, stripGif], svg: [svgMetadata, stripSvg],
 };
 export const fileMetadata = (d) => (BY[pictureType(d)]?.[0](d) ?? []);
 export const stripFile = (d) => (BY[pictureType(d)]?.[1](d) ?? null);

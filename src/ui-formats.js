@@ -140,7 +140,11 @@ const OFFICE_TEXT = {
     const names = namesOf(w);
     return `${plural(w.count, 'A pivot table in this workbook names', '# pivot tables in this workbook name')} the person who last refreshed ${plural(w.count, 'it', 'them')}${names ? `, ${names}` : ''}. metaset leaves the name out of the new copy; the data and the refresh date stay.`;
   },
-  'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or a PNG's text, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
+  printer: (w) => {
+    const shown = (w.printers ?? []).slice(0, 2).join(', ');
+    return `The print setup names the printer it was last set up for${shown ? `, ${shown},` : ''} which can name a company, an office or a computer, and the printer driver can add its own data, sometimes with a user name. metaset leaves both out of the new copy; paper size and the rest of the print setup stay.`;
+  },
+  'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF, a PNG's text or an SVG's metadata, which can name a camera and its serial number, a place, an editing app, a person or a folder on their computer. metaset leaves this out of the new copy.`,
 };
 
 const plural = (n, one, many) => (n === 1 ? one : many.replace('#', String(n)));
@@ -203,6 +207,7 @@ const HIDDEN_LABEL = {
   'saved-folder': 'folder it was saved in',
   'reserved-by': 'name on the password to modify',
   'refreshed-by': 'name on the pivot table refresh',
+  printer: 'name of the printer',
   'embedded-files': 'attached files',
   javascript: 'scripts',
   thumbnail: 'picture of the first page',
