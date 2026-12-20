@@ -470,7 +470,9 @@ function findPeople(pkg, kind, depth = 0) {
     const names = [];
     for (const e of xmlParts(pkg, /^xl\/comments[^/]*\.xml$/i)) {
       const t = safeText(pkg, e, warnings);
-      const found = [...t.matchAll(/<(?:\w+:)?author>([^<]*)<\/(?:\w+:)?author>/g)].map((m) => unescapeXml(m[1]));
+      // "tc={GUID}" is not a name: it links a note to its threaded comment,
+      // whose author is in xl/persons (listed below).
+      const found = [...t.matchAll(/<(?:\w+:)?author>([^<]*)<\/(?:\w+:)?author>/g)].map((m) => unescapeXml(m[1])).filter((n) => !/^tc=/.test(n));
       parts.push(e.name);
       pushAll(names, found);
     }

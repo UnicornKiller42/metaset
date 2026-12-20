@@ -146,7 +146,7 @@ describe('the Word sample in the app', () => {
   test('precached, under a new cache version', () => {
     assert.ok(list.includes(NAME));
     assert.ok(list.includes('examples/jane-doe-cv.pdf'));
-    assert.match(sw, /const CACHE_VERSION = 'v53';/);
+    assert.match(sw, /const CACHE_VERSION = 'v55';/);
   });
 
   test('a second button opens it', () => {

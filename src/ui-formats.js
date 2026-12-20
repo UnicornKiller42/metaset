@@ -287,6 +287,8 @@ const HIDDEN_LABEL = {
   'thread-info': 'details of article threads',
   'embedded-documents': 'metadata of embedded documents',
   'custom-xml': 'custom XML parts',
+  'bad-date': 'unreadable dates',
+  'unreadable-part': 'unreadable parts',
   'local-file-links': 'links to files on this computer',
   'saved-folder': 'folder it was saved in',
   'reserved-by': 'name on the password to modify',
