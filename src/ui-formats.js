@@ -108,6 +108,8 @@ const PEOPLE_TEXT = {
   'tracked-change-authors': 'Tracked changes in this file name the people who made them',
   people: 'This file keeps a list of the people who commented or edited',
 };
+// Kinds that come once per field or part but get one note between them.
+const GROUPED = new Set(['bad-date', 'unreadable-part']);
 const OFFICE_TEXT = {
   thumbnail: () => 'The file keeps a small picture of its first page, as it looked when the file was last saved.',
   'embedded-files': (w) => {
@@ -122,7 +124,12 @@ const OFFICE_TEXT = {
   },
   'embedded-documents': (w) => {
     const names = namesOf(w);
-    return `${plural(w.count, 'A document embedded in this one', '# documents embedded in this one')} (such as the spreadsheet behind a chart) ${plural(w.count, 'keeps its', 'keep their')} own metadata, which can include an author, a company and dates${names ? `. ${plural(w.count, 'It names', 'They name')} ${names}` : ''}. metaset leaves this out of the new copy.`;
+    const kept = namesOf({ names: w.keptNames });
+    const keptText = kept
+      ? `Comments, tracked changes or a list of people inside ${w.count ? `${plural(w.keptCount ?? 1, 'an embedded document', '# embedded documents')}` : plural(w.keptCount ?? 1, 'a document embedded in this one', '# documents embedded in this one')} name ${kept}; metaset doesn't change those, so they stay in the embedded ${plural(w.keptCount ?? 1, 'document', 'documents')}.`
+      : '';
+    if (!w.count) return keptText;
+    return `${plural(w.count, 'A document embedded in this one', '# documents embedded in this one')} (such as the spreadsheet behind a chart) ${plural(w.count, 'keeps its', 'keep their')} own metadata, which can include an author, a company and dates${names ? `. ${plural(w.count, 'It names', 'They name')} ${names}` : ''}. metaset leaves this out of the new copy.${keptText ? ` ${keptText}` : ''}`;
   },
   'local-file-links': (w) => {
     const shown = (w.targets ?? []).slice(0, 2).join(', ');
@@ -150,9 +157,55 @@ const OFFICE_TEXT = {
     const shown = (w.printers ?? []).slice(0, 2).join(', ');
     return `The print setup names the printer it was last set up for${shown ? `, ${shown},` : ''} which can name a company, an office or a computer, and the printer driver can add its own data, sometimes with a user name. metaset leaves both out of the new copy; paper size and the rest of the print setup stay.`;
   },
+  'custom-xml': (w) => `The file has ${plural(w.parts?.length ?? 0, 'a custom XML part', '# custom XML parts')}, which add-ins such as SharePoint use to store their own data, and ${plural(w.parts?.length ?? 0, 'it', 'they')} can hold names or other details. metaset keeps ${plural(w.parts?.length ?? 0, 'it', 'them')} as ${plural(w.parts?.length ?? 0, 'it is', 'they are')}.`,
+  // One note for all of each kind: w.all is every warning of that kind.
+  'bad-date': (w) => {
+    const dates = w.all.map((x) => `the ${DATE_WORDS[x.field] ?? 'date'}${x.value ? ` (“${x.value}”)` : ''}`);
+    const n = dates.length;
+    return `${n === 1 ? 'One date' : `${n} dates`} in this file ${plural(n, "isn't", "aren't")} written as a date metaset can read: ${listText(dates)}. metaset shows ${plural(n, 'it', 'them')} as written and keeps ${plural(n, 'it', 'them')} that way unless you change or remove ${plural(n, 'it', 'them')}.`;
+  },
+  'unreadable-part': (w) => {
+    // Property parts are written anew, not copied, once a property in them
+    // changes; they get their own sentences.
+    const props = new Map(w.all.filter((x) => x.props).map((x) => [x.parts?.[0], x.props]));
+    const others = w.all.flatMap((x) => x.parts ?? []).filter((p) => !props.has(p));
+    const kinds = new Set(props.values());
+    const propsNote = ['core', 'app', 'custom'].filter((k) => kinds.has(k)).map(PROPS_NOTE).join(' ');
+    if (!others.length && propsNote) return propsNote;
+    const parts = [...new Set(others.map(partWords))];
+    const n = parts.length;
+    // Parts the name fixes would edit: those keep any name they hold.
+    const named = [...new Set(w.all.flatMap((x) => x.parts ?? []).filter((p) => RENAMED_PARTS.test(p)))];
+    const what = named.some((p) => /^word\//i.test(p)) ? 'comments or tracked changes' : 'comments';
+    const fixNote = named.length ? ` If you change the names on the ${what}, metaset can't change them in ${plural(named.length, 'that part', 'those parts')}, so any name in ${plural(named.length, 'it', 'them')} stays.` : '';
+    return `metaset couldn't read ${!n ? 'a part of this file' : n > 3 ? `${parts.slice(0, 3).join(', ')} and ${n - 3} more parts` : listText(parts)}, so it can't tell whether ${plural(Math.max(n, 1), 'that part names', 'those parts name')} anyone. metaset keeps ${plural(Math.max(n, 1), 'it', 'them')} unchanged in the new copy.${fixNote}${propsNote ? ` ${propsNote}` : ''}`;
+  },
   'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF, a PNG's text or an SVG's metadata, which can name a camera and its serial number, a place, an editing app, a person or a folder on their computer. metaset leaves this out of the new copy.`,
 };
 
+// An unreadable properties part: kept as it is until a property in it
+// changes, then written anew from what was set (custom.xml: left out when
+// removing everything).
+const PROPS_WORDS = { core: 'the main document properties, such as the title and author', app: 'the application properties, such as the company and manager', custom: 'the custom properties' };
+const PROPS_NOTE = (k) => `metaset couldn't read ${PROPS_WORDS[k]}, so it can't show them. ${k === 'custom'
+  ? 'If you remove everything, metaset leaves them out; if you change or add one, it writes them anew from what you set'
+  : 'If you change one of them or remove everything, metaset writes them anew from what you set'}, so none of the old values carry over; otherwise it keeps them unchanged.`;
+// The parts the comment and tracked-change name fixes edit.
+const RENAMED_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$|^xl\/comments[^/]*\.xml$|^xl\/persons\/[^/]+\.xml$|^ppt\/(?:commentAuthors|authors)\.xml$/i;
+const DATE_WORDS = { created: 'date it was created', modified: 'date it was last changed', lastPrinted: 'date it was last printed' };
+const listText = (a) => (a.length > 1 ? `${a.slice(0, -1).join(', ')} and ${a.at(-1)}` : (a[0] ?? ''));
+// A part of an Office file in plain words where that is easy, else its path.
+const PART_WORDS = [
+  [/^word\/document\.xml$/i, 'the main text'],
+  [/^word\/comments[^/]*\.xml$/i, 'the comments'],
+  [/^(?:word|xl|ppt)\/people\.xml$|^xl\/persons\//i, 'the list of people'],
+  [/^word\/(?:header|footer)\d*\.xml$/i, 'a header or footer'],
+  [/^word\/(?:footnotes|endnotes)\.xml$/i, 'the footnotes'],
+  [/^xl\/worksheets\//i, 'a worksheet'],
+  [/^ppt\/slides\/slide\d+\.xml$/i, 'a slide'],
+  [/^docProps\//i, 'the document properties'],
+];
+const partWords = (p) => PART_WORDS.find(([re]) => re.test(p))?.[1] ?? `the part ${p}`;
 const plural = (n, one, many) => (n === 1 ? one : many.replace('#', String(n)));
 const day = (iso) => String(iso).slice(0, 10);
 const namesOf = (w, max = 6) => {
@@ -202,7 +255,13 @@ const PDF_TEXT = {
       + ` ${plural(w.count, 'It keeps its', 'Each keeps its')} own name${dated ? ' and dates' : ''} and can carry ${plural(w.count, 'its', 'their')} own metadata${dated ? ` (${dated.trim()})` : ''}.`;
   },
   'form-fields': (w) => `${plural(w.count, 'A form field in this PDF is', '# form fields in this PDF are')} filled in. metaset doesn't change what is typed into them, so check the values before you send the file.`,
-  javascript: (w) => `This PDF contains ${plural(w.count, 'a script', '# scripts')} (JavaScript), which can run when the file is opened.`,
+  javascript: (w) => {
+    const other = w.other ?? 0;
+    const when = !other ? 'when the file is opened'
+      : other === w.count ? 'when someone clicks a link, uses a form field or turns to a page'
+        : 'when the file is opened, when someone clicks a link or uses a form field, or when a page is shown';
+    return `This PDF contains ${plural(w.count, 'a script', '# scripts')} (JavaScript), which can run ${when}. metaset keeps ${plural(w.count, 'it', 'them')} unless you remove ${plural(w.count, 'it', 'them')}.`;
+  },
   'page-app-data': (w) => `${plural(w.count, 'A page', '# pages')} in this PDF ${plural(w.count, 'keeps', 'keep')} private data from the app that made ${plural(w.count, 'it', 'them')}, such as an editable copy or a last-changed date. metaset leaves this out of the new copy.`,
   'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
   'image-camera-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or Photoshop data, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
@@ -227,6 +286,7 @@ const HIDDEN_LABEL = {
   'figure-info': 'details of included figures',
   'thread-info': 'details of article threads',
   'embedded-documents': 'metadata of embedded documents',
+  'custom-xml': 'custom XML parts',
   'local-file-links': 'links to files on this computer',
   'saved-folder': 'folder it was saved in',
   'reserved-by': 'name on the password to modify',
@@ -323,6 +383,8 @@ export function fixOptions(kind, fixes, author = '') {
 export function hiddenNotes(warnings, kind = 'office') {
   const out = [];
   const offered = new Set();
+  const unknown = new Set();
+  const grouped = new Set();
   const withFix = (w, note) => {
     const fix = fixFor(w, kind);
     if (fix && !offered.has(fix.id)) {
@@ -337,10 +399,21 @@ export function hiddenNotes(warnings, kind = 'office') {
       const fix = fixFor(w, kind);
       const advice = fix ? '' : " metaset doesn't change those, so remove or resolve them in the app before you send the file.";
       withFix(w, { type: w.type, text: `${PEOPLE_TEXT[w.type]}${names.length ? `: ${names.join(', ')}` : ''}.${advice}` });
+    } else if (kind !== 'pdf' && GROUPED.has(w.type)) {
+      if (grouped.has(w.type)) continue;
+      grouped.add(w.type);
+      out.push({ type: w.type, text: OFFICE_TEXT[w.type]({ ...w, all: warnings.filter((x) => x.type === w.type) }) });
     } else if (kind !== 'pdf' && OFFICE_TEXT[w.type]) {
-      withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w), ...(w.dropped ? { dropped: true } : {}) });
+      withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w), ...(w.dropped ? { dropped: true } : {}), ...(w.type === 'embedded-documents' && !w.count ? { keptOnly: true } : {}) });
     } else if (kind === 'pdf' && PDF_TEXT[w.type]) {
       withFix(w, { type: w.type, text: PDF_TEXT[w.type](w), dropped: !!w.dropped });
+    } else if (w.message && !unknown.has(w.type)) {
+      // A kind this file has no wording for yet: its own message, once per
+      // kind, so nothing the reader found goes unmentioned.
+      unknown.add(w.type);
+      const more = (warnings ?? []).filter((x) => x.type === w.type).length - 1;
+      const text = String(w.message).trim().replace(/^\w/, (c) => c.toUpperCase()).replace(/[.;:,]$/, '');
+      out.push({ type: w.type, text: `${text}${more > 0 ? ` (and ${more} more like this)` : ''}.` });
     }
   }
   return out;
@@ -348,7 +421,9 @@ export function hiddenNotes(warnings, kind = 'office') {
 
 /** Labels of the notes `before` had that `after` no longer has. */
 export function hiddenGone(before, after) {
-  const still = new Set((after ?? []).map((n) => n.type));
+  // A note that only says what stays (names in an embedded document's
+  // comments) does not count as the thing the copy left out still being there.
+  const still = new Set((after ?? []).filter((n) => !n.keptOnly).map((n) => n.type));
   return [...new Set((before ?? []).filter((n) => !still.has(n.type)).map((n) => HIDDEN_LABEL[n.type] ?? n.type))];
 }
 

@@ -113,8 +113,9 @@ function unescapeXml(s) {
     return ENTITIES[e] ?? m;
   });
 }
-const escText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
+// A carriage return goes as &#13;: a reader turns a bare one into a line feed.
+const escText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r/g, '&#13;');
+const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
 // XML 1.0 cannot carry most control characters at all.
 const cleanText = (s) => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, '');
 
@@ -125,6 +126,7 @@ export const XML_MAX_ELEMENTS = 1000000;
 
 // Element: { name, attrs: [[name, value]], children: [Element | string], parent }
 export function parseXml(text) {
+  text = text.replace(/\r\n?/g, '\n'); // line ends as an XML reader sees them
   const root = { name: '#document', attrs: [], children: [], parent: null };
   let cur = root;
   let depth = 0;
@@ -351,7 +353,7 @@ function readCore(root) {
     raw[key] = value;
     if (CORE_DATES.has(key)) {
       const iso = value ? toW3cdtf(value) : null;
-      if (value && !iso) warnings.push({ type: 'bad-date', message: `core.xml ${key} is not a valid date: ${value}`, field: key });
+      if (value && !iso) warnings.push({ type: 'bad-date', message: `core.xml ${key} is not a valid date: ${value}`, field: key, value });
       core[key] = iso ?? (value || null);
     } else core[key] = value;
   }
@@ -401,6 +403,19 @@ function safeText(pkg, entry, warnings) {
     if (err instanceof ZipLimitError) throw err;
     warnings.push({ type: 'unreadable-part', message: `could not read ${entry.name}: ${err.message}`, parts: [entry.name] });
     return '';
+  }
+}
+
+// A part the writer edits, as { src: its bytes, text }, or null when it
+// can't be read: the writer then copies it as it is, as the unreadable-part
+// note says. src: the part's bytes when an earlier step rewrote them.
+function partText(e, src) {
+  try {
+    const bytes = src ?? e.read();
+    return { src: bytes, text: decodeXmlBytes(bytes) };
+  } catch (err) {
+    if (err instanceof ZipLimitError) throw err;
+    return null;
   }
 }
 
@@ -522,7 +537,7 @@ const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some(
 
 // Does an embedded package (its readOfficeMetadata result) need rewriting?
 function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy, keepRefreshedBy, keepPrinter }) {
-  return hasProps(m) || m.warnings.some((w) => w.type === 'embedded-documents'
+  return hasProps(m) || m.warnings.some((w) => (w.type === 'embedded-documents' && w.count > 0)
     || (w.type === 'image-camera-data' && !keepImageMeta)
     || (w.type === 'saved-folder' && !keepSavedFolder)
     || (w.type === 'reserved-by' && !keepReservedBy)
@@ -803,6 +818,8 @@ function embeddedWarnings(pkg, depth, warnings) {
   const out = [];
   const docs = [];
   const names = [];
+  const keptDocs = [];
+  const keptNames = [];
   const others = [];
   const links = localLinks(pkg, warnings).map((l) => ({ ...l, shown: showTarget(l.target) }));
   let ole = 0;
@@ -829,22 +846,37 @@ function embeddedWarnings(pkg, depth, warnings) {
       continue;
     }
     const w = Object.fromEntries(m.warnings.map((x) => [x.type, x]));
-    if (hasProps(m) || w['embedded-documents'] || w['image-camera-data'] || w['saved-folder'] || w['reserved-by'] || w['refreshed-by'] || w.printer) {
+    if (hasProps(m) || w['embedded-documents']?.count || w['image-camera-data'] || w['saved-folder'] || w['reserved-by'] || w['refreshed-by'] || w.printer) {
       docs.push(e.name);
       names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []), ...(w['reserved-by']?.names ?? []), ...(w['refreshed-by']?.names ?? []));
+    }
+    // Names in the embedded document's comments, tracked changes and list of
+    // people (and in documents embedded in it): these stay as they are.
+    const inner = ['comment-authors', 'tracked-change-authors', 'people'].flatMap((t) => m.warnings.filter((x) => x.type === t).flatMap((x) => x.names ?? []));
+    inner.push(...(w['embedded-documents']?.keptNames ?? []));
+    if (inner.length || w['embedded-documents']?.keptCount) {
+      keptDocs.push(e.name);
+      keptNames.push(...inner);
     }
     for (const p of w['embedded-files']?.parts ?? []) others.push(`${e.name} > ${p}`);
     ole += w['embedded-files']?.ole ?? 0;
     for (const l of w['local-file-links']?.links ?? []) links.push({ ...l, part: `${e.name} > ${l.part}` });
   }
-  if (docs.length) {
+  const kept = uniq(keptNames);
+  if (docs.length || keptDocs.length) {
+    const keptText = keptDocs.length
+      ? `comments, tracked changes or a list of people in ${keptDocs.length === 1 ? '1 embedded document' : `${keptDocs.length} embedded documents`}${kept.length ? ` name ${kept.join(', ')}` : ''}; metaset doesn't change those, so they stay in the embedded ${keptDocs.length === 1 ? 'document' : 'documents'}.`
+      : '';
     out.push({
       type: 'embedded-documents',
-      message: `${docs.length === 1 ? '1 embedded document keeps its' : `${docs.length} embedded documents keep their`} own metadata, which can include an author, a company and dates (the spreadsheet behind a chart, for example); metaset leaves ${docs.length === 1 ? 'it' : 'them'} out of the new copy.`,
-      parts: docs,
+      message: docs.length
+        ? `${docs.length === 1 ? '1 embedded document keeps its' : `${docs.length} embedded documents keep their`} own metadata, which can include an author, a company and dates (the spreadsheet behind a chart, for example); metaset leaves ${docs.length === 1 ? 'it' : 'them'} out of the new copy.${keptText ? ` Also, ${keptText}` : ''}`
+        : keptText.replace(/^c/, 'C'),
+      parts: uniq([...docs, ...keptDocs]),
       names: uniq(names),
       count: docs.length,
-      dropped: true,
+      ...(keptDocs.length ? { keptNames: kept, keptCount: keptDocs.length } : {}),
+      ...(docs.length ? { dropped: true } : {}),
     });
   }
   if (others.length) {
@@ -1121,20 +1153,20 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   const appPart = findPropsPart(pkg, rels, 'app');
   const customPart = findPropsPart(pkg, rels, 'custom');
   const warnings = [];
-  const load = (part) => {
+  const load = (part, props) => {
     if (!part.name) return null;
     try {
       return pkg.xml(part.name);
     } catch (err) {
-      warnings.push({ type: 'unreadable-part', message: `could not read ${part.name}: ${err.message}`, parts: [part.name] });
+      warnings.push({ type: 'unreadable-part', message: `could not read ${part.name}: ${err.message}`, parts: [part.name], props });
       return null;
     }
   };
-  const { core, raw, warnings: coreWarnings } = readCore(load(corePart));
+  const { core, raw, warnings: coreWarnings } = readCore(load(corePart, 'core'));
   pushAll(warnings, coreWarnings);
-  const appRoot = load(appPart);
+  const appRoot = load(appPart, 'app');
   const app = readApp(appRoot);
-  const custom = readCustom(load(customPart));
+  const custom = readCustom(load(customPart, 'custom'));
   const kind = detectKind(pkg);
   pushAll(warnings, findPeople(pkg, kind, depth));
   pushAll(warnings, mediaWarnings(pkg));
@@ -1727,7 +1759,8 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       for (const e of pkg.zip.entries) {
         const key = e.name.toLowerCase();
         if (!re.test(e.name) || removed.has(key) || replaced.has(key)) continue;
-        const before = texts.get(key) ?? decodeXmlBytes(e.read());
+        const before = texts.get(key) ?? partText(e)?.text;
+        if (before == null) continue; // unreadable: copied as it is
         const after = fn(before);
         if (after !== before) texts.set(key, after);
       }
@@ -1786,8 +1819,10 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       const key = e.name.toLowerCase();
       const fns = partFixes.filter(([re]) => re.test(e.name));
       if (!fns.length || removed.has(key) || replaced.has(key)) continue;
-      const src = e.read();
-      let text = decodeXmlBytes(src);
+      const part = partText(e);
+      if (!part) continue;
+      const { src } = part;
+      let { text } = part;
       let changed = false;
       for (const [, , fn] of fns) {
         const after = fn(text);
@@ -1805,7 +1840,8 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!PRINTER_PARTS.test(e.name) || removed.has(key) || replaced.has(key)) continue;
-      const out = withoutPrinter(e.read());
+      const src = partText(e)?.src;
+      const out = src ? withoutPrinter(src) : null;
       if (out) replaced.set(key, out);
     }
   }
@@ -1841,8 +1877,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!RELS_PARTS.test(e.name) || removed.has(key)) continue;
-      const src = replaced.get(key) ?? e.read();
-      const before = decodeXmlBytes(src);
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
       const after = before.replace(relationshipRe(), (tag) => {
         const a = relAttrs(tag);
         if (a.TargetMode !== 'External' || !a.Target || !isLocalTarget(a.Target)) return tag;
@@ -1854,8 +1891,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!MERGE_PARTS.test(e.name) || removed.has(key)) continue;
-      const src = replaced.get(key) ?? e.read();
-      const before = decodeXmlBytes(src);
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
       if (!before.includes('mailMerge')) continue;
       const after = before.replace(mergeTagRe(), (tag) => editTagAttrs(tag, (k, v) => {
         if (k !== 'val') return undefined;
@@ -1868,8 +1906,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!FIELD_PARTS.test(e.name) || removed.has(key)) continue;
-      const src = replaced.get(key) ?? e.read();
-      const before = decodeXmlBytes(src);
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
       const after = shortenFieldCodes(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
@@ -1877,8 +1916,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!APP_PARTS.test(e.name) || removed.has(key)) continue;
-      const src = replaced.get(key) ?? e.read();
-      const before = decodeXmlBytes(src);
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
       const after = shortenHLinks(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
@@ -1886,8 +1926,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!PICTURE_PARTS.test(e.name) || removed.has(key)) continue;
-      const src = replaced.get(key) ?? e.read();
-      const before = decodeXmlBytes(src);
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
       const after = shortenPicturePaths(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
@@ -1895,8 +1936,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!CONN_PARTS.test(e.name) || removed.has(key)) continue;
-      const src = replaced.get(key) ?? e.read();
-      const before = decodeXmlBytes(src);
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
       const after = before.replace(connTagRe(), (tag) => editTagAttrs(tag, (k, v) => {
         const s = shortenConnPaths(k, v);
         return s === v ? undefined : s;

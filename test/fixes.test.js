@@ -84,7 +84,7 @@ describe('PDF fixes', () => {
     const w = byType(readMetadata(out).warnings);
     assert.deepEqual(w['annotation-authors'].names, OLD_ANNOT_NAMES);
     assert.equal(w['embedded-files'].count, 2);
-    assert.equal(w.javascript.count, 3);
+    assert.equal(w.javascript.count, 4, 'three in the catalog, one on the link');
   });
 
   test("annotationAuthors 'replace': the new Author and ModDate on every comment and popup, content kept", async () => {

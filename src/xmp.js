@@ -37,6 +37,7 @@ export const XMP_MAX_DEPTH = 256;
 // closed runs to the end of the text: matched once, not retried from every
 // later '<' (which made a packet of 100,000 '<!--' take seconds).
 function parseXml(text) {
+  text = text.replace(/\r\n?/g, '\n'); // line ends as an XML reader sees them
   const root = { name: '#root', attrs: new Map(), children: [] };
   const stack = [root];
   const re = /<!--[\s\S]*?(?:-->|$)|<\?[\s\S]*?(?:\?>|$)|<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)|<!DOCTYPE[^>]*(?:>|$)|<(\/?)([\w:.-]+)((?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
@@ -141,7 +142,8 @@ function escapeXml(s) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/\r/g, '&#13;'); // a bare one would be read as a line feed
 }
 
 export const isXmlName = (s) => /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(s) && !/^xml/i.test(s);

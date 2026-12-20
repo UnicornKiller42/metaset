@@ -1,6 +1,6 @@
 // Things in a PDF that can name people or tell its history, outside the
 // Info dictionary and the XMP packet: comment authors, attachments, filled
-// form fields, document JavaScript, app private data on pages, XMP on
+// form fields, JavaScript, app private data on pages, XMP on
 // images, camera data (EXIF and the like) inside JPEG images, and the Info
 // that pdfTeX and LuaTeX copy from an included PDF figure (/PTEX.InfoDict,
 // /PTEX.FileName), and the details article threads keep (/I). Read
@@ -194,6 +194,61 @@ function countScripts(doc, catalog) {
   return n;
 }
 
+// Scripts outside the catalog: link and other annotation actions (/A, /AA),
+// form field actions (/AA) and page actions (/AA), with the /Next actions
+// they chain to. Each annotation, field and action is counted once (a
+// field and its widget are often one dictionary), and the walk stops after
+// MAX_NODES of them so a huge file stays quick.
+function countOtherScripts(doc, catalog, pages) {
+  let n = 0;
+  let budget = MAX_NODES;
+  const seen = new Set();
+  const once = (v) => {
+    const key = v instanceof PDFRef ? v.key : doc.resolve(v);
+    if (seen.has(key) || --budget < 0) return false;
+    seen.add(key);
+    return true;
+  };
+  const action = (v, depth) => {
+    if (depth > MAX_DEPTH || !once(v)) return;
+    const a = doc.resolve(v);
+    if (!(a instanceof PDFDict)) return;
+    if (a.nameOf('S') === 'JavaScript') n++;
+    const next = doc.resolve(a.get('Next'));
+    if (Array.isArray(next)) for (const x of next) action(x, depth + 1);
+    else if (next) action(a.get('Next'), depth + 1);
+  };
+  const actions = (d) => {
+    if (d.has('A')) action(d.get('A'), 0);
+    const aa = doc.resolve(d.get('AA'));
+    if (aa instanceof PDFDict) for (const k of aa.keys()) action(aa.get(k), 0);
+  };
+  for (const p of pages) {
+    if (budget < 0) break;
+    actions(p);
+    const annots = doc.resolve(p.get('Annots'));
+    if (!Array.isArray(annots)) continue;
+    for (const r of annots) {
+      if (!once(r)) continue;
+      const a = doc.resolve(r);
+      if (a instanceof PDFDict) actions(a);
+    }
+  }
+  const form = doc.resolve(catalog.get('AcroForm'));
+  const visit = (fields, depth) => {
+    if (!Array.isArray(fields) || depth > MAX_DEPTH) return;
+    for (const r of fields) {
+      if (!once(r)) continue;
+      const f = doc.resolve(r);
+      if (!(f instanceof PDFDict)) continue;
+      actions(f);
+      visit(doc.resolve(f.get('Kids')), depth + 1);
+    }
+  };
+  if (form instanceof PDFDict) visit(doc.resolve(form.get('Fields')), 0);
+  return n;
+}
+
 // Images (and form drawings' images, and page thumbnails), counted once each:
 // { xmp: with their own XMP packet, camera: with metadata inside the image
 // data, kinds: what that is ('EXIF', 'XMP', 'Photoshop', 'comment'...),
@@ -343,14 +398,17 @@ export function pdfWarnings(doc) {
     });
   }
 
-  // ---- document JavaScript
-  const nScripts = countScripts(doc, catalog);
+  // ---- JavaScript: the document's own, and in links, form fields and pages
+  const nDocScripts = countScripts(doc, catalog);
+  const nOther = countOtherScripts(doc, catalog, pages);
+  const nScripts = nDocScripts + nOther;
   if (nScripts) {
     warnings.push({
       type: 'javascript',
-      message: `The document has ${nScripts === 1 ? 'a script' : `${nScripts} scripts`} (JavaScript); metaset keeps them unless asked to remove them.`,
+      message: `The document has ${nScripts === 1 ? 'a script' : `${nScripts} scripts`} (JavaScript)${nOther ? `, ${nOther === nScripts ? '' : `${nOther} of them `}in links, form fields or page actions` : ''}; metaset keeps them unless asked to remove them.`,
       names: [],
       count: nScripts,
+      other: nOther,
     });
   }
 
