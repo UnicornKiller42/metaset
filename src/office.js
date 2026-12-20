@@ -719,9 +719,40 @@ function shortenFieldCodes(t) {
   }));
 }
 
+// A picture can keep the path of the file it was inserted from in its own
+// properties, where no app shows it unless someone opens the alt text: the
+// name, description (alt text) or title of a DrawingML picture (wp:docPr,
+// pic:cNvPr, p:cNvPr, xdr:cNvPr), the src, o:href and o:title of a VML
+// picture (v:imagedata; Word writes o:href="file:///C:\Users\jdoe\AppData\
+// Local\Temp\msohtmlclip1\01\clip_image001.png" for a pasted picture), and the
+// alt, title or href of a v:shape. Office for Mac 2011 wrote classic Mac paths
+// ("Macintosh HD:Users:jdoe:Desktop:photo.jpg"). Only a value that is a
+// path as a whole counts, and alt text is ordinary text, so the test is
+// stricter than for links: no line breaks, a file: URL needs its //, and a
+// colon path needs a top folder such as Users.
+const PICTURE_PARTS = /^(?:word\/|xl\/drawings\/|ppt\/)(?:[^/]+\/)*[^/]+\.(?:xml|vml)$/i;
+const pictureTagRe = () => tagRe('docPr|cNvPr|imagedata|shape'); // tagRe is defined further down
+const PICTURE_ATTRS = new Set(['name', 'descr', 'title', 'src', 'href', 'alt']);
+const MAC_PICTURE_PATH = /^(?:file:\/\/(?:localhost)?\/*)?[^:\\/\r\n]+:(?:Users|Volumes|Shared|private):[^:\\/\r\n]+:[^\\/\r\n]*$/i;
+const isPicturePath = (v) => !/[\r\n]/.test(v)
+  && ((LOCAL_TARGET.test(v) && !/^file:(?!\/\/)/i.test(v)) || MAC_PICTURE_PATH.test(unpercent(v)));
+const picturePaths = (t) => {
+  if (!/docPr|cNvPr|imagedata|<(?:[\w.-]+:)?shape\b/.test(t)) return [];
+  const out = [];
+  for (const tag of t.match(pictureTagRe()) ?? []) {
+    for (const [k, v] of Object.entries(relAttrs(tag))) if (PICTURE_ATTRS.has(k) && v && isPicturePath(v)) out.push(v);
+  }
+  return out;
+};
+const shortenPicturePaths = (t) => {
+  if (!/docPr|cNvPr|imagedata|<(?:[\w.-]+:)?shape\b/.test(t)) return t;
+  return t.replace(pictureTagRe(), (tag) => editTagAttrs(tag, (k, v) => (PICTURE_ATTRS.has(k) && v && isPicturePath(v) ? shortTarget(v) : undefined)));
+};
+
 // [{ part, target }] for the local external links in the package's rels
 // parts, the mail merge paths in word/settings.xml, the data sources in
-// xl/connections.xml and the link fields in Word's text parts.
+// xl/connections.xml, the link fields in Word's text parts and the paths
+// pictures keep (with picture: true).
 function localLinks(pkg, warnings) {
   const out = [];
   for (const e of pkg.zip.entries) {
@@ -730,10 +761,17 @@ function localLinks(pkg, warnings) {
       for (const target of hlinkPaths(safeText(pkg, e, warnings))) out.push({ part: e.name, target, copy: true });
       continue;
     }
-    if (FIELD_PARTS.test(e.name)) {
-      for (const c of fieldCodes(safeText(pkg, e, warnings))) {
-        for (const target of fieldPaths(c)) out.push({ part: e.name, target });
+    const fields = FIELD_PARTS.test(e.name);
+    if (fields || PICTURE_PARTS.test(e.name)) {
+      const t = safeText(pkg, e, warnings);
+      if (fields) {
+        for (const c of fieldCodes(t)) {
+          for (const target of fieldPaths(c)) out.push({ part: e.name, target });
+        }
       }
+      // Word repeats a drawing in mc:Choice and mc:Fallback, and a picture often
+      // keeps the same path in more than one property: each path counts once.
+      for (const target of uniq(picturePaths(t))) out.push({ part: e.name, target, picture: true });
     }
     if (CONN_PARTS.test(e.name)) {
       for (const tag of safeText(pkg, e, warnings).match(connTagRe()) ?? []) {
@@ -820,13 +858,20 @@ function embeddedWarnings(pkg, depth, warnings) {
   if (links.length) {
     const targets = uniq(links.map((l) => l.shown)).sort();
     const shownElsewhere = new Set(links.filter((l) => !l.copy).map((l) => l.shown));
-    const n = links.filter((l) => !l.copy || !shownElsewhere.has(l.shown)).length;
+    const counted = links.filter((l) => !l.copy || !shownElsewhere.has(l.shown));
+    const n = counted.length;
+    const pictures = counted.filter((l) => l.picture).length;
+    const what = [
+      n > pictures && `${n - pictures === 1 ? '1 link points' : `${n - pictures} links point`} to files`,
+      pictures && `${pictures === 1 ? '1 picture keeps the path of the file it was' : `${pictures} pictures keep the paths of the files they were`} inserted from`,
+    ].filter(Boolean).join(' and ');
     out.push({
       type: 'local-file-links',
-      message: `${n === 1 ? '1 link points' : `${n} links point`} to files on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
+      message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
       parts: uniq(links.map((l) => l.part)),
       names: [],
       count: n,
+      pictures,
       targets,
       links,
     });
@@ -1483,8 +1528,9 @@ function nextRelId(rels) {
  *   shortenLocalLinks,    // external links (rels TargetMode="External") to local paths
  *                         // (file:, C:\, \\server, /Users/...) and the paths of a Word
  *                         // mail merge data source in word/settings.xml and of Excel
- *                         // data connections in xl/connections.xml become the file
- *                         // name alone; default: on with removeAll, off otherwise
+ *                         // data connections in xl/connections.xml, and the paths a
+ *                         // picture keeps in its name, alt text or title, become the
+ *                         // file name alone; default: on with removeAll, off otherwise
  *   keepImageMeta,        // keep EXIF, XMP, Photoshop data and comments in JPEG media
  *                         // parts and text and EXIF chunks in PNG ones (by default
  *                         // they are taken out, as in PDF images; the picture is the same)
@@ -1832,6 +1878,15 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       const src = replaced.get(key) ?? e.read();
       const before = decodeXmlBytes(src);
       const after = shortenHLinks(before);
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+    // Pictures that keep the path they were inserted from: only those values change.
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!PICTURE_PARTS.test(e.name) || removed.has(key)) continue;
+      const src = replaced.get(key) ?? e.read();
+      const before = decodeXmlBytes(src);
+      const after = shortenPicturePaths(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
     // Excel data connections in xl/connections.xml: only the paths change.

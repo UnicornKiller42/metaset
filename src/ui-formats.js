@@ -126,7 +126,13 @@ const OFFICE_TEXT = {
   },
   'local-file-links': (w) => {
     const shown = (w.targets ?? []).slice(0, 2).join(', ');
-    return `${plural(w.count, 'A link in this document points', '# links in this document point')} to files on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
+    const pictures = w.pictures ?? 0;
+    const links = w.count - pictures;
+    const what = [
+      links && `${plural(links, 'A link in this document points', '# links in this document point')} to files`,
+      pictures && `${plural(pictures, `${links ? 'a' : 'A'} picture keeps the path of the file it was`, '# pictures keep the paths of the files they were')} inserted from`,
+    ].filter(Boolean).join(' and ');
+    return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
   },
   'saved-folder': (w) => {
     const shown = (w.folders ?? []).slice(0, 2).join(', ');
