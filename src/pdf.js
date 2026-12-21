@@ -23,6 +23,7 @@ import {
 } from './objects.js';
 import { DATE_STYLES, decodeText, encodeText, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
+import { markFresh } from './verify.js';
 import { MARKUP, imagePayload, pdfWarnings } from './pdf-warnings.js';
 import { stripImageData } from './image-meta.js';
 
@@ -759,8 +760,9 @@ const randomHex = (n) => {
  *                          // JPEG images (XML and UUID boxes in JPEG 2000)
  *   keepPieceInfo: false,  // keep /PieceInfo (app private data, e.g. Illustrator's
  *                          // editing copy) and /LastModified on pages and forms,
- *                          // and the file links of placed images and forms
- *                          // (/OPI, /Ref, /ID), which can hold folder paths
+ *                          // the file links of placed images and forms
+ *                          // (/OPI, /Ref, /ID), which can hold folder paths,
+ *                          // and the app a layer names (/Usage /CreatorInfo)
  *   xmp: true,             // write an XMP packet that matches Info; false: no /Metadata at all
  *   xmpIds: 'random',      // xmpMM IDs: 'random' (two lowercase uuids), 'word' (one
  *                          // uppercase GUID for both, as Word writes) or 'none'
@@ -855,6 +857,8 @@ export function writeMetadata(bytes, changes = {}) {
   const custom = {};
   for (const key of info.keys()) if (!STANDARD_KEYS.includes(key)) custom[key] = text(key);
   const pdfaid = oldXmp['pdfaid:part'] ? { part: oldXmp['pdfaid:part'], conformance: oldXmp['pdfaid:conformance'] } : null;
+  // Made here so verify can leave them out (see markFresh).
+  const xmpIdValues = wantXmp && (info.size || pdfaid) ? xmpIdsFor(xmpIds) : {};
   const xmpText = wantXmp && (info.size || pdfaid)
     ? buildXmp({
         title: text('Title'),
@@ -867,7 +871,7 @@ export function writeMetadata(bytes, changes = {}) {
         createDate: iso('CreationDate'),
         modifyDate: iso('ModDate'),
         metadataDate: iso('ModDate'),
-        ...xmpIdsFor(xmpIds),
+        ...xmpIdValues,
         custom,
         pdfaid,
       })
@@ -914,6 +918,15 @@ export function writeMetadata(bytes, changes = {}) {
     return title instanceof PDFString ? new PDFDict().set('Title', title) : null;
   };
 
+  // Layers (optional content groups, in /OCProperties /OCGs or marked
+  // /Type /OCG where content uses them): /Usage /CreatorInfo names the app
+  // and version that made each one. It goes with the app private data; the
+  // rest of /Usage (Print, View, Export...) says how the layer shows.
+  const ocProps = doc.resolve(catalog.get('OCProperties'));
+  const ocgList = ocProps instanceof PDFDict ? doc.resolve(ocProps.get('OCGs')) : null;
+  const ocgs = new Set(Array.isArray(ocgList) ? ocgList.map((g) => doc.resolve(g)) : []);
+  const isOCG = (d) => ocgs.has(d) || isName(d.get('Type'), 'OCG');
+
   // ---- objects reachable from the new catalog
   const dropped = new Set();
   const oldMeta = catalog.get('Metadata');
@@ -930,8 +943,9 @@ export function writeMetadata(bytes, changes = {}) {
   order.push([rootKey, null]);
 
   // Copy a value, dropping nested /Metadata (and /PieceInfo, /LastModified,
-  // metadata inside images) and noting the references it makes. xobject: v
-  // is the dictionary of an image or form XObject.
+  // a layer's /CreatorInfo, metadata inside images) and noting the
+  // references it makes. xobject: v is the dictionary of an image or form
+  // XObject.
   const queue = [];
   const prune = (v, depth = 0, xobject = false) => {
     if (depth > 256) throw new PDFError('object graph too deep');
@@ -965,6 +979,14 @@ export function writeMetadata(bytes, changes = {}) {
         // Links to the files an image or form was placed from (OPI, reference
         // XObjects, Web Capture IDs): not drawn, often a folder path.
         if (xobject && (k === 'OPI' || k === 'Ref' || k === 'ID') && !keepPieceInfo) continue;
+        if (k === 'Usage' && !keepPieceInfo && isOCG(v)) {
+          const usage = doc.resolve(x);
+          if (usage instanceof PDFDict) {
+            const kept = new PDFDict(new Map([...usage.map].filter(([key]) => key !== 'CreatorInfo')));
+            if (kept.keys().length) out.set(k, prune(kept, depth + 1));
+            continue;
+          }
+        }
         if (removeEmbeddedFiles) {
           if (k === 'EF' || k === 'AF') continue;
           if (k === 'Annots') {
@@ -1144,5 +1166,6 @@ export function writeMetadata(bytes, changes = {}) {
     out.set(c, p);
     p += c.length;
   }
+  markFresh(out, [...new Set(Object.values(xmpIdValues))]);
   return out;
 }

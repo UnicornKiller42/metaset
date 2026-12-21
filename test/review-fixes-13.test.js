@@ -1,7 +1,8 @@
 // Things that stay in the saved file are now said out loud: customXml
 // parts get a note (and any warning kind without wording of its own shows
 // its message), names in an embedded document's comments, tracked changes
-// and list of people join the embedded document's note, and PDF scripts in
+// and list of people join the embedded document's note (Remove everything
+// puts "Author" in their place since patch 30), and PDF scripts in
 // links, form fields and page actions count as scripts too.
 
 import { test, describe } from 'node:test';
@@ -47,15 +48,18 @@ const chatty = (creator) => docx([
 describe('customXml parts', () => {
   const file = () => docx([['customXml/item1.xml', `${XML}<root><owner>Fenna Holloway</owner></root>`]]);
 
-  test('the note says they are there and that metaset keeps them', async () => {
+  test('the note says they are there and which save keeps them', async () => {
     const doc = await openFile('report.docx', file());
     const note = doc.hidden.find((n) => n.type === 'custom-xml');
     assert.ok(note, 'custom-xml has a note');
     assert.match(note.text, /a custom XML part/);
     assert.match(note.text, /names or other details/);
-    assert.match(note.text, /metaset keeps it as it is\./);
+    assert.match(note.text, /“Remove everything” leaves it out; other saves keep it as it is\./);
+    const kept = writeOfficeMetadata(file(), { core: { title: 'Plan' } });
+    assert.ok(byType(readOfficeMetadata(kept).warnings)['custom-xml'], 'another save keeps the part');
+    // Since patch 31 "Remove everything" leaves it out (custom-xml-remove.test.js).
     const out = writeOfficeMetadata(file(), {}, { removeAll: true });
-    assert.ok(byType(readOfficeMetadata(out).warnings)['custom-xml'], 'the part is still in the saved copy');
+    assert.equal(byType(readOfficeMetadata(out).warnings)['custom-xml'], undefined, 'Remove everything leaves the part out');
   });
 
   test('a warning kind with no wording of its own still shows, once, from its message', () => {
@@ -99,7 +103,7 @@ describe('dates and parts metaset cannot read', () => {
 });
 
 describe('names in an embedded document', () => {
-  test('comment, tracked-change and people names join the note and are said to stay', async () => {
+  test('comment, tracked-change and people names join the note, which says what each save does', async () => {
     const outer = docx([['word/embeddings/Inner.docx', chatty('Gus Inkerman')]]);
     const w = byType(readOfficeMetadata(outer).warnings)['embedded-documents'];
     assert.equal(w.count, 1);
@@ -109,27 +113,29 @@ describe('names in an embedded document', () => {
     const doc = await openFile('outer.docx', outer);
     const note = doc.hidden.find((n) => n.type === 'embedded-documents');
     assert.match(note.text, /It names Gus Inkerman\. metaset leaves this out of the new copy\./);
-    assert.match(note.text, /name Pell Quarrington, Tamsin Vole, Ivo Brackenbury; metaset doesn't change those, so they stay in the embedded document\./);
+    assert.match(note.text, /name Pell Quarrington, Tamsin Vole, Ivo Brackenbury; “Remove everything” puts “Author” in their place, and other saves keep them\./);
     assert.equal(note.fix, undefined, 'no rename fix for names inside the embedded document');
 
-    // After the save the metadata is gone, the names stay, and the note says so.
-    const saved = await openFile('outer.docx', writeOfficeMetadata(outer, {}, { removeAll: true }));
+    // After another save the metadata is gone, the names stay, and the note says so.
+    const saved = await openFile('outer.docx', writeOfficeMetadata(outer, { core: { title: 'Plan' } }));
     const after = saved.hidden.find((n) => n.type === 'embedded-documents');
     assert.ok(after.keptOnly);
     assert.match(after.text, /^Comments, tracked changes or a list of people inside a document embedded in this one name Pell Quarrington/);
     assert.deepEqual(hiddenGone(doc.hidden, saved.hidden).filter((l) => /embedded/.test(l)), ['metadata of embedded documents']);
   });
 
-  test('an embedded document with only comments is reported, before and after a save', () => {
+  test('an embedded document with only comments is reported, before and after a save that keeps them', () => {
     const inner = chatty('');
     const outer = docx([['word/embeddings/Inner.docx', inner]]);
     const w = byType(readOfficeMetadata(outer).warnings)['embedded-documents'];
     assert.equal(w.count, 0);
     assert.equal(w.dropped, undefined);
     assert.deepEqual(w.keptNames, ['Pell Quarrington', 'Tamsin Vole', 'Ivo Brackenbury']);
-    const out = writeOfficeMetadata(outer, {}, { removeAll: true });
+    const out = writeOfficeMetadata(outer, { core: { title: 'Plan' } });
     const kept = readOfficeMetadata(out).warnings.find((x) => x.type === 'embedded-documents');
     assert.deepEqual(kept.keptNames, w.keptNames);
+    const all = writeOfficeMetadata(outer, {}, { removeAll: true });
+    assert.equal(readOfficeMetadata(all).warnings.find((x) => x.type === 'embedded-documents'), undefined, 'Remove everything leaves no name to report');
   });
 
   test('names two levels down reach the outer note', () => {

@@ -5,7 +5,7 @@
 import * as model from './ui-model.js';
 import { presetsFor, presetLabel, resolvePreset, choicesFor, defaultChoices, presetById } from './presets.js';
 import { checkGone } from './verify.js';
-import { openFile, openErrorText, saveName, hiddenGone, olderNote, fixHint, OfficeComingSoon } from './ui-formats.js';
+import { openFile, openErrorText, saveName, hiddenGone, olderNote, fixHint, whereStill, OfficeComingSoon } from './ui-formats.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -638,8 +638,10 @@ function verify(out, after) {
     v.replaceChildren(h('p', { class: 'verdict-line', text: `metaset couldn't search the saved file for the old values. (${err.message})` }));
     return;
   }
-  const results = new Map(checked.map((r) => [r.value, r.found.length > 0]));
-  const isFound = (i) => i.terms.some((t) => results.get(t));
+  const results = new Map(checked.map((r) => [r.value, r]));
+  const isFound = (i) => i.terms.some((t) => results.get(t)?.found.length);
+  // Found only in the page text, a font or the colour profile, the list says so.
+  const where = (i) => whereStill(i.terms.map((t) => results.get(t)).filter(Boolean));
   const found = items.filter(isFound);
   const earlier = items.filter((i) => i.older && !i.date);
   // Parts too big to search whole (long videos, for example) were searched at their start.
@@ -660,7 +662,7 @@ function verify(out, after) {
   const ordered = [...found, ...items.filter((i) => !isFound(i) && i.older), ...items.filter((i) => !isFound(i) && !i.older)];
   const list = h('ul', { class: 'gone', 'aria-label': found.length ? 'Old values, and whether they are still in the saved file' : 'Old values that are gone' },
     ordered.map((i) => (isFound(i)
-      ? h('li', { class: 'found' }, h('span', { class: 'still', text: shownOld(i) }), h('span', { class: 'what', text: `${oldLabel(i)}, still in the file` }))
+      ? h('li', { class: 'found' }, h('span', { class: 'still', text: shownOld(i) }), h('span', { class: 'what', text: `${oldLabel(i)}, ${where(i)}` }))
       : h('li', {}, h('s', { text: shownOld(i) }), h('span', { class: 'what', text: oldLabel(i) })))));
   const n = items.length === 1 ? 'one old value' : `${items.length} old values`;
   if (!found.length) {

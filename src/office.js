@@ -429,6 +429,60 @@ const TRACK_RE = new RegExp(`<\\w+:(?:${TRACK_TAGS})\\b[^<>]*?\\s\\w+:author\\s*
 // the relationship parts.
 const WORD_TEXT_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$/i;
 const COMMENT_AUTHOR_RE = /<\w+:comment\b[^<>]*?\s\w+:author\s*=\s*"([^"]*)"/g;
+// PowerPoint's change history (ppt/changesInfos/changesInfo1.xml), written
+// when a deck is edited in PowerPoint for the web or saved to OneDrive or
+// SharePoint.
+const CHANGES_PARTS = /^ppt\/changesInfos\/[^/]+\.xml$/i;
+const CHANGES_REL = /\/relationships\/changesInfo$/i;
+// Custom XML parts (customXml/item1.xml), where SharePoint and other
+// add-ins keep their own data. Each has its properties (itemProps1.xml,
+// whose ds:itemID content controls bind to) and a relationship part.
+const CUSTOM_XML_ITEM = /^customXml\/item\d*\.xml$/i;
+const DATA_BINDING_RE = /<(?:[\w.-]+:)?dataBinding(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+const normId = (id) => String(id ?? '').replace(/[{}\s]/g, '').toLowerCase();
+
+// The custom XML parts, as [{ name, props, rels, bound }]: props and rels
+// are the names of its properties and relationship parts (or null), bound
+// says whether Word content controls show its data (w:dataBinding with its
+// ds:itemID as w:storeItemID). Without them the controls lose their link
+// to the data, so such a part stays. A binding that names no part, or a
+// Word part metaset can't read, keeps every part.
+function customXmlItems(pkg) {
+  const items = pkg.zip.entries.filter((e) => CUSTOM_XML_ITEM.test(e.name)).map((e) => {
+    const slash = e.name.lastIndexOf('/');
+    const relsName = `${e.name.slice(0, slash + 1)}_rels/${e.name.slice(slash + 1)}.rels`;
+    const relsEntry = pkg.get(relsName);
+    let props = null;
+    const relsText = relsEntry ? partText(relsEntry)?.text ?? '' : '';
+    for (const tag of relsText.match(relationshipRe()) ?? []) {
+      const a = relAttrs(tag);
+      if (a.TargetMode !== 'External' && /\/customXmlProps$/i.test(a.Type ?? '') && a.Target) {
+        props = resolveTarget(a.Target.startsWith('/') ? a.Target : `${e.name.slice(0, slash + 1)}${a.Target}`);
+      }
+    }
+    props = props ?? e.name.replace(/item(\d*)\.xml$/i, 'itemProps$1.xml');
+    const propsEntry = pkg.get(props);
+    const id = propsEntry ? /\sds:itemID\s*=\s*["']([^"']*)["']|\s(?:[\w.-]+:)?itemID\s*=\s*["']([^"']*)["']/.exec(partText(propsEntry)?.text ?? '') : null;
+    return { name: e.name, props: propsEntry ? propsEntry.name : null, rels: relsEntry ? relsEntry.name : null, id: id ? normId(id[1] ?? id[2]) : null, bound: false };
+  });
+  if (!items.length) return items;
+  let all = false;
+  const ids = new Set();
+  for (const e of xmlParts(pkg, WORD_TEXT_PARTS)) {
+    const text = partText(e)?.text;
+    if (text == null) {
+      all = true;
+      continue;
+    }
+    for (const tag of text.match(DATA_BINDING_RE) ?? []) {
+      const store = relAttrs(tag).storeItemID;
+      if (filled(store)) ids.add(normId(store));
+      else all = true;
+    }
+  }
+  for (const it of items) it.bound = all || (it.id != null && ids.has(it.id));
+  return items;
+}
 
 function findPeople(pkg, kind, depth = 0) {
   const warnings = [];
@@ -511,13 +565,33 @@ function findPeople(pkg, kind, depth = 0) {
     const comments = xmlParts(pkg, /^ppt\/comments\//i).map((e) => e.name);
     add('comment-authors', 'Slide comments name their authors; metaset changes them only when asked to.', [...parts, ...comments], names);
   }
+  {
+    // The change history PowerPoint keeps for a deck edited online or
+    // together: each change names its author and account ID.
+    const parts = [];
+    const names = [];
+    for (const e of xmlParts(pkg, CHANGES_PARTS)) {
+      parts.push(e.name);
+      pushAll(names, attrValues(safeText(pkg, e, warnings), /<(?:[\w.-]+:)?chgData\b[^<>]*?\sname\s*=\s*"([^"]*)"/g).filter(filled));
+    }
+    add('change-history', 'PowerPoint keeps a history of who changed which slides, with their account IDs; Remove everything leaves it out.', parts, names);
+  }
 
   // Anything
   pushAll(warnings, embeddedWarnings(pkg, depth, warnings));
   const thumbs = pkg.zip.entries.filter((e) => /^docProps\/thumbnail\./i.test(e.name)).map((e) => e.name);
   if (thumbs.length) warnings.push({ type: 'thumbnail', message: 'The package has a thumbnail picture of the first page.', parts: thumbs, names: [] });
-  const customXml = pkg.zip.entries.filter((e) => /^customXml\/item\d*\.xml$/i.test(e.name)).map((e) => e.name);
-  if (customXml.length) warnings.push({ type: 'custom-xml', message: 'customXml parts (SharePoint and other add-ins) can hold more properties.', parts: customXml, names: [] });
+  const customXml = customXmlItems(pkg);
+  if (customXml.length) {
+    const bound = customXml.filter((it) => it.bound).map((it) => it.name);
+    warnings.push({
+      type: 'custom-xml',
+      message: `customXml parts (SharePoint and other add-ins) can hold more properties; "Remove everything" leaves out those no content control shows${bound.length ? ` (${bound.length} of ${customXml.length} stay)` : ''}.`,
+      parts: customXml.map((it) => it.name),
+      names: [],
+      bound,
+    });
+  }
   void kind;
   return warnings;
 }
@@ -534,14 +608,25 @@ const relationshipRe = () => tagRe('Relationship'); // tagRe is defined further 
 const isOle = (d) => d.length >= 8 && d[0] === 0xd0 && d[1] === 0xcf && d[2] === 0x11 && d[3] === 0xe0;
 const isZipData = (d) => d.length >= 4 && d[0] === 0x50 && d[1] === 0x4b;
 const filled = (v) => v != null && v !== '';
+// The name "Remove everything" puts on the comments and tracked changes of
+// an embedded document, as Word does when it removes personal information.
+// It names no one, so the notes don't list it.
+const NO_NAME = 'Author';
+const realNames = (names) => (names ?? []).filter((n) => filled(n) && n !== NO_NAME);
+const PEOPLE_KINDS = ['comment-authors', 'tracked-change-authors', 'people'];
 
 // Anything in docProps that can name a person, a company or a date, or
 // Word's copy of a title in app.xml (stale when core.xml has no title).
 const hasProps = (m) => Object.values(m.core).some(filled) || APP_PERSONAL.some((k) => filled(m.app[k])) || Object.keys(m.custom).length > 0 || (m.titleCopies ?? []).length > 0;
 
 // Does an embedded package (its readOfficeMetadata result) need rewriting?
-function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy, keepRefreshedBy, keepPrinter }) {
-  return hasProps(m) || m.warnings.some((w) => (w.type === 'embedded-documents' && w.count > 0)
+// people: the names in its comments, tracked changes and list of people go
+// too, and its custom XML parts and change history (with "Remove everything").
+function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, keepSavedFolder, keepReservedBy, keepRefreshedBy, keepPrinter, people }) {
+  return hasProps(m) || m.warnings.some((w) => (w.type === 'embedded-documents' && (w.count > 0 || (people && w.keptNames?.length)))
+    || (people && PEOPLE_KINDS.includes(w.type) && realNames(w.names).length)
+    || (people && (w.type === 'custom-xml' || w.type === 'embedded-custom-xml') && w.parts.length > (w.bound?.length ?? 0))
+    || (people && w.type === 'change-history')
     || (w.type === 'image-camera-data' && !keepImageMeta)
     || (w.type === 'saved-folder' && !keepSavedFolder)
     || (w.type === 'reserved-by' && !keepReservedBy)
@@ -845,6 +930,11 @@ function embeddedWarnings(pkg, depth, warnings) {
   const keptDocs = [];
   const keptNames = [];
   const others = [];
+  // Custom XML parts inside embedded documents: those content controls
+  // show (bound) stay, the others go with "Remove everything".
+  const xmlDocs = [];
+  const xmlItems = [];
+  const xmlBound = [];
   const links = localLinks(pkg, warnings).map((l) => ({ ...l, shown: showTarget(l.target) }));
   let ole = 0;
   for (const e of pkg.zip.entries) {
@@ -875,12 +965,18 @@ function embeddedWarnings(pkg, depth, warnings) {
       names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []), ...(w['reserved-by']?.names ?? []), ...(w['refreshed-by']?.names ?? []));
     }
     // Names in the embedded document's comments, tracked changes and list of
-    // people (and in documents embedded in it): these stay as they are.
-    const inner = ['comment-authors', 'tracked-change-authors', 'people'].flatMap((t) => m.warnings.filter((x) => x.type === t).flatMap((x) => x.names ?? []));
+    // people (and in documents embedded in it): only "Remove everything"
+    // changes them, to "Author".
+    const inner = PEOPLE_KINDS.flatMap((t) => m.warnings.filter((x) => x.type === t).flatMap((x) => realNames(x.names)));
     inner.push(...(w['embedded-documents']?.keptNames ?? []));
     if (inner.length || w['embedded-documents']?.keptCount) {
       keptDocs.push(e.name);
       keptNames.push(...inner);
+    }
+    for (const x of [w['custom-xml'], w['embedded-custom-xml']].filter(Boolean)) {
+      xmlDocs.push(e.name, ...(x.docs ?? []).map((d) => `${e.name} > ${d}`));
+      xmlItems.push(...x.parts.map((p) => `${e.name} > ${p}`));
+      xmlBound.push(...(x.bound ?? []).map((p) => `${e.name} > ${p}`));
     }
     for (const p of w['embedded-files']?.parts ?? []) others.push(`${e.name} > ${p}`);
     ole += w['embedded-files']?.ole ?? 0;
@@ -889,7 +985,7 @@ function embeddedWarnings(pkg, depth, warnings) {
   const kept = uniq(keptNames);
   if (docs.length || keptDocs.length) {
     const keptText = keptDocs.length
-      ? `comments, tracked changes or a list of people in ${keptDocs.length === 1 ? '1 embedded document' : `${keptDocs.length} embedded documents`}${kept.length ? ` name ${kept.join(', ')}` : ''}; metaset doesn't change those, so they stay in the embedded ${keptDocs.length === 1 ? 'document' : 'documents'}.`
+      ? `comments, tracked changes or a list of people in ${keptDocs.length === 1 ? '1 embedded document' : `${keptDocs.length} embedded documents`}${kept.length ? ` name ${kept.join(', ')}` : ''}; "Remove everything" puts "${NO_NAME}" in their place, and other saves keep them.`
       : '';
     out.push({
       type: 'embedded-documents',
@@ -901,6 +997,18 @@ function embeddedWarnings(pkg, depth, warnings) {
       count: docs.length,
       ...(keptDocs.length ? { keptNames: kept, keptCount: keptDocs.length } : {}),
       ...(docs.length ? { dropped: true } : {}),
+    });
+  }
+  if (xmlItems.length) {
+    const docsWith = uniq(xmlDocs.filter((d) => xmlItems.some((p) => p.startsWith(`${d} > customXml/`))));
+    out.push({
+      type: 'embedded-custom-xml',
+      message: `${xmlItems.length} customXml parts in embedded documents (SharePoint and other add-ins) can hold more properties; "Remove everything" leaves out those no content control shows${xmlBound.length ? ` (${xmlBound.length} stay)` : ''}.`,
+      parts: xmlItems,
+      names: [],
+      bound: xmlBound,
+      count: xmlItems.length - xmlBound.length,
+      docs: docsWith,
     });
   }
   if (others.length) {
@@ -1307,7 +1415,11 @@ const WORD_COMMENT_RE = tagRe('comment');
  * texts of the parts that hold them. edit(re, fn) applies fn(text) to every
  * part whose name matches re. Returns nothing; the caller collects the texts.
  */
-function renamePeople(pkg, edit, { commentName, trackName, kind }) {
+//
+// everyone: every name goes, also in Excel's shared-workbook revision
+// history and in word/people.xml entries no comment or change names (for an
+// embedded document, with "Remove everything").
+function renamePeople(pkg, edit, { commentName, trackName, kind, everyone = false }) {
   const renamed = new Map(); // old name -> the new names it got (for people lists)
   const rename = (old, now) => {
     if (old) {
@@ -1359,14 +1471,25 @@ function renamePeople(pkg, edit, { commentName, trackName, kind }) {
     // Word: w:author on w:ins, w:del, w:rPrChange... The changes stay tracked.
     edit(WORD_TEXT_PARTS, (t) => t.replace(TRACK_TAG_RE, (tag) => editTagAttrs(tag, (k, v) => (k === 'author' ? rename(v, trackName) : undefined))));
   }
+  if (trackName && everyone) {
+    // Excel's shared-workbook revision history: who saved each revision
+    // (header userName), the list of users (userInfo name) and who changed
+    // a comment (rcmt author). Other names there (a defined name) stay.
+    const who = { header: 'userName', userInfo: 'name', rcmt: 'author' };
+    edit(/^xl\/revisions\/[^/]+\.xml$/i, (t) => t.replace(tagRe('header|userInfo|rcmt'), (tag) => {
+      const local = /^<(?:[\w.-]+:)?([\w.-]+)/.exec(tag)[1];
+      return editTagAttrs(tag, (k) => (k === who[local] ? trackName : undefined));
+    }));
+  }
   // word/people.xml: the renamed people get the new name and lose their
   // account details (presenceInfo); two entries with the same name become one.
-  if (renamed.size) {
+  if (renamed.size || (everyone && (commentName || trackName))) {
     edit(/^word\/people\.xml$/i, (t) => {
       const seen = new Set();
       return t.replace(/<((?:[\w.-]+:)?)person(?=[\s/>])((?:[^<>"']|"[^<"]*"|'[^<']*')*?)(\/>|>((?:[^<]|<(?!\/?\1person[\s/>]))*?)<\/\1person>)/g, (m, prefix, attrs) => {
         const author = /\s(?:[\w.-]+:)?author\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
         const old = author ? unescapeXml(author[1] ?? author[2]) : null;
+        if (everyone && old != null && !renamed.has(old)) renamed.set(old, [commentName ?? trackName]);
         if (old == null || !renamed.has(old)) {
           if (old != null) seen.add(old);
           return m;
@@ -1625,7 +1748,10 @@ function nextRelId(rels) {
  *   custom: { 'My Property': 'value' },
  * }
  * options = {
- *   removeAll,   // start core, app personal fields and custom.xml empty
+ *   removeAll,   // start core, app personal fields and custom.xml empty; also leaves
+ *                // out PowerPoint's change history and the customXml parts no Word
+ *                // content control is bound to (in embedded documents only when
+ *                // the outer file is saved with removeAll)
  *   dates,       // 'minute': created and modified with the seconds set to 00, as Word
  *                // writes them; both are rewritten in that style even if unchanged
  *   zip,         // the zip headers of the parts this rewrites, as Office writes them:
@@ -1648,6 +1774,8 @@ function nextRelId(rels) {
  *                         // company, dates or custom properties, whatever the outer
  *                         // save sets (so no old name survives). Two levels deep
  *                         // (EMBED_DEPTH); OLE objects (.bin) are copied as they are.
+ *                         // With removeAll the names in their comments, tracked changes,
+ *                         // list of people and Excel revision history become "Author".
  *   shortenLocalLinks,    // external links (rels TargetMode="External") to local paths
  *                         // (file:, C:\, \\server, /Users/...) and the paths of a Word
  *                         // mail merge data source in word/settings.xml and of Excel
@@ -1679,8 +1807,15 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     if (!name) throw new OfficeError(`${key}: the name to put in place of the old ones`);
     return name;
   };
-  const commentName = nameOption('commentAuthors');
-  const trackName = nameOption('trackedChangeAuthors');
+  const depth = options.depth ?? 0; // internal: how deep this package is embedded
+  // Did the reader choose "Remove everything"? An embedded package is always
+  // written with removeAll; outerRemoveAll (internal) says whether the
+  // outer file was. Then the names in an embedded document's comments,
+  // tracked changes and list of people become "Author".
+  const everything = depth === 0 ? removeAll : !!options.outerRemoveAll;
+  const anonymous = depth > 0 && everything;
+  const commentName = anonymous ? NO_NAME : nameOption('commentAuthors');
+  const trackName = anonymous ? NO_NAME : nameOption('trackedChangeAuthors');
   const pkg = openPackage(bytes);
   const { root: relsRoot, rels } = packageRels(pkg);
   const parts = {
@@ -1841,6 +1976,48 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     } else if (parts.custom.name || parts.custom.rel) unlinkPart('custom', parts.custom.name);
   }
 
+  // Parts that go whole, with their own relationship parts, their content
+  // types and the relationships that point at them (or have type typeRe).
+  const dropParts = (names, typeRe = null) => {
+    const gone = new Set(names.map((n) => n.toLowerCase()));
+    if (!gone.size) return;
+    const root = ct();
+    const n = root.children.length;
+    root.children = root.children.filter((o) => typeof o !== 'object' || !gone.has((attr(o, 'PartName') ?? '').replace(/^\//, '').toLowerCase()));
+    if (root.children.length !== n) ctChanged = true;
+    for (const name of gone) {
+      removed.add(name);
+      const slash = name.lastIndexOf('/');
+      removed.add(`${name.slice(0, slash + 1)}_rels/${name.slice(slash + 1)}.rels`);
+    }
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!RELS_PARTS.test(e.name) || key === '_rels/.rels' || removed.has(key)) continue;
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const base = e.name.replace(/_rels\/[^/]*\.rels$/i, '');
+      const { src, text: before } = part;
+      // A <Relationship ...></Relationship> pair goes whole.
+      const after = before.replace(new RegExp(`${relationshipRe().source}(?:\\s*</(?:[\\w.-]+:)?Relationship\\s*>)?`, 'g'), (tag) => {
+        const a = relAttrs(tag);
+        if (a.TargetMode === 'External') return tag;
+        const target = a.Target?.startsWith('/') ? a.Target : `${base}${a.Target ?? ''}`;
+        return typeRe?.test(a.Type ?? '') || gone.has(resolveTarget(target).toLowerCase()) ? '' : tag;
+      });
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+  };
+
+  // PowerPoint's change history: with "Remove everything" the parts go
+  // (in an embedded deck too, but not when only its docProps are cleaned).
+  if (everything) dropParts(pkg.zip.entries.filter((e) => CHANGES_PARTS.test(e.name)).map((e) => e.name), CHANGES_REL);
+
+  // Custom XML parts, with "Remove everything" (also in an embedded
+  // document): each with its properties, except those content controls show.
+  if (everything) {
+    dropParts(customXmlItems(pkg).filter((it) => !it.bound).flatMap((it) => [it.name, ...(it.props ? [it.props] : [])]));
+  }
+
   // Names on comments and tracked changes: only the attributes change, the
   // rest of each part's text stays as it was.
   if (commentName || trackName) {
@@ -1855,7 +2032,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
         if (after !== before) texts.set(key, after);
       }
     };
-    renamePeople(pkg, edit, { commentName, trackName, kind: detectKind(pkg) });
+    renamePeople(pkg, edit, { commentName, trackName, kind: detectKind(pkg), everyone: anonymous });
     for (const [key, text] of texts) {
       const head = pkg.get(key).read().subarray(0, 2);
       const utf16 = (head[0] === 0xff && head[1] === 0xfe) || (head[0] === 0xfe && head[1] === 0xff);
@@ -1943,7 +2120,6 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
   if (relsChanged && !relsRoot) added.push('_rels/.rels');
 
   // Embedded Office documents: cleaned as with removeAll, when they carry anything.
-  const depth = options.depth ?? 0; // internal: how deep this package is embedded
   const shorten = options.shortenLocalLinks ?? removeAll;
   if (!options.keepEmbeddedMeta && depth < EMBED_DEPTH) {
     const innerZip = options.zip ? { ...options.zip, growthHint: undefined } : undefined;
@@ -1953,9 +2129,9 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       try {
         const d = e.read();
         const m = readOfficeMetadata(d, { depth: depth + 1 });
-        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder, keepReservedBy: !!options.keepReservedBy, keepRefreshedBy: !!options.keepRefreshedBy, keepPrinter: !!options.keepPrinter })) continue;
+        if (!embeddedNeedsCleaning(m, { keepImageMeta: !!options.keepImageMeta, shorten, removeThumbnail: !!options.removeThumbnail, keepSavedFolder: !!options.keepSavedFolder, keepReservedBy: !!options.keepReservedBy, keepRefreshedBy: !!options.keepRefreshedBy, keepPrinter: !!options.keepPrinter, people: everything })) continue;
         replaced.set(key, writeOfficeMetadata(d, {}, {
-          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, keepReservedBy: options.keepReservedBy, keepRefreshedBy: options.keepRefreshedBy, keepPrinter: options.keepPrinter, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1,
+          removeAll: true, keepImageMeta: options.keepImageMeta, keepSavedFolder: options.keepSavedFolder, keepReservedBy: options.keepReservedBy, keepRefreshedBy: options.keepRefreshedBy, keepPrinter: options.keepPrinter, shortenLocalLinks: shorten, removeThumbnail: options.removeThumbnail, zip: innerZip, depth: depth + 1, outerRemoveAll: everything,
         }));
       } catch (err) {
         if (err instanceof ZipLimitError) throw err;

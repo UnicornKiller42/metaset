@@ -399,6 +399,11 @@ h2 { font-size: var(--t-18); font-weight: 700; letter-spacing: -0.01em; }
 .tile:focus-visible { outline-offset: -5px; z-index: 1; }
 .tile-none:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset: -5px; z-index: 1; }
 .tile[aria-checked="true"]:focus-visible, .tile-none.on:has(:focus-visible) { outline-color: var(--paper); }
+/* On a chosen tile's light fill, the grey "=" and the red "∅" fall under
+   3:1, so in dark mode they take the tile's own colour. */
+@media (prefers-color-scheme: dark) {
+  .tile[aria-checked="true"] .sym, .tile-none.on .sym { color: inherit; }
+}
 @media (hover: hover) and (pointer: fine) {
   .tile[aria-checked="false"]:not(:disabled):hover { background: var(--paper); }
   .tile-none:not(.on):hover { background: var(--sheet); }

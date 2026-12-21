@@ -128,7 +128,7 @@ const OFFICE_TEXT = {
     const names = namesOf(w);
     const kept = namesOf({ names: w.keptNames });
     const keptText = kept
-      ? `Comments, tracked changes or a list of people inside ${w.count ? `${plural(w.keptCount ?? 1, 'an embedded document', '# embedded documents')}` : plural(w.keptCount ?? 1, 'a document embedded in this one', '# documents embedded in this one')} name ${kept}; metaset doesn't change those, so they stay in the embedded ${plural(w.keptCount ?? 1, 'document', 'documents')}.`
+      ? `Comments, tracked changes or a list of people inside ${w.count ? `${plural(w.keptCount ?? 1, 'an embedded document', '# embedded documents')}` : plural(w.keptCount ?? 1, 'a document embedded in this one', '# documents embedded in this one')} name ${kept}; “Remove everything” puts “Author” in their place, and other saves keep them.`
       : '';
     if (!w.count) return keptText;
     return `${plural(w.count, 'A document embedded in this one', '# documents embedded in this one')} (such as the spreadsheet behind a chart) ${plural(w.count, 'keeps its', 'keep their')} own metadata, which can include an author, a company and dates${names ? `. ${plural(w.count, 'It names', 'They name')} ${names}` : ''}. metaset leaves this out of the new copy.${keptText ? ` ${keptText}` : ''}`;
@@ -163,7 +163,15 @@ const OFFICE_TEXT = {
     const shown = (w.generators ?? []).slice(0, 2).join(', ');
     return `The file names the macOS text system that wrote it${shown ? `, ${shown}` : ''}, as files from TextEdit and other Mac apps do, and its version can tell the macOS release. “Remove everything” leaves it out, as does changing “Made with”.`;
   },
-  'custom-xml': (w) => `The file has ${plural(w.parts?.length ?? 0, 'a custom XML part', '# custom XML parts')}, which add-ins such as SharePoint use to store their own data, and ${plural(w.parts?.length ?? 0, 'it', 'they')} can hold names or other details. metaset keeps ${plural(w.parts?.length ?? 0, 'it', 'them')} as ${plural(w.parts?.length ?? 0, 'it is', 'they are')}.`,
+  'change-history': (w) => {
+    const names = namesOf(w);
+    return `PowerPoint keeps a history of who changed which slides, as it does for a deck edited in PowerPoint for the web or saved to OneDrive or SharePoint${names ? `, and it names ${names}` : ''}, with their account IDs, which are often e-mail addresses. “Remove everything” leaves it out.`;
+  },
+  'custom-xml': (w) => customXmlText(w, 'The file has', 'the document'),
+  'embedded-custom-xml': (w) => {
+    const docs = w.docs?.length ?? 1;
+    return customXmlText(w, plural(docs, 'A document embedded in this one has', '# documents embedded in this one have'), plural(docs, 'the embedded document', 'the embedded documents'));
+  },
   // One note for all of each kind: w.all is every warning of that kind.
   'bad-date': (w) => {
     const dates = w.all.map((x) => `the ${DATE_WORDS[x.field] ?? 'date'}${x.value ? ` (“${x.value}”)` : ''}`);
@@ -190,6 +198,18 @@ const OFFICE_TEXT = {
   'image-unreadable-tiff': (w) => `metaset couldn't read ${plural(w.count, 'a TIFF picture', '# TIFF pictures')} in this document, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
   'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF, a PNG's text or an SVG's metadata, which can name a camera and its serial number, a place, an editing app, a person or a folder on their computer. metaset leaves this out of the new copy.`,
 };
+
+// Custom XML parts, in the file (lead "The file has") or in documents
+// embedded in it. Parts that content controls show (w:dataBinding) stay,
+// also when removing everything.
+function customXmlText(w, lead, where) {
+  const n = w.parts?.length ?? 0;
+  const bound = Math.min(w.bound?.length ?? 0, n);
+  const head = `${lead} ${plural(n, 'a custom XML part', '# custom XML parts')}, which add-ins such as SharePoint use to store their own data, and ${plural(n, 'it', 'they')} can hold names or other details.`;
+  if (!bound) return `${head} “Remove everything” leaves ${plural(n, 'it', 'them')} out; other saves keep ${plural(n, 'it', 'them')} as ${plural(n, 'it is', 'they are')}.`;
+  if (bound === n) return `${head} Content controls in ${where} show ${plural(n, 'its', 'their')} data, so metaset keeps ${plural(n, 'it', 'them')} as ${plural(n, 'it is', 'they are')}, also when you remove everything.`;
+  return `${head} “Remove everything” leaves out ${n - bound} of them; metaset keeps ${bound === 1 ? 'the other' : `the other ${bound}`}, because content controls in ${where} show ${plural(bound, 'its', 'their')} data.`;
+}
 
 // An unreadable properties part: kept as it is until a property in it
 // changes, then written anew from what was set (custom.xml: left out when
@@ -271,6 +291,10 @@ const PDF_TEXT = {
     return `This PDF contains ${plural(w.count, 'a script', '# scripts')} (JavaScript), which can run ${when}. metaset keeps ${plural(w.count, 'it', 'them')} unless you remove ${plural(w.count, 'it', 'them')}.`;
   },
   'page-app-data': (w) => `${plural(w.count, 'A page', '# pages')} in this PDF ${plural(w.count, 'keeps', 'keep')} private data from the app that made ${plural(w.count, 'it', 'them')}, such as an editable copy or a last-changed date. metaset leaves this out of the new copy.`,
+  'layer-creator-info': (w) => {
+    const names = namesOf(w);
+    return `${plural(w.count, 'A layer in this PDF names', '# layers in this PDF name')} the app that made ${plural(w.count, 'it', 'them')}${names ? `: ${names}` : ''}. metaset leaves this out of the new copy and keeps the layers.`;
+  },
   'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
   'image-camera-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or Photoshop data, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
   'thread-info': (w) => {
@@ -289,12 +313,15 @@ const PDF_TEXT = {
 // Short names, for the line that says what the new copy no longer has.
 const HIDDEN_LABEL = {
   'page-app-data': 'app private data on pages',
+  'layer-creator-info': 'app named on layers',
   'image-xmp': 'XMP metadata on images',
   'image-camera-data': 'camera data in images',
   'figure-info': 'details of included figures',
   'thread-info': 'details of article threads',
   'embedded-documents': 'metadata of embedded documents',
+  'change-history': 'history of changes',
   'custom-xml': 'custom XML parts',
+  'embedded-custom-xml': 'custom XML parts of embedded documents',
   'bad-date': 'unreadable dates',
   'unreadable-part': 'unreadable parts',
   'local-file-links': 'links to files on this computer',
@@ -428,6 +455,22 @@ export function hiddenNotes(warnings, kind = 'office') {
     }
   }
   return out;
+}
+
+// Where a found old value still is, from checkGone's results for its terms:
+// only in the page text, an embedded font or the colour profile's name, or
+// anywhere else (any term found elsewhere makes it "still in the file").
+const WHERE_STILL = { page: 'printed in the page text', text: 'in the document text', font: 'in an embedded font', icc: 'the name of the colour profile' };
+export function whereStill(results) {
+  const kinds = new Set();
+  for (const r of results) {
+    if (!r.found?.length) continue;
+    if (!r.where?.length) return 'still in the file';
+    for (const k of r.where) kinds.add(k);
+  }
+  const parts = Object.keys(WHERE_STILL).filter((k) => kinds.has(k)).map((k) => WHERE_STILL[k]);
+  if (!parts.length) return 'still in the file';
+  return `also ${parts.length < 3 ? parts.join(' and ') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`}`;
 }
 
 /** Labels of the notes `before` had that `after` no longer has. */

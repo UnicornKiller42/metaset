@@ -175,6 +175,7 @@ function inflateRaw(src, start, out) {
       }
     } else throw new Error('inflate: bad block type');
   }
+  return pos - (bitCnt >> 3); // the first byte after the stream
 }
 
 // Inflate zlib data (or raw deflate when there is no valid zlib header).
@@ -183,12 +184,15 @@ function inflateRaw(src, start, out) {
 // expected output size, when known, so the buffer is allocated once.
 // partial: at the limit, return what was unpacked so far instead of throwing
 // (to look at the first bytes of a part without unpacking all of it).
-export function inflate(src, { max = MAX_INFLATE, size = 0, partial = false } = {}) {
+// used: an object whose `end` is set to where the stream ended in src, only
+// when it ended cleanly (not cut off, damaged or stopped at the limit).
+export function inflate(src, { max = MAX_INFLATE, size = 0, partial = false, used = null } = {}) {
   if (!(src instanceof Uint8Array)) src = new Uint8Array(src);
   const out = new Output(size || src.length * 4, max);
   const zlib = src.length >= 2 && (src[0] & 0x0f) === 8 && ((src[0] << 8) | src[1]) % 31 === 0;
   try {
-    inflateRaw(src, zlib ? 2 : 0, out);
+    const end = inflateRaw(src, zlib ? 2 : 0, out);
+    if (used) used.end = end;
   } catch (err) {
     if (err instanceof InflateLimitError && !partial) throw err;
     if (!(err instanceof Truncated) && out.len === 0) throw err;

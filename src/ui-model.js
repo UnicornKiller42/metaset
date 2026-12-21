@@ -511,8 +511,10 @@ function dateTerms(v) {
 
 const IGNORED = new Set(['application/pdf', 'True', 'False', 'Unknown', '1.0']);
 // PDF/A extension schemas describe other schemas (their namespace, prefix and
-// property names), which any new XMP packet writes again.
-const SKIP_XMP = /^(dc:format|pdf:PDFVersion|pdfaid:|xmpTPg:|xmp:Rating|http:\/\/www\.aiim\.org\/pdfa\/ns\/)/;
+// property names), which any new XMP packet writes again. Illustrator's page
+// and swatch fields (xmpTPg:, xmpG:, stDim:) hold numbers such as 255 that
+// any PDF holds anyway.
+const SKIP_XMP = /^(dc:format|pdf:PDFVersion|pdfaid:|xmpTPg:|xmpG:|stDim:|xmp:Rating|http:\/\/www\.aiim\.org\/pdfa\/ns\/)/;
 
 // A long History, DocumentAncestors or Ingredients list (InDesign and
 // Photoshop can keep thousands of entries) is checked for its first values

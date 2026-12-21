@@ -8,6 +8,11 @@ export const NS = {
   pdf: 'http://ns.adobe.com/pdf/1.3/',
   xmp: 'http://ns.adobe.com/xap/1.0/',
   xmpMM: 'http://ns.adobe.com/xap/1.0/mm/',
+  // Illustrator's paged-text, graphics and dimensions schemas: named so the
+  // read-back check can leave their swatch numbers out (SKIP_XMP).
+  xmpTPg: 'http://ns.adobe.com/xap/1.0/t/pg/',
+  xmpG: 'http://ns.adobe.com/xap/1.0/g/',
+  stDim: 'http://ns.adobe.com/xap/1.0/sType/Dimensions#',
   pdfx: 'http://ns.adobe.com/pdfx/1.3/',
   pdfaid: 'http://www.aiim.org/pdfa/ns/id/',
 };

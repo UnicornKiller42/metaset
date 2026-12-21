@@ -1,13 +1,14 @@
 // Things in a PDF that can name people or tell its history, outside the
 // Info dictionary and the XMP packet: comment authors, attachments, filled
-// form fields, JavaScript, app private data on pages, XMP on
-// images, camera data (EXIF and the like) inside JPEG images, and the Info
-// that pdfTeX and LuaTeX copy from an included PDF figure (/PTEX.InfoDict,
-// /PTEX.FileName), and the details article threads keep (/I). Read
-// only: this module reports them. The writer leaves out /PieceInfo,
-// /LastModified, nested XMP, the camera data, the figure Info and all of a
-// thread's /I but its title, and on request (opt-in options of
-// writeMetadata) changes comment authors or removes attachments and scripts.
+// form fields, JavaScript, app private data on pages, the app named on
+// layers, XMP on images, camera data (EXIF and the like) inside JPEG
+// images, and the Info that pdfTeX and LuaTeX copy from an included PDF
+// figure (/PTEX.InfoDict, /PTEX.FileName), and the details article threads
+// keep (/I). Read only: this module reports them. The writer leaves out
+// /PieceInfo, /LastModified, a layer's /CreatorInfo, nested XMP, the camera
+// data, the figure Info and all of a thread's /I but its title, and on
+// request (opt-in options of writeMetadata) changes comment authors or
+// removes attachments and scripts.
 //
 //   pdfWarnings(doc) -> [{ type, message, names, count, ...extra }]
 //
@@ -448,6 +449,30 @@ export function pdfWarnings(doc) {
       message: `${nPiece} page${nPiece === 1 ? ' has' : 's have'} app private data (/PieceInfo or /LastModified); metaset leaves it out of the new copy.`,
       names: [],
       count: nPiece,
+      dropped: true,
+    });
+  }
+
+  // ---- the app named on layers (/Usage /CreatorInfo, dropped on save)
+  const ocProps = doc.resolve(catalog.get('OCProperties'));
+  const ocgList = ocProps instanceof PDFDict ? doc.resolve(ocProps.get('OCGs')) : null;
+  const layerApps = [];
+  let nLayers = 0;
+  for (const ref of Array.isArray(ocgList) ? ocgList.slice(0, MAX_NODES) : []) {
+    const ocg = doc.resolve(ref);
+    const usage = ocg instanceof PDFDict ? doc.resolve(ocg.get('Usage')) : null;
+    const info = usage instanceof PDFDict ? doc.resolve(usage.get('CreatorInfo')) : null;
+    if (!(info instanceof PDFDict)) continue;
+    nLayers++;
+    layerApps.push(textOf(doc, info.get('Creator')));
+  }
+  if (nLayers) {
+    const names = uniq(layerApps);
+    warnings.push({
+      type: 'layer-creator-info',
+      message: `${nLayers} layer${nLayers === 1 ? ' names' : 's name'} the app that made ${nLayers === 1 ? 'it' : 'them'} (/CreatorInfo); metaset leaves this out of the new copy.`,
+      names,
+      count: nLayers,
       dropped: true,
     });
   }
