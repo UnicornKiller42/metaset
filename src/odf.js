@@ -1,0 +1,644 @@
+// OpenDocument (ODT, ODS, ODP) metadata: meta.xml, plus what else in the
+// package can name someone: the printer in settings.xml, the thumbnail,
+// camera data in pictures, and the names on comments and tracked changes.
+//
+// Writing rebuilds the ZIP as the Office writer does: parts metaset does not
+// change are copied byte for byte, meta.xml is edited as an XML tree and
+// written again, and `mimetype` stays the first entry, stored uncompressed,
+// as ODF requires. Values use the keys of the Office fields where they mean
+// the same (creator is meta:initial-creator, the author; lastModifiedBy is
+// dc:creator, who saved last), so the page treats both alike.
+
+import { readZip, writeZip, ZipLimitError } from './zip.js';
+import { parseIsoDate } from './text.js';
+import {
+  OfficeError, parseXml, serializeXml, decodeXmlBytes, unescapeXml, escText, cleanText, mediaWarnings, cleanPictures,
+} from './office.js';
+
+export { OfficeError };
+
+const NS = {
+  office: 'urn:oasis:names:tc:opendocument:xmlns:office:1.0',
+  meta: 'urn:oasis:names:tc:opendocument:xmlns:meta:1.0',
+  dc: 'http://purl.org/dc/elements/1.1/',
+  xlink: 'http://www.w3.org/1999/xlink',
+};
+const MIME_KIND = [
+  [/^application\/vnd\.oasis\.opendocument\.text(?:-template|-master)?$/, 'odt'],
+  [/^application\/vnd\.oasis\.opendocument\.spreadsheet(?:-template)?$/, 'ods'],
+  [/^application\/vnd\.oasis\.opendocument\.presentation(?:-template)?$/, 'odp'],
+];
+
+// Field key -> [prefix, local name] of its element in office:meta.
+const FIELDS = {
+  creator: ['meta', 'initial-creator'],
+  lastModifiedBy: ['dc', 'creator'],
+  printedBy: ['meta', 'printed-by'],
+  Application: ['meta', 'generator'],
+  created: ['meta', 'creation-date'],
+  modified: ['dc', 'date'],
+  lastPrinted: ['meta', 'print-date'],
+  title: ['dc', 'title'],
+  subject: ['dc', 'subject'],
+  description: ['dc', 'description'],
+  revision: ['meta', 'editing-cycles'],
+  editingDuration: ['meta', 'editing-duration'],
+};
+const DATES = new Set(['created', 'modified', 'lastPrinted']);
+const CUSTOM = 'custom: ';
+// What "Remove everything" keeps in office:meta: the page and word counts.
+const KEEP_ON_REMOVE = new Set(['document-statistic']);
+
+const PICTURE_PARTS = /(?:^|\/)Pictures\/[^/]+$/i;
+const THUMBNAILS = /^Thumbnails\/[^/]+$/i;
+const NAME_PARTS = /^(?:content|styles)\.xml$/i;
+const SIGNATURES = /^META-INF\/documentsignatures\.xml$/i;
+// Objects embedded one level deep (a chart, a formula, another document),
+// each a folder such as "Object 1/" with its own meta.xml and content.
+const OBJECT_META = /^((?!META-INF\/)[^/]+\/)meta\.xml$/i;
+const OBJECT_NAME_PARTS = /^((?!META-INF\/)[^/]+\/)(?:content|styles)\.xml$/i;
+const MACRO_PARTS = /^(?:Basic|Scripts)\//;
+const MANIFEST = 'META-INF/manifest.xml';
+
+const utf8 = new TextEncoder();
+const localName = (name) => name.slice(name.indexOf(':') + 1);
+const elements = (el) => el.children.filter((c) => typeof c === 'object');
+const textOf = (el) => el.children.map((c) => (typeof c === 'string' ? c : textOf(c))).join('');
+const attrLocal = (el, local) => el.attrs.find(([k]) => localName(k) === local && k !== 'xmlns')?.[1];
+const uniq = (a) => [...new Set(a.filter((x) => x != null && x !== ''))];
+const isRemove = (v) => v === null || v === '';
+const NO_NAME = 'Author';
+
+function toBytes(b) {
+  if (b instanceof Uint8Array) return b;
+  if (b instanceof ArrayBuffer) return new Uint8Array(b);
+  if (ArrayBuffer.isView(b)) return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  throw new TypeError('expected bytes (Uint8Array or ArrayBuffer)');
+}
+
+// ---------------------------------------------------------------- package
+
+function openOdf(bytes) {
+  const b = toBytes(bytes);
+  if (b.length >= 8 && b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) {
+    throw new OfficeError('this is an OLE compound file: a password-protected Office file or an old .doc/.xls/.ppt, which metaset does not handle');
+  }
+  if (b.length < 4 || b[0] !== 0x50 || b[1] !== 0x4b) throw new OfficeError('not an OpenDocument file (not a ZIP archive)');
+  const zip = readZip(b);
+  const byName = new Map();
+  for (const e of zip.entries) if (!byName.has(e.name)) byName.set(e.name, e);
+  const pkg = { bytes: b, zip, get: (name) => byName.get(name) ?? null };
+  const mt = pkg.get('mimetype');
+  let mimetype = null;
+  try {
+    mimetype = mt ? new TextDecoder().decode(mt.read()).trim() : null;
+  } catch (err) {
+    if (err instanceof ZipLimitError) throw err;
+  }
+  const manifest = pkg.get(MANIFEST);
+  if (!/^application\/vnd\.oasis\.opendocument\./.test(mimetype ?? '') && !manifest) {
+    throw new OfficeError('not an OpenDocument file (no mimetype or manifest)');
+  }
+  pkg.mimetype = mimetype;
+  pkg.kind = MIME_KIND.find(([re]) => re.test(mimetype ?? ''))?.[1] ?? null;
+  pkg.manifest = manifest ? readText(manifest) : null;
+  pkg.encrypted = encryptedParts(pkg.manifest ?? '');
+  return pkg;
+}
+
+function readText(e) {
+  try {
+    return decodeXmlBytes(e.read());
+  } catch (err) {
+    if (err instanceof ZipLimitError) throw err;
+    return null;
+  }
+}
+
+// A start tag (any prefix) named `local`; a '>' inside a quoted value does
+// not end it. Group 1: the prefix with its colon, group 2: the attributes.
+const ATTRS = '((?:[^<>"\']|"[^"]*"|\'[^\']*\')*?)';
+const startTag = (local) => `<((?:[\\w.-]+:)?)${local}(?=[\\s/>])${ATTRS}`;
+// The whole element: self-closing or with its content up to the matching
+// end tag (these elements do not nest).
+const elementRe = (local) => new RegExp(`${startTag(local)}(?:/>|>([\\s\\S]*?)</\\1${local}\\s*>)`, 'g');
+const FILE_ENTRY = elementRe('file-entry');
+const fullPath = (attrs) => /(?:^|\s)(?:[\w.-]+:)?full-path\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+
+// Parts the manifest lists with encryption data: password-protected.
+function encryptedParts(manifest) {
+  const out = new Set();
+  for (const m of manifest.matchAll(FILE_ENTRY)) {
+    const p = fullPath(m[2]);
+    if (p && /encryption-data/.test(m[3] ?? '')) out.add(unescapeXml(p[1] ?? p[2]));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- meta.xml
+
+function officeMeta(root) {
+  return elements(root).find((c) => localName(c.name) === 'meta') ?? null;
+}
+
+function readMeta(root) {
+  const values = {};
+  const extra = [];
+  const warnings = [];
+  const meta = root && officeMeta(root);
+  if (!meta) return { values, extra, warnings };
+  const keywords = [];
+  for (const el of elements(meta)) {
+    const local = localName(el.name);
+    const key = Object.keys(FIELDS).find((k) => FIELDS[k][1] === local);
+    if (key) {
+      const v = textOf(el).trim();
+      if (!v || key in values) continue;
+      values[key] = v;
+      if (DATES.has(key) && !parseIsoDate(v)) warnings.push({ type: 'bad-date', message: `meta.xml: ${local} is not a date: ${v}`, field: key, value: v });
+    } else if (local === 'keyword') {
+      const v = textOf(el).trim();
+      if (v) keywords.push(v);
+    } else if (local === 'user-defined') {
+      const name = attrLocal(el, 'name');
+      const v = textOf(el);
+      if (name && v !== '' && !(CUSTOM + name in values)) values[CUSTOM + name] = v;
+    } else if (local === 'template') {
+      const href = attrLocal(el, 'href');
+      if (href) values.Template = href;
+      const title = attrLocal(el, 'title');
+      if (title) extra.push(['Template name', title]);
+    } else if (local === 'auto-reload') {
+      const href = attrLocal(el, 'href');
+      if (href) extra.push(['Reload from', href]);
+    }
+  }
+  if (keywords.length) {
+    values.keywords = keywords.join(', ');
+    for (const k of keywords) extra.push(['Keyword', k]);
+  }
+  return { values, extra, warnings };
+}
+
+function prefixFor(root, uri, fallback) {
+  const a = root.attrs.find(([k, v]) => k.startsWith('xmlns:') && v === uri);
+  if (a) return a[0].slice(6);
+  if (!root.attrs.some(([k]) => k === `xmlns:${fallback}`)) root.attrs.push([`xmlns:${fallback}`, uri]);
+  return fallback;
+}
+
+function newMetaRoot(version) {
+  return {
+    name: 'office:document-meta',
+    attrs: [['xmlns:office', NS.office], ['xmlns:xlink', NS.xlink], ['xmlns:dc', NS.dc], ['xmlns:meta', NS.meta], ['office:version', version]],
+    children: [{ name: 'office:meta', attrs: [], children: [], parent: null }],
+    parent: null,
+  };
+}
+
+// The date as LibreOffice writes it: the clock time, without a zone.
+function odfDate(key, v) {
+  const s = String(v).trim();
+  const p = parseIsoDate(s);
+  if (!p || !/T\d{2}:\d{2}/.test(s)) throw new OfficeError(`${key}: not a date: ${v}`);
+  const pad = (n, w = 2) => String(n).padStart(w, '0');
+  return `${pad(p.y, 4)}-${pad(p.mo)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}:${pad(p.s)}`;
+}
+
+const DURATION = /^-?P(?!$)(?:\d+Y)?(?:\d+M)?(?:\d+D)?(?:T(?=\d)(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)?$/;
+
+function fieldValue(key, v) {
+  const s = cleanText(v);
+  if (DATES.has(key)) return odfDate(key, s);
+  if (key === 'revision') {
+    if (!/^\s*\d+\s*$/.test(s)) throw new OfficeError(`revision: not a whole number: ${v}`);
+    return String(Number(s));
+  }
+  if (key === 'editingDuration') {
+    const t = s.trim();
+    if (/^\d+$/.test(t)) return `PT${Number(t)}M`; // minutes, as Office counts them
+    if (!DURATION.test(t)) throw new OfficeError(`editingDuration: not a duration such as PT1H30M: ${v}`);
+    return t;
+  }
+  return s;
+}
+
+// A user-defined field keeps its type while the new value fits it.
+function fitsType(type, v) {
+  if (!type || type === 'string') return true;
+  if (type === 'float' || type === 'percentage' || type === 'currency') return v.trim() !== '' && Number.isFinite(Number(v));
+  if (type === 'boolean') return v === 'true' || v === 'false';
+  if (type === 'date') return !!parseIsoDate(v.trim());
+  if (type === 'time') return DURATION.test(v.trim());
+  return false;
+}
+
+function editMeta(root, changes, removeAll) {
+  const meta = officeMeta(root) ?? (() => {
+    const m = { name: `${prefixFor(root, NS.office, 'office')}:meta`, attrs: [], children: [], parent: root };
+    root.children.push(m);
+    return m;
+  })();
+  if (removeAll) meta.children = meta.children.filter((c) => typeof c === 'object' && KEEP_ON_REMOVE.has(localName(c.name)));
+  const p = (uri, fallback) => prefixFor(root, uri, fallback);
+  const make = (prefix, local, attrs, text) => ({ name: `${p(NS[prefix], prefix)}:${local}`, attrs, children: text == null ? [] : [text], parent: meta });
+  const drop = (test) => {
+    meta.children = meta.children.filter((c) => typeof c !== 'object' || !test(c));
+  };
+  // A new element goes before the statistics, where LibreOffice keeps it.
+  const add = (el) => {
+    const i = meta.children.findIndex((c) => typeof c === 'object' && localName(c.name) === 'document-statistic');
+    if (i < 0) meta.children.push(el);
+    else meta.children.splice(i, 0, el);
+  };
+  for (const [key, v] of Object.entries(changes ?? {})) {
+    if (v === undefined) continue;
+    if (key in FIELDS) {
+      const [prefix, local] = FIELDS[key];
+      const same = (c) => localName(c.name) === local;
+      if (isRemove(v)) {
+        drop(same);
+        continue;
+      }
+      const value = fieldValue(key, v);
+      const first = elements(meta).find(same);
+      if (first) {
+        first.children = [value];
+        drop((c) => same(c) && c !== first);
+      } else add(make(prefix, local, [], value));
+    } else if (key === 'keywords') {
+      const words = isRemove(v) ? [] : cleanText(v).split(',').map((w) => w.trim()).filter(Boolean);
+      const at = meta.children.findIndex((c) => typeof c === 'object' && localName(c.name) === 'keyword');
+      drop((c) => localName(c.name) === 'keyword');
+      const els = words.map((w) => make('meta', 'keyword', [], w));
+      if (at >= 0) meta.children.splice(Math.min(at, meta.children.length), 0, ...els);
+      else for (const el of els) add(el);
+    } else if (key === 'Template') {
+      const isTemplate = (c) => localName(c.name) === 'template';
+      if (isRemove(v)) {
+        drop(isTemplate);
+        continue;
+      }
+      const x = p(NS.xlink, 'xlink');
+      const attrs = [[`${x}:type`, 'simple'], [`${x}:actuate`, 'onRequest'], [`${x}:href`, cleanText(v)]];
+      const first = elements(meta).find(isTemplate);
+      // The old template's title and date belong to the old template.
+      if (first) {
+        first.attrs = attrs;
+        drop((c) => isTemplate(c) && c !== first);
+      } else add(make('meta', 'template', attrs, null));
+    } else if (key.startsWith(CUSTOM)) {
+      const name = key.slice(CUSTOM.length);
+      const same = (c) => localName(c.name) === 'user-defined' && attrLocal(c, 'name') === name;
+      if (isRemove(v)) {
+        drop(same);
+        continue;
+      }
+      const value = cleanText(v);
+      const first = elements(meta).find(same);
+      const m = p(NS.meta, 'meta');
+      if (first) {
+        first.children = [value];
+        const typeAttr = first.attrs.find(([k]) => localName(k) === 'value-type');
+        if (typeAttr && !fitsType(typeAttr[1], value)) typeAttr[1] = 'string';
+        drop((c) => same(c) && c !== first);
+      } else add(make('meta', 'user-defined', [[`${m}:name`, name], [`${m}:value-type`, 'string']], value));
+    } else {
+      throw new OfficeError(`meta.xml: unknown field ${key}`);
+    }
+  }
+}
+
+const XML_DECL = '<?xml version="1.0" encoding="UTF-8"?>\n';
+
+// ---------------------------------------------------------------- names, printer
+
+// office:annotation (officeooo:annotation in Impress) and office:change-info
+// each name their author in dc:creator; comments may add the initials.
+const ANNOTATION = elementRe('annotation');
+const CHANGE_INFO = elementRe('change-info');
+const CREATOR = /<((?:[\w.-]+:)?)creator>([^<]*)<\/\1creator\s*>/g;
+const INITIALS = /<((?:[\w.-]+:)?)(?:creator|sender)-initials(?=[\s/>])[^>]*?(?:\/>|>[^<]*<\/\1(?:creator|sender)-initials\s*>)/g;
+
+function blockNames(text, block) {
+  const names = [];
+  for (const m of text.matchAll(block)) for (const c of (m[3] ?? '').matchAll(CREATOR)) names.push(unescapeXml(c[2]).trim());
+  return names;
+}
+
+function renameBlocks(text, block, name) {
+  return text.replace(block, (whole) => whole.replace(CREATOR, (_, prefix) => `<${prefix}creator>${escText(name)}</${prefix}creator>`).replace(INITIALS, ''));
+}
+
+// The printer's name and the driver's setup data LibreOffice keeps.
+const PRINTER_ITEMS = new Set(['PrinterName', 'PrinterSetup']);
+const CONFIG_ITEM = elementRe('config-item');
+const configName = (attrs) => /(?:^|\s)(?:[\w.-]+:)?name\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+
+function printerItems(text) {
+  const printers = [];
+  let found = false;
+  for (const m of text.matchAll(CONFIG_ITEM)) {
+    const n = configName(m[2]);
+    const name = n && (n[1] ?? n[2]);
+    if (!PRINTER_ITEMS.has(name)) continue;
+    found = true;
+    if (name === 'PrinterName' && m[3]?.trim()) printers.push(unescapeXml(m[3].trim()));
+  }
+  return { found, printers: uniq(printers) };
+}
+
+// The data source and table of a Writer mail merge.
+function mergeSources(text) {
+  const out = [];
+  for (const m of text.matchAll(CONFIG_ITEM)) {
+    const n = configName(m[2]);
+    if ((n && (n[1] ?? n[2])) === 'CurrentDatabaseDataSource' && m[3]?.trim()) out.push(unescapeXml(m[3].trim()));
+  }
+  return uniq(out);
+}
+
+// Fields in the text that show the author or the sender (name, initials,
+// address, e-mail...): what they show is part of the text.
+const AUTHOR_FIELD = /<((?:[\w.-]+:)?)(author-name|author-initials|sender-[\w-]+)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*?(?:\/>|>([^<]*)<\/\1\2\s*>)/g;
+
+const withoutPrinter = (text) => text.replace(CONFIG_ITEM, (whole, _p, attrs) => {
+  const n = configName(attrs);
+  return PRINTER_ITEMS.has(n && (n[1] ?? n[2])) ? '' : whole;
+});
+
+// ---------------------------------------------------------------- read
+
+export function readOdfMetadata(bytes) {
+  const pkg = openOdf(bytes);
+  const warnings = [];
+  const readable = (e) => e && !pkg.encrypted.has(e.name);
+
+  let root = null;
+  const metaEntry = pkg.get('meta.xml');
+  if (readable(metaEntry)) {
+    try {
+      root = parseXml(decodeXmlBytes(metaEntry.read()));
+    } catch (err) {
+      if (err instanceof ZipLimitError) throw err;
+      warnings.push({ type: 'unreadable-part', message: `could not read meta.xml: ${err.message}`, parts: ['meta.xml'], props: 'core' });
+    }
+  } else if (metaEntry) {
+    warnings.push({ type: 'unreadable-part', message: 'meta.xml is encrypted', parts: ['meta.xml'], props: 'core' });
+  }
+  const { values, extra, warnings: metaWarnings } = readMeta(root);
+  warnings.push(...metaWarnings);
+
+  // Comments and tracked changes: in the body and in headers and footers.
+  const people = { 'comment-authors': { parts: [], names: [] }, 'tracked-change-authors': { parts: [], names: [] } };
+  for (const e of pkg.zip.entries) {
+    if (!NAME_PARTS.test(e.name) || !readable(e)) continue;
+    const text = readText(e);
+    if (text == null) {
+      warnings.push({ type: 'unreadable-part', message: `could not read ${e.name}`, parts: [e.name] });
+      continue;
+    }
+    for (const [type, block] of [['comment-authors', ANNOTATION], ['tracked-change-authors', CHANGE_INFO]]) {
+      const names = blockNames(text, block);
+      if (!names.length) continue;
+      people[type].parts.push(e.name);
+      people[type].names.push(...names);
+    }
+  }
+  const PEOPLE_MESSAGE = {
+    'comment-authors': 'Comments name their authors; metaset changes them when asked to or when removing everything.',
+    'tracked-change-authors': 'Tracked changes name their authors; metaset can put another name on them, but it does not accept or reject them.',
+  };
+  for (const [type, { parts, names }] of Object.entries(people)) {
+    if (parts.length) warnings.push({ type, message: PEOPLE_MESSAGE[type], parts: uniq(parts), names: uniq(names) });
+  }
+
+  // Author and sender fields in the text.
+  {
+    let count = 0;
+    const names = [];
+    const parts = [];
+    for (const e of pkg.zip.entries) {
+      if (!NAME_PARTS.test(e.name) || !readable(e)) continue;
+      const found = [...(readText(e) ?? '').matchAll(AUTHOR_FIELD)];
+      if (!found.length) continue;
+      count += found.length;
+      parts.push(e.name);
+      names.push(...found.map((m) => unescapeXml(m[3] ?? '').trim()));
+    }
+    if (count) warnings.push({ type: 'odf-author-fields', message: 'Fields in the text show the author or sender; they are part of the text, so metaset keeps them.', parts, names: uniq(names), count });
+  }
+
+  // Embedded objects: their own metadata and the names on their comments.
+  {
+    const dirs = new Map(); // folder -> { meta, names }
+    const dir = (d) => dirs.get(d) ?? dirs.set(d, { meta: false, names: [] }).get(d);
+    for (const e of pkg.zip.entries) {
+      const m = OBJECT_META.exec(e.name);
+      if (m && readable(e)) {
+        let root = null;
+        try {
+          root = parseXml(decodeXmlBytes(e.read()));
+        } catch (err) {
+          if (err instanceof ZipLimitError) throw err;
+        }
+        const r = readMeta(root);
+        const d = dir(m[1]);
+        d.meta = !root || Object.keys(r.values).length > 0 || r.extra.length > 0;
+        d.names.push(...['creator', 'lastModifiedBy', 'printedBy'].map((k) => r.values[k]));
+      }
+      const c = OBJECT_NAME_PARTS.exec(e.name);
+      if (c && readable(e)) {
+        const text = readText(e) ?? '';
+        dir(c[1]).names.push(...blockNames(text, ANNOTATION), ...blockNames(text, CHANGE_INFO));
+      }
+    }
+    const named = [...dirs].map(([d, v]) => [d, v.meta, uniq(v.names).filter((n) => n !== NO_NAME)]).filter(([, meta, names]) => meta || names.length);
+    if (named.length) {
+      warnings.push({
+        type: 'odf-objects',
+        message: 'Embedded objects keep their own metadata and names; "Remove everything" leaves them out.',
+        parts: named.map(([d]) => d),
+        names: uniq(named.flatMap(([, , names]) => names)),
+        count: named.length,
+      });
+    }
+  }
+
+  const macros = pkg.zip.entries.filter((e) => MACRO_PARTS.test(e.name) && !e.name.endsWith('/')).map((e) => e.name);
+  if (macros.length) warnings.push({ type: 'odf-macros', message: 'The file has macros (Basic or scripts); metaset keeps them.', parts: macros, names: [], count: macros.length });
+
+  const settings = pkg.get('settings.xml');
+  if (readable(settings)) {
+    const text = readText(settings);
+    const p = text == null ? { found: false } : printerItems(text);
+    if (p.found) warnings.push({ type: 'printer', message: 'settings.xml names the printer and keeps its driver setup.', parts: ['settings.xml'], printers: p.printers, names: [] });
+    const sources = text == null ? [] : mergeSources(text);
+    if (sources.length) warnings.push({ type: 'odf-mail-merge', message: 'settings.xml names the data source of a mail merge; metaset keeps it.', parts: ['settings.xml'], sources, names: [] });
+  }
+
+  const thumbs = pkg.zip.entries.filter((e) => THUMBNAILS.test(e.name)).map((e) => e.name);
+  if (thumbs.length) warnings.push({ type: 'thumbnail', message: 'The package has a thumbnail picture of the first page.', parts: thumbs, names: [] });
+  warnings.push(...mediaWarnings(pkg, PICTURE_PARTS));
+
+  const sig = pkg.zip.entries.filter((e) => SIGNATURES.test(e.name)).map((e) => e.name);
+  if (sig.length) warnings.push({ type: 'odf-signature', message: 'The file is digitally signed; a new copy leaves the signature out.', parts: sig, names: [], dropped: true });
+  const locked = [...pkg.encrypted].filter((n) => n !== 'meta.xml');
+  if (locked.length) warnings.push({ type: 'odf-encrypted', message: 'The file is password-protected; its text, comments and tracked changes can\'t be read.', parts: locked, names: [] });
+
+  return { kind: pkg.kind, mimetype: pkg.mimetype, values, extra, hasMeta: !!metaEntry, warnings };
+}
+
+// ---------------------------------------------------------------- write
+
+/**
+ * A new copy of an ODF package.
+ *   changes: { key: string | null } with the keys readOdfMetadata gives
+ *     (null or '' removes the field; dates are ISO 8601).
+ *   options: {
+ *     removeAll,             // meta.xml keeps only its statistics; comments and
+ *                            // tracked changes say "Author" unless a name is given
+ *     commentAuthors,        // a name to put on every comment
+ *     trackedChangeAuthors,  // a name to put on every tracked change
+ *     removeThumbnail,       // leave out Thumbnails/ and its manifest entries
+ *     keepImageMeta,         // keep camera data in pictures
+ *   }
+ * Every save leaves out the printer in settings.xml and the digital
+ * signature, which the new copy would break anyway.
+ */
+export function writeOdfMetadata(bytes, changes = {}, options = {}) {
+  const removeAll = !!options.removeAll;
+  const name = (key) => {
+    const v = options[key];
+    if (v == null || v === false) return removeAll ? 'Author' : null;
+    const n = typeof v === 'string' ? cleanText(v).trim() : '';
+    if (!n) throw new OfficeError(`${key}: the name to put in place of the old ones`);
+    return n;
+  };
+  const commentName = name('commentAuthors');
+  const trackName = name('trackedChangeAuthors');
+  const pkg = openOdf(bytes);
+  const readable = (e) => e && !pkg.encrypted.has(e.name);
+  const replaced = new Map(); // name -> bytes
+  const removed = new Set();
+  const added = [];
+  const touches = Object.values(changes ?? {}).some((v) => v !== undefined);
+
+  // meta.xml
+  const metaEntry = pkg.get('meta.xml');
+  if (!metaEntry || readable(metaEntry)) {
+    let root = null;
+    if (metaEntry) {
+      try {
+        root = parseXml(decodeXmlBytes(metaEntry.read()));
+      } catch (err) {
+        if (err instanceof ZipLimitError) throw err;
+        root = null; // damaged: kept unless something changes, then written anew
+      }
+    }
+    if (touches || (metaEntry && removeAll)) {
+      const version = /(?:^|\s)(?:[\w.-]+:)?version\s*=\s*"([^"]*)"/.exec(/<(?:[\w.-]+:)?manifest(?=[\s>])[^>]*>/.exec(pkg.manifest ?? '')?.[0] ?? '')?.[1] ?? '1.2';
+      const tree = root ?? newMetaRoot(version);
+      editMeta(tree, changes, removeAll || !root);
+      const out = utf8.encode(XML_DECL + serializeXml(tree));
+      if (!metaEntry) {
+        const any = elements(officeMeta(tree)).length;
+        if (any) {
+          replaced.set('meta.xml', out);
+          added.push('meta.xml');
+        }
+      } else if (touches || removeAll) replaced.set('meta.xml', out);
+    }
+  }
+
+  // Names on comments and tracked changes.
+  if (commentName || trackName) {
+    for (const e of pkg.zip.entries) {
+      if (!NAME_PARTS.test(e.name) || !readable(e) || replaced.has(e.name)) continue;
+      const text = readText(e);
+      if (text == null) continue;
+      let next = text;
+      if (commentName) next = renameBlocks(next, ANNOTATION, commentName);
+      if (trackName) next = renameBlocks(next, CHANGE_INFO, trackName);
+      if (next !== text) replaced.set(e.name, utf8.encode(next));
+    }
+  }
+
+  // Embedded objects: only with "Remove everything", one level deep. Their
+  // meta.xml keeps its statistics, their comments and tracked changes say "Author".
+  if (removeAll) {
+    for (const e of pkg.zip.entries) {
+      if (!readable(e) || replaced.has(e.name)) continue;
+      if (OBJECT_META.test(e.name)) {
+        let root = null;
+        try {
+          root = parseXml(decodeXmlBytes(e.read()));
+        } catch (err) {
+          if (err instanceof ZipLimitError) throw err;
+        }
+        const tree = root ?? newMetaRoot('1.2');
+        editMeta(tree, {}, true);
+        replaced.set(e.name, utf8.encode(XML_DECL + serializeXml(tree)));
+      } else if (OBJECT_NAME_PARTS.test(e.name)) {
+        const text = readText(e);
+        if (text == null) continue;
+        const next = renameBlocks(renameBlocks(text, ANNOTATION, NO_NAME), CHANGE_INFO, NO_NAME);
+        if (next !== text) replaced.set(e.name, utf8.encode(next));
+      }
+    }
+  }
+
+  // The printer.
+  const settings = pkg.get('settings.xml');
+  if (readable(settings)) {
+    const text = readText(settings);
+    if (text != null) {
+      const next = withoutPrinter(text);
+      if (next !== text) replaced.set('settings.xml', utf8.encode(next));
+    }
+  }
+
+  if (options.removeThumbnail) for (const e of pkg.zip.entries) if (THUMBNAILS.test(e.name)) removed.add(e.name);
+  for (const e of pkg.zip.entries) if (SIGNATURES.test(e.name)) removed.add(e.name);
+  if (!options.keepImageMeta) {
+    // cleanPictures keys by lower-case name; ODF names are case-sensitive.
+    const lower = new Map();
+    cleanPictures(pkg, PICTURE_PARTS, new Set([...removed].map((n) => n.toLowerCase())), lower);
+    for (const e of pkg.zip.entries) if (lower.has(e.name.toLowerCase()) && !replaced.has(e.name)) replaced.set(e.name, lower.get(e.name.toLowerCase()));
+  }
+
+  // The manifest lists every part: none for a part left out, one for meta.xml when it is new.
+  if (pkg.manifest != null && readable(pkg.get(MANIFEST)) && (removed.size || added.length)) {
+    const thumbsGone = options.removeThumbnail;
+    let man = pkg.manifest.replace(new RegExp(`[ \\t]*${FILE_ENTRY.source}[ \\t]*\\r?\\n?`, 'g'), (whole, _p, attrs) => {
+      const m = fullPath(attrs);
+      const path = m ? unescapeXml(m[1] ?? m[2]) : null;
+      if (path && (removed.has(path) || (thumbsGone && /^Thumbnails\/?$/i.test(path)))) return '';
+      return whole;
+    });
+    if (added.includes('meta.xml') && !/full-path\s*=\s*["']meta\.xml["']/.test(man)) {
+      const prefix = /<((?:[\w.-]+:)?)manifest(?=[\s>])/.exec(man)?.[1] ?? 'manifest:';
+      man = man.replace(new RegExp(`</${prefix.replace(/[.]/g, '\\.')}manifest\\s*>`), (end) => ` <${prefix}file-entry ${prefix}full-path="meta.xml" ${prefix}media-type="text/xml"/>\n${end}`);
+    }
+    if (man !== pkg.manifest) replaced.set(MANIFEST, utf8.encode(man));
+  }
+
+  // Assemble: mimetype first and stored, then the original order, new parts last.
+  const items = [];
+  const mt = pkg.get('mimetype');
+  if (mt) {
+    const plain = mt === pkg.zip.entries[0] && mt.method === 0 && !mt.extra?.length;
+    items.push(plain ? { entry: mt } : { name: 'mimetype', data: utf8.encode(pkg.mimetype ?? ''), method: 0, time: mt.time, date: mt.date });
+  }
+  const seen = new Set(['mimetype']);
+  for (const e of pkg.zip.entries) {
+    if (e.name === 'mimetype' || removed.has(e.name)) continue;
+    if (replaced.has(e.name)) {
+      if (seen.has(e.name)) continue;
+      seen.add(e.name);
+      items.push({ name: e.name, data: replaced.get(e.name), method: 8, time: e.time, date: e.date });
+    } else items.push({ entry: e });
+  }
+  for (const n of added) if (!seen.has(n)) items.push({ name: n, data: replaced.get(n), method: 8 });
+  return writeZip(items, pkg.bytes);
+}

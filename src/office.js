@@ -97,14 +97,14 @@ function encodeLike(like, text) {
   return utf8.encode(bom ? `\ufeff${text}` : text);
 }
 
-function decodeXmlBytes(bytes) {
+export function decodeXmlBytes(bytes) {
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2));
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2));
   return utf8Decoder.decode(bytes).replace(/^﻿/, '');
 }
 
 const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
-function unescapeXml(s) {
+export function unescapeXml(s) {
   return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (m, e) => {
     if (e[0] === '#') {
       const cp = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
@@ -114,10 +114,10 @@ function unescapeXml(s) {
   });
 }
 // A carriage return goes as &#13;: a reader turns a bare one into a line feed.
-const escText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r/g, '&#13;');
+export const escText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r/g, '&#13;');
 const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
 // XML 1.0 cannot carry most control characters at all.
-const cleanText = (s) => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, '');
+export const cleanText = (s) => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, '');
 
 // Far beyond the props, relationships and content-types parts parsed into
 // trees here; the walks over a tree are recursive, so depth needs a bound.
@@ -484,6 +484,10 @@ function customXmlItems(pkg) {
   return items;
 }
 
+// A sheet's notes: Excel writes xl/comments1.xml, openpyxl (and so pandas
+// and many Python reports) xl/comments/comment1.xml.
+const XL_COMMENTS = /^xl\/comments(?:[^/]*|\/[^/]+)\.xml$/i;
+
 function findPeople(pkg, kind, depth = 0) {
   const warnings = [];
   const add = (type, message, parts, names) => {
@@ -524,7 +528,7 @@ function findPeople(pkg, kind, depth = 0) {
   {
     const parts = [];
     const names = [];
-    for (const e of xmlParts(pkg, /^xl\/comments[^/]*\.xml$/i)) {
+    for (const e of xmlParts(pkg, XL_COMMENTS)) {
       const t = safeText(pkg, e, warnings);
       // "tc={GUID}" is not a name: it links a note to its threaded comment,
       // whose author is in xl/persons (listed below).
@@ -1055,13 +1059,14 @@ const MEDIA_PARTS = /(?:^|\/)media\/[^/]+$/i;
 const isPicture = (e) => pictureType(e.head(12)) !== null;
 
 // EXIF, XMP, Photoshop data, comments and PNG text inside media parts.
-function mediaWarnings(pkg) {
+// re: which parts hold pictures (OpenDocument keeps them in Pictures/).
+export function mediaWarnings(pkg, re = MEDIA_PARTS) {
   const parts = [];
   const kinds = new Set();
   const big = [];
   const broken = [];
   for (const e of pkg.zip.entries) {
-    if (!MEDIA_PARTS.test(e.name) || !isPicture(e)) continue;
+    if (!re.test(e.name) || !isPicture(e)) continue;
     if (isBigTiff(e.head(12))) {
       big.push(e.name);
       continue;
@@ -1109,6 +1114,24 @@ function mediaWarnings(pkg) {
     kinds: list,
     dropped: true,
   }, ...keptNotes];
+}
+
+// Pictures in parts matching `re` without their camera data, into
+// `replaced` (lower-case name -> bytes); parts already in `removed` or
+// `replaced` are skipped, and so are those that carry none or can't be read.
+export function cleanPictures(pkg, re, removed, replaced) {
+  for (const e of pkg.zip.entries) {
+    const key = e.name.toLowerCase();
+    if (!re.test(e.name) || removed.has(key) || replaced.has(key) || !isPicture(e)) continue;
+    let out = null;
+    try {
+      out = stripFile(e.read());
+    } catch (err) {
+      if (err instanceof ZipLimitError) throw err;
+      out = null; // unreadable: copied as it is
+    }
+    if (out) replaced.set(key, out);
+  }
 }
 
 // ---------------------------------------------------------------- the folder a workbook was saved in
@@ -1438,7 +1461,7 @@ function renamePeople(pkg, edit, { commentName, trackName, kind, everyone = fals
       return undefined;
     })));
     // Excel: <authors><author>; a note's text often starts with "Name:" in bold.
-    edit(/^xl\/comments[^/]*\.xml$/i, (t) => {
+    edit(XL_COMMENTS, (t) => {
       const olds = [];
       t = t.replace(/(<(?:[\w.-]+:)?author>)([^<]*)(<\/(?:[\w.-]+:)?author>)/g, (m, a, v, b) => {
         const old = unescapeXml(v);
@@ -2058,20 +2081,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
   }
 
   // Camera data inside pictures: only pictures that carry some are rewritten.
-  if (!options.keepImageMeta) {
-    for (const e of pkg.zip.entries) {
-      const key = e.name.toLowerCase();
-      if (!MEDIA_PARTS.test(e.name) || removed.has(key) || replaced.has(key) || !isPicture(e)) continue;
-      let out = null;
-      try {
-        out = stripFile(e.read());
-      } catch (err) {
-        if (err instanceof ZipLimitError) throw err;
-        out = null; // unreadable: copied as it is
-      }
-      if (out) replaced.set(key, out);
-    }
-  }
+  if (!options.keepImageMeta) cleanPictures(pkg, MEDIA_PARTS, removed, replaced);
 
   // The folder Excel last saved the workbook in, the name on its
   // reservation and the name on each pivot cache's last refresh: only that

@@ -23,7 +23,10 @@ function h(tag, attrs = {}, ...children) {
   return el;
 }
 
-const KIND_NAMES = { pdf: 'PDF', docx: 'Word document', xlsx: 'Excel workbook', pptx: 'PowerPoint presentation' };
+const KIND_NAMES = {
+  pdf: 'PDF', docx: 'Word document', xlsx: 'Excel workbook', pptx: 'PowerPoint presentation',
+  odt: 'OpenDocument text', ods: 'OpenDocument spreadsheet', odp: 'OpenDocument presentation',
+};
 const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 let state = null;

@@ -856,7 +856,20 @@ export function writeMetadata(bytes, changes = {}) {
   };
   const custom = {};
   for (const key of info.keys()) if (!STANDARD_KEYS.includes(key)) custom[key] = text(key);
-  const pdfaid = oldXmp['pdfaid:part'] ? { part: oldXmp['pdfaid:part'], conformance: oldXmp['pdfaid:conformance'] } : null;
+  // A PDF/A or PDF/UA claim stays, Remove everything included: it says
+  // which standard the file meets, nothing about who made it. PDF/UA asks
+  // for a title in the XMP, so its claim goes when the copy has none.
+  const idXmp = removeAll ? parseXmp(readXmpText(doc)) : oldXmp;
+  const claim = (prefix, keys) => {
+    const out = {};
+    for (const k of keys) {
+      const v = idXmp[`${prefix}:${k}`];
+      if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+    }
+    return out.part ? out : null;
+  };
+  const pdfaid = claim('pdfaid', ['part', 'conformance', 'rev', 'amd']);
+  const pdfuaid = text('Title') ? claim('pdfuaid', ['part', 'rev', 'amd']) : null;
   // Made here so verify can leave them out (see markFresh).
   const xmpIdValues = wantXmp && (info.size || pdfaid) ? xmpIdsFor(xmpIds) : {};
   const xmpText = wantXmp && (info.size || pdfaid)
@@ -874,6 +887,7 @@ export function writeMetadata(bytes, changes = {}) {
         ...xmpIdValues,
         custom,
         pdfaid,
+        pdfuaid,
       })
     : null;
 

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<meta name="description" content="See and change who, when and which app a PDF or Office file says made it. Runs in your browser; nothing is uploaded.">
+<meta name="description" content="See and change who, when and which app a PDF, Office or OpenDocument file says made it. Runs in your browser; nothing is uploaded.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f2f2ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#121211" media="(prefers-color-scheme: dark)">
@@ -31,7 +31,7 @@
   <section class="intro" id="intro" aria-labelledby="intro-title">
     <div class="intro-copy">
       <h1 id="intro-title">Every file says who made it, with which app, and when.</h1>
-      <p class="lede">Open a PDF, Word, Excel or PowerPoint file to read what it says about you. Change what you want and save a new copy. The file is read on this device and never uploaded.</p>
+      <p class="lede">Open a PDF, Word, Excel, PowerPoint or OpenDocument file to read what it says about you. Change what you want and save a new copy. The file is read on this device and never uploaded.</p>
     </div>
     <button type="button" class="dropzone" id="dropzone" aria-describedby="drop-sub">
       <span class="dropzone-title">Drop a file here<br>or choose one</span>
@@ -41,7 +41,7 @@
         <span class="drop-row"><b>When</b><i></i></span>
         <span class="drop-row"><b>Earlier versions</b><i></i></span>
       </span>
-      <span class="dropzone-sub" id="drop-sub">PDF, Word, Excel or PowerPoint</span>
+      <span class="dropzone-sub" id="drop-sub">PDF, Word, Excel, PowerPoint or OpenDocument</span>
     </button>
     <div class="samples">
       <p class="sample-row">
@@ -56,7 +56,7 @@
       <li><strong>Checked after saving.</strong> metaset reads the new copy back and searches every byte for each old value.</li>
     </ul>
     <input type="file" id="file-input" class="visually-hidden" tabindex="-1" aria-hidden="true"
-      accept=".pdf,application/pdf,.docx,.xlsx,.pptx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation">
+      accept=".pdf,application/pdf,.docx,.xlsx,.pptx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,.odt,.ods,.odp,application/vnd.oasis.opendocument.text,application/vnd.oasis.opendocument.spreadsheet,application/vnd.oasis.opendocument.presentation">
   </section>
 
   <section class="file" id="file" hidden aria-labelledby="file-name">

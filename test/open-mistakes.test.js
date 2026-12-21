@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readMetadata } from '../src/pdf.js';
 import { openFile, openErrorText, saveName, CutOffError } from '../src/ui-formats.js';
+import { writeZip } from '../src/zip.js';
 import { makePdf, pages } from './helpers.js';
 
 const CV = new Uint8Array(readFileSync(new URL('../examples/jane-doe-cv.pdf', import.meta.url)));
@@ -112,5 +113,21 @@ describe('the name the clean copy is offered under', () => {
     assert.equal(saveName('.docx', 'docx'), 'document.docx');
     assert.equal(saveName('.docx', 'pdf'), 'document.pdf');
     assert.equal(saveName('...', 'pdf'), 'document.pdf');
+  });
+});
+
+describe('a macro-enabled PowerPoint show (.ppsm)', () => {
+  const DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+  const ppsm = () => writeZip([
+    { name: '[Content_Types].xml', data: `${DECL}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml"/></Types>` },
+    { name: '_rels/.rels', data: `${DECL}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>` },
+    { name: 'ppt/presentation.xml', data: `${DECL}<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>` },
+  ]);
+
+  test('opens as a PowerPoint file and keeps its ending', async () => {
+    const doc = await openFile('show.ppsm', ppsm());
+    assert.equal(doc.kind, 'pptx');
+    assert.equal(saveName('show.ppsm', doc.kind), 'show.ppsm');
+    assert.equal(saveName('show.ppsm', 'pdf'), 'show.pdf');
   });
 });

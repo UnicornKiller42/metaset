@@ -10,7 +10,7 @@ export class UnsupportedError extends Error {}
 export class OfficeComingSoon extends Error {}
 export class CutOffError extends Error {}
 
-const OFFICE_EXT = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx)$/i;
+const OFFICE_EXT = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
 const OFFICE_KIND = (name) => {
   const e = (/\.(\w+)$/.exec(name)?.[1] ?? '').toLowerCase();
   if (e.startsWith('d')) return 'docx';
@@ -24,9 +24,28 @@ const isPdf = (b) => {
 };
 const isZip = (b) => b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b;
 
+// OpenDocument: .odt, .ods, .odp, their templates (.ott, .ots, .otp) and
+// master documents (.odm). Its first zip entry is "mimetype", stored, so
+// the type shows in the first bytes whatever the file is called.
+const ODF_EXT = /\.(odt|ods|odp|ott|ots|otp|odm)$/i;
+const ODF_KINDS = new Set(['odt', 'ods', 'odp']);
+const ODF_KIND = (name) => (/\.o[dt]s$/i.test(name) ? 'ods' : /\.o[dt]p$/i.test(name) ? 'odp' : 'odt');
+const isOdf = (b) => isZip(b) && b.length >= 38 + 35
+  && String.fromCharCode(...b.subarray(30, 38)) === 'mimetype'
+  && String.fromCharCode(...b.subarray(38, 73)) === 'application/vnd.oasis.opendocument.';
+
+// Flat OpenDocument: the whole document as one XML file (.fodt, .fods,
+// .fodp, .fodg), which LibreOffice saves for version control. metaset
+// doesn't write those, so they are refused with a way out.
+const FLAT_ODF_EXT = /\.fod[tspg]$/i;
+const isFlatOdf = (b) => /<office:document[\s>]/.test(new TextDecoder().decode(b.subarray(0, 4096)));
+
 export function detectKind(name, bytes) {
   if (isPdf(bytes)) return 'pdf';
+  if (!isZip(bytes) && (FLAT_ODF_EXT.test(name) || isFlatOdf(bytes))) throw new UnsupportedError('flat-odf');
+  if (isOdf(bytes)) return 'odf';
   if (isZip(bytes) && OFFICE_EXT.test(name)) return 'office';
+  if (ODF_EXT.test(name)) return 'odf';
   if (/\.pdf$/i.test(name)) return 'pdf';
   if (OFFICE_EXT.test(name)) return 'office';
   if (/\.(doc|xls|ppt)$/i.test(name)) throw new UnsupportedError('old-office');
@@ -168,6 +187,18 @@ const OFFICE_TEXT = {
     return `PowerPoint keeps a history of who changed which slides, as it does for a deck edited in PowerPoint for the web or saved to OneDrive or SharePoint${names ? `, and it names ${names}` : ''}, with their account IDs, which are often e-mail addresses. “Remove everything” leaves it out.`;
   },
   'custom-xml': (w) => customXmlText(w, 'The file has', 'the document'),
+  'odf-signature': () => 'This file is digitally signed. Saving a new copy breaks the signature, so the copy leaves it out, with the signer’s name and certificate. Your original file keeps the signature.',
+  'odf-objects': (w) => {
+    const names = namesOf(w);
+    return `${plural(w.count, 'An object embedded in this document', '# objects embedded in this document')} (such as a chart) ${plural(w.count, 'keeps its', 'keep their')} own metadata, comments or tracked changes${names ? `, naming ${names}` : ''}. “Remove everything” leaves ${plural(w.count, 'its', 'their')} metadata out and puts “Author” on ${plural(w.count, 'its', 'their')} comments and tracked changes; other saves keep ${plural(w.count, 'it', 'them')} as ${plural(w.count, 'it is', 'they are')}.`;
+  },
+  'odf-author-fields': (w) => {
+    const names = namesOf(w);
+    return `${plural(w.count, 'A field in the text shows', '# fields in the text show')} the author or sender${names ? `, such as ${names}` : ''}, as the app filled ${plural(w.count, 'it', 'them')} in. ${plural(w.count, 'It is', 'They are')} part of the text, so metaset keeps ${plural(w.count, 'it', 'them')}; change or remove ${plural(w.count, 'it', 'them')} in the app before you send the file.`;
+  },
+  'odf-macros': () => 'This file has macros (Basic or scripts), which can name the person who wrote them in their code or comments. metaset keeps them as they are; remove them in the app if you don’t need them.',
+  'odf-mail-merge': (w) => `The file remembers the data source of a mail merge${w.sources?.length ? `, ${listText(w.sources.slice(0, 2))},` : ''} which can name a database or an address list on the computer it was made on. metaset keeps it; remove the mail merge in the app if you don’t need it.`,
+  'odf-encrypted': () => "This file is password-protected, so metaset can't read its text, comments or tracked changes and can't tell whether they name anyone. They stay as they are; the document properties can still be changed.",
   'embedded-custom-xml': (w) => {
     const docs = w.docs?.length ?? 1;
     return customXmlText(w, plural(docs, 'A document embedded in this one has', '# documents embedded in this one have'), plural(docs, 'the embedded document', 'the embedded documents'));
@@ -219,7 +250,7 @@ const PROPS_NOTE = (k) => `metaset couldn't read ${PROPS_WORDS[k]}, so it can't 
   ? 'If you remove everything, metaset leaves them out; if you change or add one, it writes them anew from what you set'
   : 'If you change one of them or remove everything, metaset writes them anew from what you set'}, so none of the old values carry over; otherwise it keeps them unchanged.`;
 // The parts the comment and tracked-change name fixes edit.
-const RENAMED_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$|^xl\/comments[^/]*\.xml$|^xl\/persons\/[^/]+\.xml$|^ppt\/(?:commentAuthors|authors)\.xml$/i;
+const RENAMED_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$|^xl\/comments(?:[^/]*|\/[^/]+)\.xml$|^xl\/persons\/[^/]+\.xml$|^ppt\/(?:commentAuthors|authors)\.xml$/i;
 const DATE_WORDS = { created: 'date it was created', modified: 'date it was last changed', lastPrinted: 'date it was last printed' };
 const listText = (a) => (a.length > 1 ? `${a.slice(0, -1).join(', ')} and ${a.at(-1)}` : (a[0] ?? ''));
 // A part of an Office file in plain words where that is easy, else its path.
@@ -321,6 +352,11 @@ const HIDDEN_LABEL = {
   'embedded-documents': 'metadata of embedded documents',
   'change-history': 'history of changes',
   'custom-xml': 'custom XML parts',
+  'odf-signature': 'digital signature',
+  'odf-objects': 'metadata of embedded objects',
+  'odf-author-fields': 'author fields in the text',
+  'odf-macros': 'macros',
+  'odf-mail-merge': 'mail merge data source',
   'embedded-custom-xml': 'custom XML parts of embedded documents',
   'bad-date': 'unreadable dates',
   'unreadable-part': 'unreadable parts',
@@ -382,7 +418,8 @@ function fixFor(w, kind) {
     return withHint({ id: w.type, name: true, label: 'Change the name on the comments', tail: 'What the comments say stays as it is.' }, kind);
   }
   // Word's tracked changes only (an Excel revision history is not changed).
-  if (w.type === 'tracked-change-authors' && (w.parts ?? []).every((p) => /^word\//i.test(p))) {
+  // OpenDocument's are in content.xml and styles.xml.
+  if (w.type === 'tracked-change-authors' && (w.parts ?? []).every((p) => /^word\/|^(?:content|styles)\.xml$/i.test(p))) {
     return withHint({
       id: w.type, name: true, label: 'Change the name on the tracked changes',
       tail: "The changes stay as they are: metaset doesn't accept or reject them, so they still show as changes.",
@@ -435,7 +472,8 @@ export function hiddenNotes(warnings, kind = 'office') {
     if (PEOPLE_TEXT[w.type]) {
       const names = (w.names ?? []).slice(0, 6);
       const fix = fixFor(w, kind);
-      const advice = fix ? '' : " metaset doesn't change those, so remove or resolve them in the app before you send the file.";
+      const advice = ODF_KINDS.has(kind) ? ' “Remove everything” puts “Author” in their place.'
+        : fix ? '' : " metaset doesn't change those, so remove or resolve them in the app before you send the file.";
       withFix(w, { type: w.type, text: `${PEOPLE_TEXT[w.type]}${names.length ? `: ${names.join(', ')}` : ''}.${advice}` });
     } else if (kind !== 'pdf' && GROUPED.has(w.type)) {
       if (grouped.has(w.type)) continue;
@@ -534,6 +572,44 @@ async function openOffice(name, bytes) {
   };
 }
 
+// ---------------------------------------------------------------- OpenDocument
+
+let odfModule;
+async function loadOdf() {
+  if (odfModule !== undefined) return odfModule;
+  try {
+    const m = await import('./odf.js');
+    odfModule = typeof m.readOdfMetadata === 'function' && typeof m.writeOdfMetadata === 'function' ? m : null;
+  } catch {
+    odfModule = null;
+  }
+  return odfModule;
+}
+
+function odfView(m, kind) {
+  const hidden = hiddenNotes(m.warnings, kind);
+  return {
+    values: { ...m.values }, raw: { ...m.values }, extra: [...m.extra], older: [],
+    flags: { encrypted: false, signed: false }, facts: {}, notes: hidden.map((n) => n.text), hidden,
+  };
+}
+
+async function openOdf(name, bytes) {
+  const odf = await loadOdf();
+  if (!odf) throw new OfficeComingSoon();
+  const m = odf.readOdfMetadata(bytes);
+  const kind = m.kind ?? ODF_KIND(name);
+  return {
+    kind,
+    ...odfView(m, kind),
+    write: (changes) => odf.writeOdfMetadata(bytes, changes.info ?? {}, {
+      removeAll: !!changes.removeAll,
+      ...fixOptions(kind, changes.fixes, authorAfter(m.values.creator, changes)),
+    }),
+    reread: (out) => odfView(odf.readOdfMetadata(out), kind),
+  };
+}
+
 // ---------------------------------------------------------------- entry
 
 // The one line the reader sees when a file does not open. size: its bytes.
@@ -544,7 +620,10 @@ export function openErrorText(err, size) {
   if (err instanceof UnsupportedError && err.message === 'old-office') {
     return 'This is an older Office file (.doc, .xls or .ppt). metaset works with the newer kind. Open it in Word, Excel or PowerPoint and save it as .docx, .xlsx or .pptx first.';
   }
-  if (err instanceof UnsupportedError) return "metaset works with PDF, Word (.docx), Excel (.xlsx) and PowerPoint (.pptx) files. This file isn't one of those.";
+  if (err instanceof UnsupportedError && err.message === 'flat-odf') {
+    return 'This is a flat OpenDocument file (.fodt, .fods or .fodp), the whole document saved as one XML file. metaset works with the usual zipped kind. Open it in LibreOffice and save it as .odt, .ods or .odp first.';
+  }
+  if (err instanceof UnsupportedError) return "metaset works with PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) and OpenDocument (.odt, .ods, .odp) files. This file isn't one of those.";
   if (/OLE|password/i.test(err?.message ?? '')) return "This Office file is password-protected or very old, so metaset can't open it. Remove the password in the app, save it again, and open that copy.";
   return "metaset couldn't read this file. It may be damaged, or not the kind of file its name says.";
 }
@@ -557,9 +636,12 @@ const KIND_EXT = {
   pdf: /^pdf$/i,
   docx: /^(docx|docm|dotx|dotm)$/i,
   xlsx: /^(xlsx|xlsm|xltx|xltm)$/i,
-  pptx: /^(pptx|pptm|potx|potm|ppsx)$/i,
+  pptx: /^(pptx|pptm|potx|potm|ppsx|ppsm)$/i,
+  odt: /^(odt|ott|odm)$/i,
+  ods: /^(ods|ots)$/i,
+  odp: /^(odp|otp)$/i,
 };
-const DOC_EXT = /^(pdf|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|doc|xls|ppt)$/i;
+const DOC_EXT = /^(pdf|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm|doc|xls|ppt|odt|ods|odp|ott|ots|otp|odm)$/i;
 
 export function saveName(name, kind) {
   // Trailing dots and spaces are dropped (Windows drops them anyway), and a
@@ -574,6 +656,7 @@ export function saveName(name, kind) {
 
 export async function openFile(name, bytes) {
   const kind = detectKind(name, bytes);
+  if (kind === 'odf') return openOdf(name, bytes);
   return kind === 'pdf' ? openPdf(bytes) : openOffice(name, bytes);
 }
 

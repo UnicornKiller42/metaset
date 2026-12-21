@@ -15,6 +15,7 @@ export const NS = {
   stDim: 'http://ns.adobe.com/xap/1.0/sType/Dimensions#',
   pdfx: 'http://ns.adobe.com/pdfx/1.3/',
   pdfaid: 'http://www.aiim.org/pdfa/ns/id/',
+  pdfuaid: 'http://www.aiim.org/pdfua/ns/id/',
 };
 const PREFIX_OF = Object.fromEntries(Object.entries(NS).map(([p, u]) => [u, p]));
 
@@ -196,7 +197,8 @@ export function uuid() {
 // A complete XMP packet. f holds plain strings (dates already ISO 8601):
 // { title, author, subject, keywords, producer, creatorTool, createDate,
 //   modifyDate, metadataDate, trapped, documentId, instanceId,
-//   custom: { key: value }, pdfaid: { part, conformance } }.
+//   custom: { key: value }, pdfaid: { part, conformance, rev, amd },
+//   pdfuaid: { part, rev, amd } }.
 export function buildXmp(f) {
   const props = [];
   const simple = (q, v) => v != null && props.push(`   <${q}>${escapeXml(v)}</${q}>`);
@@ -216,11 +218,11 @@ export function buildXmp(f) {
   simple('xmpMM:DocumentID', f.documentId);
   simple('xmpMM:InstanceID', f.instanceId);
   for (const [k, v] of Object.entries(f.custom ?? {})) if (isXmlName(k)) simple(`pdfx:${k}`, v);
-  if (f.pdfaid?.part) {
-    simple('pdfaid:part', f.pdfaid.part);
-    simple('pdfaid:conformance', f.pdfaid.conformance);
+  for (const p of ['pdfaid', 'pdfuaid']) {
+    if (!f[p]?.part) continue;
+    for (const k of ['part', 'conformance', 'rev', 'amd']) simple(`${p}:${k}`, f[p][k]);
   }
-  const used = ['dc', 'pdf', 'xmp', 'xmpMM', 'pdfx', 'pdfaid'].filter((p) => props.some((l) => l.includes(`<${p}:`)));
+  const used = ['dc', 'pdf', 'xmp', 'xmpMM', 'pdfx', 'pdfaid', 'pdfuaid'].filter((p) => props.some((l) => l.includes(`<${p}:`)));
   const decls = used.map((p) => `\n    xmlns:${p}="${NS[p]}"`).join('');
   const body = [
     '<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>',

@@ -48,6 +48,25 @@ export const OFFICE_FIELDS = [
   { key: 'TotalTime', group: 'other', label: 'Minutes spent editing', tech: 'TotalTime' },
 ];
 
+// OpenDocument (odt, ods, odp): meta.xml, under the Office keys where they
+// mean the same.
+export const ODF_FIELDS = [
+  { key: 'creator', group: 'who', label: 'Author', tech: 'meta:initial-creator' },
+  { key: 'lastModifiedBy', group: 'who', label: 'Last saved by', tech: 'dc:creator' },
+  { key: 'printedBy', group: 'who', label: 'Last printed by', tech: 'meta:printed-by' },
+  { key: 'Application', group: 'app', label: 'Made with', tech: 'meta:generator', help: 'The app that saved the file.' },
+  { key: 'Template', group: 'app', label: 'Template', tech: 'meta:template' },
+  { key: 'created', group: 'when', label: 'Created', type: 'date', role: 'created', tech: 'meta:creation-date' },
+  { key: 'modified', group: 'when', label: 'Last changed', type: 'date', role: 'modified', tech: 'dc:date' },
+  { key: 'lastPrinted', group: 'when', label: 'Last printed', type: 'date', tech: 'meta:print-date' },
+  { key: 'title', group: 'about', label: 'Title', tech: 'dc:title' },
+  { key: 'subject', group: 'about', label: 'Subject', tech: 'dc:subject' },
+  { key: 'keywords', group: 'about', label: 'Keywords', tech: 'meta:keyword' },
+  { key: 'description', group: 'about', label: 'Comments', tech: 'dc:description' },
+  { key: 'revision', group: 'other', label: 'Revision number', tech: 'meta:editing-cycles' },
+  { key: 'editingDuration', group: 'other', label: 'Time spent editing', tech: 'meta:editing-duration', help: 'As stored, such as PT1H30M, or a number of minutes.' },
+];
+
 // Bidi embedding, override and isolate controls (U+202A to U+202E, U+2066 to
 // U+2069) in text read from a file reorder the text around them on screen,
 // so a value or file name ending in "\u202Egpj.exe" shows as "exe.jpg" and can
@@ -59,7 +78,7 @@ export const showControls = (s) => String(s).replace(/[\u202A-\u202E\u2066-\u206
 // with a day and time (an empty date is still an object with its zone).
 export const isFilled = (v) => (v && typeof v === 'object' ? !!v.local : !!v);
 
-export const fieldsFor = (kind) => (kind === 'pdf' ? PDF_FIELDS : OFFICE_FIELDS);
+export const fieldsFor = (kind) => (kind === 'pdf' ? PDF_FIELDS : ['odt', 'ods', 'odp'].includes(kind) ? ODF_FIELDS : OFFICE_FIELDS);
 
 // The known fields plus one "other" text field for each extra key the
 // file carries (custom keys), in file order.
@@ -514,7 +533,7 @@ const IGNORED = new Set(['application/pdf', 'True', 'False', 'Unknown', '1.0']);
 // property names), which any new XMP packet writes again. Illustrator's page
 // and swatch fields (xmpTPg:, xmpG:, stDim:) hold numbers such as 255 that
 // any PDF holds anyway.
-const SKIP_XMP = /^(dc:format|pdf:PDFVersion|pdfaid:|xmpTPg:|xmpG:|stDim:|xmp:Rating|http:\/\/www\.aiim\.org\/pdfa\/ns\/)/;
+const SKIP_XMP = /^(dc:format|pdf:PDFVersion|pdfaid:|pdfuaid:|xmpTPg:|xmpG:|stDim:|xmp:Rating|http:\/\/www\.aiim\.org\/pdfa\/ns\/)/;
 
 // A long History, DocumentAncestors or Ingredients list (InDesign and
 // Photoshop can keep thousands of entries) is checked for its first values
@@ -664,7 +683,7 @@ export function appShortName(value) {
 
 const KEYS = {
   pdf: { who: ['Author'], app: ['Creator', 'Producer'], dates: ['CreationDate', 'ModDate'] },
-  office: { who: ['creator', 'lastModifiedBy', 'Company', 'Manager'], app: ['Application'], dates: ['created', 'modified', 'lastPrinted'] },
+  office: { who: ['creator', 'lastModifiedBy', 'Company', 'Manager', 'printedBy'], app: ['Application'], dates: ['created', 'modified', 'lastPrinted'] },
 };
 
 const listOf = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]);
