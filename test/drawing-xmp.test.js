@@ -57,6 +57,6 @@ describe('XMP on pages and placed drawings', () => {
     assert.match(note.text, /^2 placed drawings in this PDF carry their own XMP metadata/);
     assert.equal(note.dropped, true);
     const after = doc.reread(doc.write({}));
-    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['XMP metadata on pages and placed drawings']);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['XMP metadata on pages, drawings, fonts and annotations']);
   });
 });

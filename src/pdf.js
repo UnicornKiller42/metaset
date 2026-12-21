@@ -988,6 +988,8 @@ export function writeMetadata(bytes, changes = {}) {
       if (win instanceof PDFDict) pathSpecs.add(win);
     }
     if (pathSpecs.has(v)) for (const k of FILESPEC_KEYS) set(k, v.get(k), false);
+    // A file specification's description, where some apps put the path.
+    if (v.has('Desc') && (pathSpecs.has(v) || isName(v.get('Type'), 'Filespec') || v.has('EF'))) set('Desc', v.get('Desc'), false);
     return out;
   };
 

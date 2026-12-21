@@ -101,13 +101,36 @@ export function actionPaths(doc, a) {
   return out.filter((t) => t && isLocalPdfPath(t));
 }
 
+// The local path a file specification's description (/Desc) holds, as
+// text, or '': some apps put the path of the file there.
+export function descPath(doc, fs) {
+  const d = doc.resolve(fs);
+  const v = d instanceof PDFDict ? doc.resolve(d.get('Desc')) : null;
+  const t = v instanceof PDFString ? decodeText(v.bytes).replace(/\0+$/, '').trim() : '';
+  return t && isLocalPdfPath(t) ? t : '';
+}
+
 // Local paths in the actions of links and other annotations, and of
-// bookmarks, each action once: { count: the actions, paths }.
+// bookmarks, each action once, and in the descriptions of the file
+// specifications of actions, attached files and file attachment
+// annotations, each once: { count: the actions and descriptions,
+// descriptions, paths }.
 function localFileLinks(doc, catalog, pages) {
   const paths = [];
   let count = 0;
+  let descriptions = 0;
   let budget = MAX_NODES;
   const seen = new Set();
+  const spec = (v) => {
+    if (v == null) return;
+    const key = v instanceof PDFRef ? v.key : doc.resolve(v);
+    if (seen.has(key) || --budget < 0) return;
+    seen.add(key);
+    const t = descPath(doc, v);
+    if (!t) return;
+    descriptions++;
+    paths.push(t);
+  };
   const action = (v) => {
     if (v == null) return;
     const key = v instanceof PDFRef ? v.key : doc.resolve(v);
@@ -116,6 +139,8 @@ function localFileLinks(doc, catalog, pages) {
     const found = actionPaths(doc, v);
     if (found.length) count++;
     paths.push(...found);
+    const a = doc.resolve(v);
+    if (a instanceof PDFDict && PATH_ACTIONS.has(a.nameOf('S'))) spec(a.get('F'));
   };
   for (const p of pages) {
     if (budget < 0) break;
@@ -123,9 +148,13 @@ function localFileLinks(doc, catalog, pages) {
     if (!Array.isArray(annots)) continue;
     for (const r of annots) {
       const a = doc.resolve(r);
-      if (a instanceof PDFDict) action(a.get('A'));
+      if (!(a instanceof PDFDict)) continue;
+      action(a.get('A'));
+      if (a.nameOf('Subtype') === 'FileAttachment') spec(a.get('FS'));
     }
   }
+  const names = doc.resolve(catalog.get('Names'));
+  if (names instanceof PDFDict) for (const [, fs] of nameTree(doc, names.get('EmbeddedFiles'))) spec(fs);
   const outlines = doc.resolve(catalog.get('Outlines'));
   const items = outlines instanceof PDFDict ? [outlines.get('First')] : [];
   const done = new Set();
@@ -139,7 +168,7 @@ function localFileLinks(doc, catalog, pages) {
     action(item.get('A'));
     items.push(item.get('Next'), item.get('First'));
   }
-  return { count, paths };
+  return { count: count + descriptions, descriptions, paths };
 }
 
 function textOf(doc, v) {
@@ -361,10 +390,15 @@ function countOtherScripts(doc, catalog, pages) {
 // with metadata inside the image
 // data, kinds: what that is ('EXIF', 'XMP', 'Photoshop', 'comment'...),
 // figures: forms with pdfTeX's /PTEX.* keys, figureNames: the authors in
-// their /PTEX.InfoDict, figureFiles: their /PTEX.FileName }.
+// their /PTEX.InfoDict, figureFiles: their /PTEX.FileName, fontXmp: fonts
+// with an XMP packet on the font, its descriptor or its font file,
+// appearanceXmp: annotations with one on an appearance stream }. The
+// resources of annotation appearances are walked as a page's are.
 function imageFindings(doc, pages) {
   const found = new Set();
   const forms = new Set();
+  const fonts = new Set();
+  const appearances = new Set();
   const figures = new Set();
   const figureNames = [];
   const figureFiles = [];
@@ -377,9 +411,34 @@ function imageFindings(doc, pages) {
     if (k.length) camera.add(id);
     for (const x of k) kinds.add(x);
   };
+  const hasXmp = (d) => {
+    d = doc.resolve(d);
+    const m = d instanceof PDFStream ? d.dict.get('Metadata') : d instanceof PDFDict ? d.get('Metadata') : null;
+    return doc.resolve(m) instanceof PDFStream;
+  };
+  // A font, its descriptor or its font file; a Type0 font's descendant too.
+  const fontHasXmp = (f, depth = 0) => {
+    f = doc.resolve(f);
+    if (!(f instanceof PDFDict) || depth > 2) return false;
+    if (hasXmp(f)) return true;
+    const fd = doc.resolve(f.get('FontDescriptor'));
+    if (fd instanceof PDFDict && (hasXmp(fd) || ['FontFile', 'FontFile2', 'FontFile3'].some((k) => hasXmp(fd.get(k))))) return true;
+    const desc = doc.resolve(f.get('DescendantFonts'));
+    return Array.isArray(desc) && desc.some((d) => fontHasXmp(d, depth + 1));
+  };
   const visitResources = (res, depth) => {
     res = doc.resolve(res);
     if (!(res instanceof PDFDict) || depth > 16) return;
+    const fontRes = doc.resolve(res.get('Font'));
+    if (fontRes instanceof PDFDict) {
+      for (const key of fontRes.keys()) {
+        const ref = fontRes.get(key);
+        const id = ref instanceof PDFRef ? ref.key : null;
+        if (id && seen.has(id)) continue;
+        if (id) seen.add(id);
+        if (fontHasXmp(ref)) fonts.add(id ?? `${fonts.size}#direct`);
+      }
+    }
     const xo = doc.resolve(res.get('XObject'));
     if (!(xo instanceof PDFDict)) return;
     for (const key of xo.keys()) {
@@ -407,14 +466,42 @@ function imageFindings(doc, pages) {
       }
     }
   };
+  // An annotation's appearance streams: /N, /R and /D, each a stream or a
+  // dictionary of streams by state.
+  const visitAppearances = (annot, id) => {
+    const ap = doc.resolve(annot.get('AP'));
+    if (!(ap instanceof PDFDict)) return;
+    for (const k of ['N', 'R', 'D']) {
+      const v = doc.resolve(ap.get(k));
+      const streams = v instanceof PDFStream ? [ap.get(k)] : v instanceof PDFDict ? v.keys().map((s) => v.get(s)) : [];
+      for (const ref of streams) {
+        const sid = ref instanceof PDFRef ? ref.key : null;
+        if (sid && seen.has(sid)) continue;
+        if (sid) seen.add(sid);
+        const st = doc.resolve(ref);
+        if (!(st instanceof PDFStream)) continue;
+        if (hasXmp(st)) appearances.add(id);
+        visitResources(st.dict.get('Resources'), 1);
+      }
+    }
+  };
+  let budget = MAX_NODES;
   for (const p of pages) {
     visitResources(p.get('Resources'), 0);
     const thumb = p.get('Thumb');
     const t = doc.resolve(thumb);
     if (t instanceof PDFStream) inData(t, thumb instanceof PDFRef ? thumb.key : `${camera.size}#thumb`);
+    const annots = doc.resolve(p.get('Annots'));
+    if (!Array.isArray(annots)) continue;
+    for (const r of annots) {
+      if (--budget < 0) break;
+      const a = doc.resolve(r);
+      if (a instanceof PDFDict) visitAppearances(a, r instanceof PDFRef ? r.key : `${budget}#annot`);
+    }
   }
   return {
     xmp: found.size, formXmp: forms.size, camera: camera.size, kinds: [...kinds].sort(), figures: figures.size, figureNames: uniq(figureNames), figureFiles: uniq(figureFiles),
+    fontXmp: fonts.size, appearanceXmp: appearances.size,
   };
 }
 
@@ -469,7 +556,7 @@ export function pdfWarnings(doc) {
     warnings.push({
       type: 'annotation-authors',
       message: commented
-        ? `${commented} comment${commented === 1 ? '' : 's'} or markup${commented === 1 ? '' : 's'} in this PDF${names.length ? ' name their authors' : ''}${listDates(dates)}; metaset changes them only when asked to.`
+        ? `${names.length ? '' : 'This PDF has '}${commented === 1 ? '1 comment or markup' : `${commented} comments or markups`}${names.length ? ` in this PDF ${commented === 1 ? 'names its author' : 'name their authors'}` : ''}${listDates(dates)}; metaset changes ${commented === 1 ? 'it' : 'them'} only when asked to.`
         : `Popup notes in this PDF name their authors${listDates(dates)}; metaset changes them only when asked to.`,
       names,
       count: commented,
@@ -498,15 +585,21 @@ export function pdfWarnings(doc) {
   }
 
   // ---- links to files on the author's computer
-  const { count: n, paths } = localFileLinks(doc, catalog, pages);
+  const { count: n, descriptions, paths } = localFileLinks(doc, catalog, pages);
   if (n) {
     const targets = uniq(paths.map(showTarget)).sort();
+    const links = n - descriptions;
+    const what = [
+      links && (links === 1 ? '1 link points to files' : `${links} links point to files`),
+      descriptions && (descriptions === 1 ? '1 file description names a file' : `${descriptions} file descriptions name files`),
+    ].filter(Boolean).join(' and ');
     warnings.push({
       type: 'local-file-links',
-      message: `${n === 1 ? '1 link points' : `${n} links point`} to files on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
+      message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
       names: [],
       count: n,
       pictures: 0,
+      descriptions,
       targets,
     });
   }
@@ -619,19 +712,27 @@ export function pdfWarnings(doc) {
   // its author, dates, app and document IDs; so can a page.
   const nPageXmp = pages.filter((p) => doc.resolve(p.get('Metadata')) instanceof PDFStream).length;
   const nFormXmp = images.formXmp;
-  if (nPageXmp || nFormXmp) {
-    const what = [
+  const nFontXmp = images.fontXmp;
+  const nApXmp = images.appearanceXmp;
+  const nDrawingXmp = nFormXmp + nPageXmp + nFontXmp + nApXmp;
+  if (nDrawingXmp) {
+    const parts = [
       nFormXmp && (nFormXmp === 1 ? '1 placed drawing' : `${nFormXmp} placed drawings`),
       nPageXmp && (nPageXmp === 1 ? '1 page' : `${nPageXmp} pages`),
-    ].filter(Boolean).join(' and ');
-    const one = nFormXmp + nPageXmp === 1;
+      nFontXmp && (nFontXmp === 1 ? '1 font' : `${nFontXmp} fonts`),
+      nApXmp && (nApXmp === 1 ? "1 annotation's appearance" : `the appearances of ${nApXmp} annotations`),
+    ].filter(Boolean);
+    const what = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
+    const one = nDrawingXmp === 1;
     warnings.push({
       type: 'drawing-xmp',
       message: `${what} ${one ? 'has its' : 'have their'} own XMP metadata; metaset leaves it out of the new copy.`,
       names: [],
-      count: nFormXmp + nPageXmp,
+      count: nDrawingXmp,
       drawings: nFormXmp,
       pages: nPageXmp,
+      fonts: nFontXmp,
+      annotations: nApXmp,
       dropped: true,
     });
   }

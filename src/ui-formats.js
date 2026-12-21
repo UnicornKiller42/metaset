@@ -155,10 +155,14 @@ const OFFICE_TEXT = {
   'local-file-links': (w) => {
     const shown = (w.targets ?? []).slice(0, 2).join(', ');
     const pictures = w.pictures ?? 0;
-    const links = w.count - pictures;
+    const descriptions = w.descriptions ?? 0;
+    const links = w.count - pictures - descriptions;
     const what = [
       links && `${plural(links, 'A link in this document points', '# links in this document point')} to files`,
       pictures && `${plural(pictures, `${links ? 'a' : 'A'} picture keeps the path of the file it was`, '# pictures keep the paths of the files they were')} inserted from`,
+      descriptions && (links || pictures
+        ? plural(descriptions, 'a file description names a file', '# file descriptions name files')
+        : plural(descriptions, 'A file description in this document names a file', '# file descriptions in this document name files')),
     ].filter(Boolean).join(' and ');
     return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
   },
@@ -330,12 +334,15 @@ const PDF_TEXT = {
   'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
   'local-file-links': (w) => OFFICE_TEXT['local-file-links'](w),
   'drawing-xmp': (w) => {
-    const what = [
+    const parts = [
       w.drawings && plural(w.drawings, 'a placed drawing', '# placed drawings'),
       w.pages && plural(w.pages, 'a page', '# pages'),
-    ].filter(Boolean).join(' and ') || plural(w.count, 'a part', '# parts');
+      w.fonts && plural(w.fonts, 'a font', '# fonts'),
+      w.annotations && plural(w.annotations, "an annotation's appearance", 'the appearances of # annotations'),
+    ].filter(Boolean);
+    const what = (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]) || plural(w.count, 'a part', '# parts');
     const one = w.count === 1;
-    return `${what.replace(/^\w/, (c) => c.toUpperCase())} in this PDF ${one ? 'carries its' : 'carry their'} own XMP metadata, such as that of a file placed into the layout, which can name a person, an editing app and dates. metaset leaves this out of the new copy.`;
+    return `${what.replace(/^\w/, (c) => c.toUpperCase())} in this PDF ${one ? 'carries its' : 'carry their'} own XMP metadata${w.drawings || w.pages ? ', such as that of a file placed into the layout,' : ','} which can name a person, an editing app and dates. metaset leaves this out of the new copy.`;
   },
   'image-camera-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or Photoshop data, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
   'thread-info': (w) => {
@@ -356,7 +363,7 @@ const HIDDEN_LABEL = {
   'page-app-data': 'app private data on pages',
   'layer-creator-info': 'app named on layers',
   'image-xmp': 'XMP metadata on images',
-  'drawing-xmp': 'XMP metadata on pages and placed drawings',
+  'drawing-xmp': 'XMP metadata on pages, drawings, fonts and annotations',
   'image-camera-data': 'camera data in images',
   'figure-info': 'details of included figures',
   'thread-info': 'details of article threads',

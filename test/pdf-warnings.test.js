@@ -120,6 +120,23 @@ describe('PDF warnings: names hidden elsewhere', () => {
     assert.deepEqual(w['annotation-authors'].names, ['Loop Person']);
     assert.equal(w['annotation-authors'].count, 1);
   });
+
+  test('the comments message agrees with its count, with and without names', () => {
+    const commentPdf = (annots) => makePdf([{
+      objects: [
+        [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+        [2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>'],
+        [3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Annots [${annots.map((_, i) => `${4 + i} 0 R`).join(' ')}] >>`],
+        ...annots.map((a, i) => [4 + i, `<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] ${a} >>`]),
+      ],
+      trailer: '/Root 1 0 R',
+    }]);
+    const message = (annots) => byType(readMetadata(commentPdf(annots)).warnings)['annotation-authors'].message;
+    assert.equal(message(['/T (Jane Doe)']), '1 comment or markup in this PDF names its author; metaset changes it only when asked to.');
+    assert.equal(message(['/T (Jane Doe)', '/T (Rex)']), '2 comments or markups in this PDF name their authors; metaset changes them only when asked to.');
+    assert.equal(message(["/M (D:20240503101112+02'00')"]), 'This PDF has 1 comment or markup (dated 2024-05-03T10:11:12+02:00); metaset changes it only when asked to.');
+    assert.equal(message(['/Contents (a)', '/Contents (b)']), 'This PDF has 2 comments or markups; metaset changes them only when asked to.');
+  });
 });
 
 describe('PDF warnings in the UI', () => {

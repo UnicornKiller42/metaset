@@ -115,13 +115,16 @@ function jpegKind(d, marker, at, len) {
   return null;
 }
 
-// Walk the markers: { parts: [[start, end, kind|null, marker, stray]], end }
-// or null when the data does not walk as a JPEG. start includes any 0xFF fill
-// bytes; marker is where the segment's own 0xFF xx is. Scans are followed to
-// their next marker, so progressive files (several scans, tables between
-// them) walk too. Stray bytes between segments are skipped as libjpeg and
-// pdf.js do (up to the next 0xFF that starts a marker); they are a part of
+// Walk the markers: { parts: [[start, end, kind|null, marker, stray, cut]],
+// end } or null when the data does not walk as a JPEG. start includes any
+// 0xFF fill bytes; marker is where the segment's own 0xFF xx is. Scans are
+// followed to their next marker, so progressive files (several scans, tables
+// between them) walk too. Stray bytes between segments are skipped as libjpeg
+// and pdf.js do (up to the next 0xFF that starts a marker); they are a part of
 // their own with stray set, which decoders ignore and stripJpeg leaves out.
+// A file cut short once a scan has started walks, wherever the cut is (in a
+// scan, in the tables between scans, or right after a segment): the segment
+// that was cut stays as it is, or goes whole when it is metadata (cut set).
 function walkJpeg(d) {
   const w = walkMarkers(d);
   if (w) markC2pa(d, w.parts);
@@ -132,6 +135,7 @@ function walkMarkers(d) {
   if (!(d instanceof Uint8Array) || d.length < 4 || d[0] !== 0xff || d[1] !== 0xd8) return null;
   const parts = [[0, 2, null]];
   let p = 2;
+  let image = false; // a scan has started
   while (p < d.length) {
     if (d[p] !== 0xff) {
       let s = p;
@@ -149,7 +153,7 @@ function walkMarkers(d) {
     }
     let q = p;
     while (q < d.length && d[q] === 0xff) q++; // fill bytes
-    if (q >= d.length) return null;
+    if (q >= d.length) return image ? { parts: [...parts, [p, d.length, null]], end: d.length } : null;
     const m = d[q];
     const at = q - 1;
     if (m === 0xd9) return { parts: [...parts, [p, q + 1, null]], end: q + 1 };
@@ -158,9 +162,18 @@ function walkMarkers(d) {
       p = q + 1;
       continue;
     }
-    if (m === 0x00 || m === 0xd8 || q + 2 >= d.length) return null;
-    const len = (d[q + 1] << 8) | d[q + 2];
-    if (len < 2 || q + 1 + len > d.length) return null;
+    if (m === 0x00 || m === 0xd8) return null;
+    image ||= m === 0xda;
+    const len = q + 2 < d.length ? (d[q + 1] << 8) | d[q + 2] : -1;
+    if (len >= 0 && len < 2) return null;
+    if (len < 0 || q + 1 + len > d.length) {
+      // Cut short in this segment: as in a scan, once the image data has
+      // started, the rest is read. Metadata goes, anything else stays.
+      if (!image) return null;
+      const kind = len < 0 ? null : jpegKind(d, m, at, d.length - q - 1) ?? (m === 0xe1 ? 'EXIF' : null);
+      parts.push([p, d.length, kind, len < 0 ? undefined : at, false, true]);
+      return { parts, end: d.length };
+    }
     let end = q + 1 + len;
     const kind = jpegKind(d, m, at, len);
     if (m === 0xda) {
@@ -177,7 +190,8 @@ function walkMarkers(d) {
     parts.push([p, end, kind, at]);
     p = end;
   }
-  return null;
+  // Cut short right after a segment, such as the tables between two scans.
+  return image ? { parts, end: d.length } : null;
 }
 
 // Content Credentials (C2PA) in APP11: JUMBF boxes split over segments that
@@ -209,9 +223,10 @@ export function stripJpeg(d) {
   if (w.parts.every(([, , k]) => !k) && !trailing(d, w.end)) return null;
   const pieces = [];
   let turned = false; // the first EXIF block's Orientation, put back once
-  for (const [a, b, k, at, stray] of w.parts) {
+  for (const [a, b, k, at, stray, cut] of w.parts) {
     if (stray) continue;
     if (!k) pieces.push(d.subarray(a, b));
+    else if (cut) continue; // a cut segment of metadata goes whole
     else if (k === 'thumbnail' && latin(d, at + 4, 5) === 'JFIF\0') {
       // The JFIF header stays, with no thumbnail (width and height 0).
       pieces.push(new Uint8Array([0xff, 0xe0, 0, 16]), d.subarray(at + 4, at + 16), new Uint8Array([0, 0]));
@@ -404,27 +419,40 @@ const WEBP_DROP = { EXIF: 'EXIF', 'XMP ': 'XMP' };
 const u32le = (d, o) => (d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)) >>> 0;
 const le32 = (n) => new Uint8Array([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, n >>> 24]);
 
-// Chunks: { parts: [[start, end, type]], end } or null when it does not walk.
+// Chunks: { parts: [[start, end, type, cut]], end } or null when it does not
+// walk. A file cut short (its RIFF size larger than the file, or the end of
+// its last chunk missing) once its image data (VP8, VP8L, ALPH or ANMF) has
+// started walks, as a PNG cut short in its image data does: browsers show
+// what came, so a cut image chunk stays as it is, a cut EXIF or XMP chunk
+// goes, and the chunks before it are cleaned.
+const WEBP_IMAGE = new Set(['VP8 ', 'VP8L', 'ALPH', 'ANMF']);
 function walkWebp(d) {
   if (!(d instanceof Uint8Array) || d.length < 20 || latin(d, 0, 4) !== 'RIFF' || latin(d, 8, 4) !== 'WEBP') return null;
   const end = 8 + u32le(d, 4);
-  if (end > d.length || end % 2) return null;
+  const limit = Math.min(end, d.length);
   const parts = [];
+  let image = false;
   let p = 12;
-  while (p < end) {
-    if (p + 8 > end) return null;
+  while (p + 8 <= limit) {
     const type = latin(d, p, 4);
     const next = p + 8 + u32le(d, p + 4) + (u32le(d, p + 4) % 2);
-    if (!/^[\x20-\x7e]{4}$/.test(type) || next > end) return null;
+    if (!/^[\x20-\x7e]{4}$/.test(type)) return null;
+    image ||= WEBP_IMAGE.has(type);
+    if (next > limit) break;
     parts.push([p, next, type]);
     p = next;
   }
-  return parts.length ? { parts, end } : null;
+  if (p === end) return parts.length && end % 2 === 0 ? { parts, end } : null;
+  // Cut short: only when the file ends early, and only in the image data.
+  if (limit !== d.length || !image) return null;
+  // The chunk that was cut: EXIF and XMP go, anything else stays.
+  if (p < limit) parts.push([p, limit, p + 4 <= limit ? latin(d, p, 4) : null, true]);
+  return { parts, end: limit };
 }
 
 // The TIFF block of an EXIF chunk (some writers start it with "Exif\0\0").
 const webpTiff = (d, a, b) => (latin(d, a + 8, 6) === 'Exif\0\0' ? d.subarray(a + 14, b) : d.subarray(a + 8, b));
-const webpKind = (d, [a, b, t]) => (t === 'EXIF' && orientationOnly(webpTiff(d, a, b)) ? null : WEBP_DROP[t] ?? null);
+const webpKind = (d, [a, b, t, cut]) => (t === 'EXIF' && !cut && orientationOnly(webpTiff(d, a, b)) ? null : WEBP_DROP[t] ?? null);
 
 export function webpMetadata(d) {
   const w = walkWebp(d);
@@ -447,7 +475,7 @@ export function stripWebp(d) {
       pieces.push(d.subarray(a, b));
       exif ||= t === 'EXIF';
       xmp ||= t === 'XMP ';
-    } else if (t === 'EXIF') {
+    } else if (t === 'EXIF' && !x[3]) {
       const v = orientation(webpTiff(d, a, b));
       if (v) {
         const tiff = orientationTiff(v);
