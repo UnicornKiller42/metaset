@@ -185,21 +185,37 @@ function countFilledFields(doc, catalog) {
   return n;
 }
 
+// The document's own scripts: the JavaScript name tree, and the open action
+// and document actions (/AA) with the /Next actions they chain to, each
+// action once.
 function countScripts(doc, catalog) {
   let n = 0;
   const names = doc.resolve(catalog.get('Names'));
   if (names instanceof PDFDict) n += nameTree(doc, names.get('JavaScript')).length;
-  if (isScriptAction(doc, catalog.get('OpenAction'))) n++;
+  const seen = new Set();
+  const action = (v, depth) => {
+    const key = v instanceof PDFRef ? v.key : doc.resolve(v);
+    if (depth > MAX_DEPTH || seen.has(key) || seen.size > MAX_NODES) return;
+    seen.add(key);
+    const a = doc.resolve(v);
+    if (!(a instanceof PDFDict)) return;
+    if (isScriptAction(doc, a)) n++;
+    const next = doc.resolve(a.get('Next'));
+    if (Array.isArray(next)) for (const x of next) action(x, depth + 1);
+    else if (next) action(a.get('Next'), depth + 1);
+  };
+  action(catalog.get('OpenAction'), 0);
   const aa = doc.resolve(catalog.get('AA'));
-  if (aa instanceof PDFDict) for (const k of aa.keys()) if (isScriptAction(doc, aa.get(k))) n++;
+  if (aa instanceof PDFDict) for (const k of aa.keys()) action(aa.get(k), 0);
   return n;
 }
 
-// Scripts outside the catalog: link and other annotation actions (/A, /AA),
-// form field actions (/AA) and page actions (/AA), with the /Next actions
-// they chain to. Each annotation, field and action is counted once (a
-// field and its widget are often one dictionary), and the walk stops after
-// MAX_NODES of them so a huge file stays quick.
+// Scripts outside the catalog: bookmark actions (/A), link and other
+// annotation actions (/A, /AA), form field actions (/AA) and page actions
+// (/AA), with the /Next actions they chain to. Each bookmark, annotation,
+// field and action is counted once (a field and its widget are often one
+// dictionary), and the walk stops after MAX_NODES of them so a huge file
+// stays quick. -> { n, bookmarks }: all of them, and those in bookmarks.
 function countOtherScripts(doc, catalog, pages) {
   let n = 0;
   let budget = MAX_NODES;
@@ -247,7 +263,19 @@ function countOtherScripts(doc, catalog, pages) {
     }
   };
   if (form instanceof PDFDict) visit(doc.resolve(form.get('Fields')), 0);
-  return n;
+  // Bookmarks: each item's children (/First) and the items after it (/Next).
+  const beforeMarks = n;
+  const outlines = doc.resolve(catalog.get('Outlines'));
+  const items = outlines instanceof PDFDict ? [outlines.get('First')] : [];
+  while (items.length && budget >= 0) {
+    const r = items.pop();
+    if (r == null || !once(r)) continue;
+    const item = doc.resolve(r);
+    if (!(item instanceof PDFDict)) continue;
+    if (item.has('A')) action(item.get('A'), 0);
+    items.push(item.get('Next'), item.get('First'));
+  }
+  return { n, bookmarks: n - beforeMarks };
 }
 
 // Images (and form drawings' images, and page thumbnails), counted once each:
@@ -401,15 +429,16 @@ export function pdfWarnings(doc) {
 
   // ---- JavaScript: the document's own, and in links, form fields and pages
   const nDocScripts = countScripts(doc, catalog);
-  const nOther = countOtherScripts(doc, catalog, pages);
+  const { n: nOther, bookmarks } = countOtherScripts(doc, catalog, pages);
   const nScripts = nDocScripts + nOther;
   if (nScripts) {
     warnings.push({
       type: 'javascript',
-      message: `The document has ${nScripts === 1 ? 'a script' : `${nScripts} scripts`} (JavaScript)${nOther ? `, ${nOther === nScripts ? '' : `${nOther} of them `}in links, form fields or page actions` : ''}; metaset keeps them unless asked to remove them.`,
+      message: `The document has ${nScripts === 1 ? 'a script' : `${nScripts} scripts`} (JavaScript)${nOther ? `, ${nOther === nScripts ? '' : `${nOther} of them `}in ${bookmarks ? 'bookmarks, ' : ''}links, form fields or page actions` : ''}; metaset keeps them unless asked to remove them.`,
       names: [],
       count: nScripts,
       other: nOther,
+      bookmarks,
     });
   }
 

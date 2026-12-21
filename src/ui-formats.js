@@ -256,8 +256,8 @@ const listText = (a) => (a.length > 1 ? `${a.slice(0, -1).join(', ')} and ${a.at
 // A part of an Office file in plain words where that is easy, else its path.
 const PART_WORDS = [
   [/^word\/document\.xml$/i, 'the main text'],
-  [/^word\/comments[^/]*\.xml$/i, 'the comments'],
-  [/^(?:word|xl|ppt)\/people\.xml$|^xl\/persons\//i, 'the list of people'],
+  [/^word\/(?:glossary\/)?comments[^/]*\.xml$/i, 'the comments'],
+  [/^(?:word|xl|ppt)\/people\.xml$|^word\/glossary\/people\.xml$|^xl\/persons\//i, 'the list of people'],
   [/^word\/(?:header|footer)\d*\.xml$/i, 'a header or footer'],
   [/^word\/(?:footnotes|endnotes)\.xml$/i, 'the footnotes'],
   [/^xl\/worksheets\//i, 'a worksheet'],
@@ -316,9 +316,10 @@ const PDF_TEXT = {
   'form-fields': (w) => `${plural(w.count, 'A form field in this PDF is', '# form fields in this PDF are')} filled in. metaset doesn't change what is typed into them, so check the values before you send the file.`,
   javascript: (w) => {
     const other = w.other ?? 0;
+    const link = w.bookmarks ? 'a link or bookmark' : 'a link';
     const when = !other ? 'when the file is opened'
-      : other === w.count ? 'when someone clicks a link, uses a form field or turns to a page'
-        : 'when the file is opened, when someone clicks a link or uses a form field, or when a page is shown';
+      : other === w.count ? `when someone clicks ${link}, uses a form field or turns to a page`
+        : `when the file is opened, when someone clicks ${link} or uses a form field, or when a page is shown`;
     return `This PDF contains ${plural(w.count, 'a script', '# scripts')} (JavaScript), which can run ${when}. metaset keeps ${plural(w.count, 'it', 'them')} unless you remove ${plural(w.count, 'it', 'them')}.`;
   },
   'page-app-data': (w) => `${plural(w.count, 'A page', '# pages')} in this PDF ${plural(w.count, 'keeps', 'keep')} private data from the app that made ${plural(w.count, 'it', 'them')}, such as an editable copy or a last-changed date. metaset leaves this out of the new copy.`,

@@ -624,7 +624,10 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
   const items = [];
   const mt = pkg.get('mimetype');
   if (mt) {
-    const plain = mt === pkg.zip.entries[0] && mt.method === 0 && !mt.extra?.length;
+    // Copied only when it already is as ODF wants it: first, stored, no extra
+    // field in either header (so the type starts at byte 38) and no data descriptor.
+    const plain = mt === pkg.zip.entries[0] && mt.method === 0 && !mt.extra?.length
+      && mt.dataOffset === mt.localOffset + 30 + mt.nameBytes.length && !(mt.flags & 0x09);
     items.push(plain ? { entry: mt } : { name: 'mimetype', data: utf8.encode(pkg.mimetype ?? ''), method: 0, time: mt.time, date: mt.date });
   }
   const seen = new Set(['mimetype']);

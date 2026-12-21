@@ -6,7 +6,9 @@
 // and data descriptor, in their original method); new or changed entries
 // are written deflated with a small fixed-Huffman compressor, or stored when
 // that is not smaller. Nothing between or after the entries of the input
-// (old central directory, archive comment, gaps) is carried over.
+// (old central directory, archive comment, gaps) is carried over, nor the
+// comment an entry can have in the central directory, nor the extra fields
+// that keep a file's times and owner (PERSONAL_EXTRA), also in copied entries.
 
 import { inflate, InflateLimitError, sizeText } from './inflate.js';
 
@@ -121,6 +123,22 @@ function parseExtra(b) {
     o += 4 + size;
   }
   return out;
+}
+
+// Extra fields that describe the file on the computer it was zipped on: its
+// modified, accessed and created times (NTFS 0x000A, extended timestamp
+// 0x5455), the owner's user and group IDs (PKWARE Unix 0x000D, Info-ZIP Unix
+// 0x5855, 0x7855, 0x7875, ASi Unix 0x756E) and the owner's Windows account
+// (NT security descriptor 0x4453). No reader of an Office or OpenDocument
+// file needs them; zip tools such as Info-ZIP's add them.
+const PERSONAL_EXTRA = new Set([0x000a, 0x000d, 0x4453, 0x5455, 0x5855, 0x7855, 0x7875, 0x756e]);
+
+function writeExtra(out, blocks) {
+  for (const x of blocks) {
+    out.u16(x.id);
+    out.u16(x.data.length);
+    out.bytes(x.data);
+  }
 }
 
 // ---------------------------------------------------------------- reading
@@ -459,7 +477,21 @@ export function writeZip(items, source) {
     if (item.entry) {
       const e = item.entry;
       if (!src) throw new ZipError('writeZip: copying an entry needs the source bytes');
-      out.bytes(src.subarray(e.localOffset, e.rawEnd));
+      // Byte for byte, unless the local header has extra fields to leave out.
+      const head = e.localOffset + 30 + u16(src, e.localOffset + 26);
+      const local = parseExtra(src.subarray(head, e.dataOffset));
+      const keep = local.filter((x) => !PERSONAL_EXTRA.has(x.id));
+      if (keep.length === local.length) out.bytes(src.subarray(e.localOffset, e.rawEnd));
+      else {
+        const header = src.slice(e.localOffset, head);
+        const extra = new Out(64);
+        writeExtra(extra, keep);
+        header[28] = extra.len & 0xff;
+        header[29] = extra.len >>> 8;
+        out.bytes(header);
+        out.bytes(extra.result());
+        out.bytes(src.subarray(e.dataOffset, e.rawEnd));
+      }
       central.push({ ...e, localOffset: offset, zip64: { ...e.zip64 } });
       continue;
     }
@@ -508,18 +540,10 @@ export function writeZip(items, source) {
     for (const key of ['size', 'compressedSize', 'localOffset']) z[key] = e.zip64[key] || e[key] >= MAX32;
     const z64 = new Out(32);
     for (const key of ['size', 'compressedSize', 'localOffset']) if (z[key]) z64.u64(e[key]);
-    const kept = parseExtra(e.extra).filter((x) => x.id !== 0x0001);
+    const kept = parseExtra(e.extra).filter((x) => x.id !== 0x0001 && !PERSONAL_EXTRA.has(x.id));
     const extra = new Out(64);
-    if (z64.len) {
-      extra.u16(0x0001);
-      extra.u16(z64.len);
-      extra.bytes(z64.result());
-    }
-    for (const x of kept) {
-      extra.u16(x.id);
-      extra.u16(x.data.length);
-      extra.bytes(x.data);
-    }
+    if (z64.len) writeExtra(extra, [{ id: 0x0001, data: z64.result() }]);
+    writeExtra(extra, kept);
     out.u32(SIG_CENTRAL);
     out.u16(e.versionMadeBy);
     out.u16(e.versionNeeded);
@@ -532,14 +556,13 @@ export function writeZip(items, source) {
     out.u32(z.size ? MAX32 : e.size);
     out.u16(e.nameBytes.length);
     out.u16(extra.len);
-    out.u16(e.comment.length);
+    out.u16(0); // no entry comment: a writer can put any text there
     out.u16(0);
     out.u16(e.internalAttr);
     out.u32(e.externalAttr);
     out.u32(z.localOffset ? MAX32 : e.localOffset);
     out.bytes(e.nameBytes);
     out.bytes(extra.result());
-    out.bytes(e.comment);
   }
   const cdEnd = out.len;
   const cdLen = cdEnd - cdStart;

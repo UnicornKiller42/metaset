@@ -673,7 +673,7 @@ function verify(out, after) {
   if (!found.length) {
     v.className = 'verify';
     v.replaceChildren(
-      h('p', { class: 'verdict-line', text: 'None of the old values are left in the new copy.' }),
+      h('p', { class: 'verdict-line', text: model.verifyVerdict(items.length, 0) }),
       h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine}${skippedLine}${earlierLine}` }),
       list,
     );
@@ -682,8 +682,8 @@ function verify(out, after) {
   }
   v.className = 'verify found';
   v.replaceChildren(
-    h('p', { class: 'verdict-line', text: found.length === 1 ? 'One old value is still somewhere in the saved file.' : `${found.length} old values are still somewhere in the saved file.` }),
-    h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine}${skippedLine} It only changes the metadata. If the same words appear in the document itself, for example your name in the text, they stay there. The other old values were not found.` }),
+    h('p', { class: 'verdict-line', text: model.verifyVerdict(items.length, found.length) }),
+    h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine}${skippedLine} It only changes the metadata. If the same words appear in the document itself, for example your name in the text, they stay there.${model.notFoundText(items.length, found.length)}` }),
     list,
   );
 }

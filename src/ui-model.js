@@ -759,3 +759,18 @@ export function changeCountText(n, removeAll = false) {
   if (n === 0) return 'No changes yet.';
   return n === 1 ? '1 change.' : `${n} changes.`;
 }
+
+// The verdict of the read-back check: n old values looked for, found of
+// them still in the saved file.
+export function verifyVerdict(n, found) {
+  if (!found) return n === 1 ? 'The old value is not left in the new copy.' : 'None of the old values are left in the new copy.';
+  if (n === 1) return 'The old value is still somewhere in the saved file.';
+  return found === 1 ? 'One old value is still somewhere in the saved file.' : `${found} old values are still somewhere in the saved file.`;
+}
+
+// The end of its detail line when some were found: how many were not ('' if none).
+export function notFoundText(n, found) {
+  const rest = n - found;
+  if (rest <= 0) return '';
+  return rest === 1 ? ' The other one was not found.' : ` The other ${rest} were not found.`;
+}

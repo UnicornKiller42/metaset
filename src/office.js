@@ -428,12 +428,17 @@ function partText(e, src) {
 
 const attrValues = (text, re) => [...text.matchAll(re)].map((m) => unescapeXml(m[1]));
 
-const TRACK_TAGS = 'ins|del|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|trPrChange|tcPrChange|tblGridChange|numberingChange|cellIns|cellDel|cellMerge|customXmlInsRangeStart|customXmlDelRangeStart|customXmlMoveFromRangeStart|customXmlMoveToRangeStart|moveFromRangeStart|moveToRangeStart';
+const TRACK_TAGS = 'ins|del|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|tblPrExChange|trPrChange|tcPrChange|tblGridChange|numberingChange|cellIns|cellDel|cellMerge|customXmlInsRangeStart|customXmlDelRangeStart|customXmlMoveFromRangeStart|customXmlMoveToRangeStart|moveFromRangeStart|moveToRangeStart';
 const TRACK_RE = new RegExp(`<\\w+:(?:${TRACK_TAGS})\\b[^<>]*?\\s\\w+:author\\s*=\\s*"([^"]*)"`, 'g');
 // Word's XML parts at any depth (word/glossary/document.xml too), but not
 // the relationship parts.
 const WORD_TEXT_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$/i;
 const COMMENT_AUTHOR_RE = /<\w+:comment\b[^<>]*?\s\w+:author\s*=\s*"([^"]*)"/g;
+// Word's comments and list of people, the main document's and the
+// glossary's (word/glossary/comments.xml, people.xml): the building blocks
+// of a template or cover page are a document of their own.
+const WORD_COMMENTS = /^word\/(?:glossary\/)?comments[^/]*\.xml$/i;
+const WORD_PEOPLE = /^word\/(?:glossary\/)?people\.xml$/i;
 // PowerPoint's change history (ppt/changesInfos/changesInfo1.xml), written
 // when a deck is edited in PowerPoint for the web or saved to OneDrive or
 // SharePoint.
@@ -503,7 +508,7 @@ function findPeople(pkg, kind, depth = 0) {
   {
     const parts = [];
     const names = [];
-    for (const e of xmlParts(pkg, /^word\/comments[^/]*\.xml$/i)) {
+    for (const e of xmlParts(pkg, WORD_COMMENTS)) {
       const found = attrValues(safeText(pkg, e, warnings), COMMENT_AUTHOR_RE);
       if (found.length) {
         parts.push(e.name);
@@ -524,9 +529,14 @@ function findPeople(pkg, kind, depth = 0) {
     }
     add('tracked-change-authors', 'Tracked changes name their authors; metaset can put another name on them, but it does not accept or reject them.', parts, names);
   }
-  for (const e of xmlParts(pkg, /^word\/people\.xml$/i)) {
-    const names = attrValues(safeText(pkg, e, warnings), /\s\w+:author\s*=\s*"([^"]*)"/g);
-    add('people', 'word/people.xml lists the people who commented or edited, with their account IDs.', [e.name], names);
+  {
+    const parts = [];
+    const names = [];
+    for (const e of xmlParts(pkg, WORD_PEOPLE)) {
+      parts.push(e.name);
+      pushAll(names, attrValues(safeText(pkg, e, warnings), /\s\w+:author\s*=\s*"([^"]*)"/g));
+    }
+    add('people', 'word/people.xml lists the people who commented or edited, with their account IDs.', parts, names);
   }
 
   // Excel
@@ -1462,7 +1472,7 @@ function renamePeople(pkg, edit, { commentName, trackName, kind, everyone = fals
     const initials = initialsOf(commentName);
     // Word: w:comment w:author / w:initials in comments.xml (commentsExtended,
     // commentsIds and commentsExtensible hold no names).
-    edit(/^word\/comments[^/]*\.xml$/i, (t) => t.replace(WORD_COMMENT_RE, (tag) => editTagAttrs(tag, (k, v) => {
+    edit(WORD_COMMENTS, (t) => t.replace(WORD_COMMENT_RE, (tag) => editTagAttrs(tag, (k, v) => {
       if (k === 'author') return rename(v, commentName);
       if (k === 'initials') return initials;
       return undefined;
@@ -1514,7 +1524,7 @@ function renamePeople(pkg, edit, { commentName, trackName, kind, everyone = fals
   // word/people.xml: the renamed people get the new name and lose their
   // account details (presenceInfo); two entries with the same name become one.
   if (renamed.size || (everyone && (commentName || trackName))) {
-    edit(/^word\/people\.xml$/i, (t) => {
+    edit(WORD_PEOPLE, (t) => {
       const seen = new Set();
       return t.replace(/<((?:[\w.-]+:)?)person(?=[\s/>])((?:[^<>"']|"[^<"]*"|'[^<']*')*?)(\/>|>((?:[^<]|<(?!\/?\1person[\s/>]))*?)<\/\1person>)/g, (m, prefix, attrs) => {
         const author = /\s(?:[\w.-]+:)?author\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);

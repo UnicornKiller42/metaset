@@ -790,7 +790,8 @@ const randomHex = (n) => {
  *   annotationAuthorName,  // for 'replace' (default: the new Author; empty: taken off)
  *   removeEmbeddedFiles: false, // drop the EmbeddedFiles name tree, file attachment
  *                          // annotations (and their popups), /AF, /Collection and the
- *                          // file data (/EF) of any file specification
+ *                          // file data (/EF) and related files (/RF) of any file
+ *                          // specification
  *   removeJavaScript: false, // drop Names/JavaScript, the catalog /AA, and JavaScript
  *                          // actions anywhere (/OpenAction, /A, /AA entries, /Next)
  * }
@@ -1003,6 +1004,8 @@ export function writeMetadata(bytes, changes = {}) {
         }
         if (removeEmbeddedFiles) {
           if (k === 'EF' || k === 'AF') continue;
+          // Related files (a Mac file's resource fork, say): more embedded file streams.
+          if (k === 'RF' && (v.has('EF') || isName(v.get('Type'), 'Filespec'))) continue;
           if (k === 'Annots') {
             const list = doc.resolve(x);
             if (Array.isArray(list)) {

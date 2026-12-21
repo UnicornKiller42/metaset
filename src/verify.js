@@ -354,9 +354,10 @@ function* zipParts(bytes, limits = {}, report = {}, read = true) {
 // What a zip entry of an Office file is, by its name: the body of the
 // document ('text': what the document itself says, in Word's main part,
 // headers, footers, footnotes and endnotes, Excel's cells and PowerPoint's
-// slides and notes), an embedded font ('font'), or null for anything else
+// slides and notes, and the slide, notes and handout masters and layouts
+// whose text shows on them), an embedded font ('font'), or null for anything else
 // (comments, people, docProps, customXml, relationships and the like).
-const OFFICE_TEXT = /^(?:word\/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml|xl\/sharedStrings\.xml|xl\/worksheets\/[^/]+\.xml|ppt\/(?:slides\/slide|notesSlides\/notesSlide)\d*\.xml)$/i;
+const OFFICE_TEXT = /^(?:word\/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml|xl\/sharedStrings\.xml|xl\/worksheets\/[^/]+\.xml|ppt\/(?:slides\/slide|notesSlides\/notesSlide|slideMasters\/slideMaster|slideLayouts\/slideLayout|notesMasters\/notesMaster|handoutMasters\/handoutMaster)\d*\.xml)$/i;
 const OFFICE_FONT = /^(?:word\/fonts\/[^/]+|ppt\/fonts\/[^/]+|.+\.odttf)$/i;
 const zipKind = (name) => (OFFICE_TEXT.test(name) ? 'text' : OFFICE_FONT.test(name) ? 'font' : null);
 
