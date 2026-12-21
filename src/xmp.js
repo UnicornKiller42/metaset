@@ -79,6 +79,10 @@ function* walk(el) {
 
 // ---------------------------------------------------------------- reading
 
+// Struct fields that hold a word from a fixed list ("saved", "ReferenceStream"),
+// not something about the author or the file.
+const STRUCT_SKIP = new Set(['stEvt:action', 'stEvt:changed', 'stRef:linkForm', 'stRef:renditionClass']);
+
 // The fields of an XMP packet, keyed by standard prefix (dc:title,
 // xmp:CreateDate, ...). Language alternatives give the x-default (or first)
 // entry; dc:creator gives an array. Unknown namespaces are kept under their
@@ -100,6 +104,33 @@ export function parseXmp(text) {
     const p = PREFIX_OF[uri];
     return p ? `${p}:${qname.slice(i + 1)}` : `${uri}${qname.slice(i + 1)}`;
   };
+  // A struct (xmpMM:DerivedFrom, a History event, an Ingredients entry) as the
+  // values of its fields, from attributes or child elements, at any depth;
+  // null when el is a plain value.
+  const fieldAttrs = (el) => [...el.attrs].filter(([k]) => !k.startsWith('xmlns') && !k.startsWith('rdf:') && !k.startsWith('xml:'));
+  const structValues = (el) => {
+    if (!elements(el).length && !fieldAttrs(el).length) return null;
+    const vals = [];
+    const visit = (e, name, depth) => {
+      if (depth > XMP_MAX_DEPTH || STRUCT_SKIP.has(name)) return;
+      // A value with qualifiers (a role, a language): rdf:value is the value.
+      const value = e.attrs.get('rdf:value') ?? elements(e).find((k) => qualify(k.name) === 'rdf:value');
+      if (value !== undefined) {
+        const t = typeof value === 'string' ? value : textOf(value);
+        if (t.trim()) vals.push(t);
+        return;
+      }
+      for (const [k, v] of fieldAttrs(e)) if (!STRUCT_SKIP.has(k) && v.trim()) vals.push(v);
+      const kids = elements(e);
+      if (!kids.length) {
+        const t = e.attrs.get('rdf:resource') ?? (e === el ? '' : textOf(e));
+        if (t.trim()) vals.push(t);
+      }
+      for (const k of kids) visit(k, k.name, depth + 1);
+    };
+    visit(el, el.name, 0);
+    return vals;
+  };
   for (const el of walk(root)) {
     if (qualify(el.name) !== 'rdf:Description') continue;
     for (const [k, v] of el.attrs) {
@@ -117,10 +148,10 @@ export function parseXmp(text) {
         if (qualify(container.name) === 'rdf:Alt') {
           const def = items.find((li) => li.attrs.get('xml:lang') === 'x-default') ?? items[0];
           out[q] = def ? textOf(def) : '';
-        } else out[q] = items.map(textOf);
-      } else if (!kids.length) {
+        } else out[q] = items.flatMap((li) => structValues(li) ?? [textOf(li)]);
+      } else if (!kids.length && !fieldAttrs(prop).length) {
         out[q] = prop.attrs.get('rdf:resource') ?? textOf(prop);
-      }
+      } else out[q] = structValues(prop);
     }
   }
   return out;

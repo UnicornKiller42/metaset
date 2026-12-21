@@ -8,6 +8,7 @@ import { readMetadata, writeMetadata, EncryptedPDFError, PDFError } from './pdf.
 
 export class UnsupportedError extends Error {}
 export class OfficeComingSoon extends Error {}
+export class CutOffError extends Error {}
 
 const OFFICE_EXT = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx)$/i;
 const OFFICE_KIND = (name) => {
@@ -67,6 +68,7 @@ function pdfView(meta) {
 
 function openPdf(bytes) {
   const meta = readMetadata(bytes);
+  if (meta.cutOff) throw new CutOffError();
   return {
     kind: 'pdf',
     ...pdfView(meta),
@@ -184,6 +186,8 @@ const OFFICE_TEXT = {
     const fixNote = named.length ? ` If you change the names on the ${what}, metaset can't change them in ${plural(named.length, 'that part', 'those parts')}, so any name in ${plural(named.length, 'it', 'them')} stays.` : '';
     return `metaset couldn't read ${!n ? 'a part of this file' : n > 3 ? `${parts.slice(0, 3).join(', ')} and ${n - 3} more parts` : listText(parts)}, so it can't tell whether ${plural(Math.max(n, 1), 'that part names', 'those parts name')} anyone. metaset keeps ${plural(Math.max(n, 1), 'it', 'them')} unchanged in the new copy.${fixNote}${propsNote ? ` ${propsNote}` : ''}`;
   },
+  'image-bigtiff': (w) => `${plural(w.count, 'A picture in this document is a BigTIFF', '# pictures in this document are BigTIFFs')}, which metaset can't clean, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
+  'image-unreadable-tiff': (w) => `metaset couldn't read ${plural(w.count, 'a TIFF picture', '# TIFF pictures')} in this document, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
   'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF, a PNG's text or an SVG's metadata, which can name a camera and its serial number, a place, an editing app, a person or a folder on their computer. metaset leaves this out of the new copy.`,
 };
 
@@ -488,6 +492,42 @@ async function openOffice(name, bytes) {
 }
 
 // ---------------------------------------------------------------- entry
+
+// The one line the reader sees when a file does not open. size: its bytes.
+export function openErrorText(err, size) {
+  if (size === 0) return "This file is empty (0 bytes), so there's nothing in it to clean. It may not have finished downloading or saving. Open a full copy of it.";
+  if (err instanceof CutOffError) return "This PDF is cut off before its end, as after a download that didn't finish, so parts of it are missing. metaset won't make a copy of it. Download or export the PDF again and open the new file.";
+  if (err instanceof OfficeComingSoon) return 'Office files are coming soon. For now metaset works with PDF files.';
+  if (err instanceof UnsupportedError && err.message === 'old-office') {
+    return 'This is an older Office file (.doc, .xls or .ppt). metaset works with the newer kind. Open it in Word, Excel or PowerPoint and save it as .docx, .xlsx or .pptx first.';
+  }
+  if (err instanceof UnsupportedError) return "metaset works with PDF, Word (.docx), Excel (.xlsx) and PowerPoint (.pptx) files. This file isn't one of those.";
+  if (/OLE|password/i.test(err?.message ?? '')) return "This Office file is password-protected or very old, so metaset can't open it. Remove the password in the app, save it again, and open that copy.";
+  return "metaset couldn't read this file. It may be damaged, or not the kind of file its name says.";
+}
+
+// The name the clean copy is offered under: the file's own name, with its
+// extension swapped for one of the kind metaset found inside. "cv.docx"
+// that is really a PDF becomes "cv.pdf", which is what it opens as; an
+// unknown ending is kept and the right one added ("cv.part.pdf").
+const KIND_EXT = {
+  pdf: /^pdf$/i,
+  docx: /^(docx|docm|dotx|dotm)$/i,
+  xlsx: /^(xlsx|xlsm|xltx|xltm)$/i,
+  pptx: /^(pptx|pptm|potx|potm|ppsx)$/i,
+};
+const DOC_EXT = /^(pdf|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|doc|xls|ppt)$/i;
+
+export function saveName(name, kind) {
+  // Trailing dots and spaces are dropped (Windows drops them anyway), and a
+  // name that is only an ending (".docx") gets a plain one, not a hidden file.
+  name = String(name).trim().replace(/[. ]+$/, '');
+  if (!name || /^\.[^.]*$/.test(name)) name = `document${name}`;
+  const m = /^(.+)\.([^.]+)$/.exec(name);
+  const ext = m?.[2] ?? '';
+  if (!KIND_EXT[kind] || KIND_EXT[kind].test(ext)) return name;
+  return `${m && DOC_EXT.test(ext) ? m[1] : name}.${kind}`;
+}
 
 export async function openFile(name, bytes) {
   const kind = detectKind(name, bytes);

@@ -48,6 +48,13 @@ export const OFFICE_FIELDS = [
   { key: 'TotalTime', group: 'other', label: 'Minutes spent editing', tech: 'TotalTime' },
 ];
 
+// Bidi embedding, override and isolate controls (U+202A to U+202E, U+2066 to
+// U+2069) in text read from a file reorder the text around them on screen,
+// so a value or file name ending in "\u202Egpj.exe" shows as "exe.jpg" and can
+// turn the rest of a sentence around. The page shows them as their code
+// point; the edit fields and the saved file keep them as they are.
+export const showControls = (s) => String(s).replace(/[\u202A-\u202E\u2066-\u2069]/g, (c) => `[U+${c.charCodeAt(0).toString(16).toUpperCase()}]`);
+
 // Whether a form value holds something: text that isn't empty, or a date
 // with a day and time (an empty date is still an object with its zone).
 export const isFilled = (v) => (v && typeof v === 'object' ? !!v.local : !!v);
@@ -503,7 +510,15 @@ function dateTerms(v) {
 }
 
 const IGNORED = new Set(['application/pdf', 'True', 'False', 'Unknown', '1.0']);
-const SKIP_XMP = /^(dc:format|pdf:PDFVersion|pdfaid:|xmpTPg:|xmp:Rating)/;
+// PDF/A extension schemas describe other schemas (their namespace, prefix and
+// property names), which any new XMP packet writes again.
+const SKIP_XMP = /^(dc:format|pdf:PDFVersion|pdfaid:|xmpTPg:|xmp:Rating|http:\/\/www\.aiim\.org\/pdfa\/ns\/)/;
+
+// A long History, DocumentAncestors or Ingredients list (InDesign and
+// Photoshop can keep thousands of entries) is checked for its first values
+// only, so the check stays quick and the list stays readable.
+export const MAX_LIST_VALUES = 100;
+const extraValues = (v) => [...new Set((Array.isArray(v) ? v : [v]).filter((s) => typeof s === 'string' && s.trim()))];
 
 /**
  * The old values to look for in the saved file, as
@@ -515,6 +530,8 @@ const SKIP_XMP = /^(dc:format|pdf:PDFVersion|pdfaid:|xmpTPg:|xmp:Rating)/;
  *   after: { key: value } the new file holds
  *   older: [{ key, raw }] values only an earlier revision held; their
  *          items say older: true
+ * Of a long list in oldExtra only the first MAX_LIST_VALUES unique values
+ * are looked for (see longLists).
  */
 export function oldValuesToCheck(fields, old, after, oldExtra = [], older = []) {
   const kept = [];
@@ -550,13 +567,21 @@ export function oldValuesToCheck(fields, old, after, oldExtra = [], older = []) 
   }
   for (const [key, v] of oldExtra) {
     if (SKIP_XMP.test(key)) continue;
-    for (const s of Array.isArray(v) ? v : [v]) {
-      if (typeof s !== 'string' || !s.trim()) continue;
+    for (const s of extraValues(v).slice(0, MAX_LIST_VALUES)) {
       if (/Date$/.test(key)) add(key, s, dateTerms(s));
       else add(key, s, [s]);
     }
   }
   return items;
+}
+
+// The lists in oldExtra too long to check whole, as [{ label, count }]:
+// count is how many of their values oldValuesToCheck left out.
+export function longLists(oldExtra = []) {
+  return oldExtra
+    .filter(([key]) => !SKIP_XMP.test(key))
+    .map(([key, v]) => ({ label: key, count: extraValues(v).length - MAX_LIST_VALUES }))
+    .filter((x) => x.count > 0);
 }
 
 // ---------------------------------------------------------------- the page

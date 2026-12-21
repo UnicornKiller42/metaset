@@ -61,6 +61,39 @@ describe('SVG metadata', () => {
     assert.ok(!has(stripSvg(prefixed), 'Jane Svg Prefix'));
   });
 
+  test('prefixes are resolved by namespace, as in a file saved again by another app', () => {
+    const ns = 'xmlns="http://www.w3.org/2000/svg" xmlns:ns1="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" '
+      + 'xmlns:ns2="http://www.inkscape.org/namespaces/inkscape" xmlns:ai="http://ns.adobe.com/AdobeIllustrator/10.0/"';
+    const kept = `<svg ${ns} ns2:version="1.3"><rect/><g xmlns:sp="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"><image href="photo.png"/></g></svg>`;
+    const input = new Uint8Array(L(`<svg ${ns} ns1:docname="jane-resaved.svg" ns2:version="1.3" ns2:export-filename="/Users/janesvg/out.png">`
+      + '<ai:pgf>Jane Svg Ai</ai:pgf><rect/><g xmlns:sp="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd">'
+      + '<image href="photo.png" sp:absref="/Users/janesvg/photo.png"/></g></svg>'));
+    assert.deepEqual(svgMetadata(input).sort(), ['Illustrator data', 'file paths']);
+    assert.deepEqual(Buffer.from(stripSvg(input)), L(kept));
+    // The usual prefixes bound to another namespace are not Inkscape's.
+    const other = new Uint8Array(L('<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://example.com/other" xmlns:i="http://example.com/i" '
+      + 'sodipodi:docname="kept.svg"><i:pgf>kept</i:pgf><g xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" sodipodi:docname="Jane"/></svg>'));
+    assert.deepEqual(svgMetadata(other), ['file paths']);
+    const out = Buffer.from(stripSvg(other)).toString('latin1');
+    assert.ok(out.includes('sodipodi:docname="kept.svg"') && out.includes('<i:pgf>kept</i:pgf>') && !out.includes('Jane'));
+  });
+
+  test('Illustrator binds its prefixes through DOCTYPE entities, and <i:pgf> still goes', () => {
+    const doctype = '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [\n'
+      + '\t<!ENTITY ns_extend "http://ns.adobe.com/Extensibility/1.0/">\n\t<!ENTITY ns_ai "http://ns.adobe.com/AdobeIllustrator/10.0/">\n'
+      + "\t<!ENTITY ns_other 'http://example.com/other'>\n]>\n";
+    const body = (pgf) => '<?xml version="1.0" encoding="utf-8"?>\n<!-- Generator: Adobe Illustrator 16.0.0, SVG Export Plug-In -->\n'
+      + `${doctype}<svg version="1.1" xmlns:x="&ns_extend;" xmlns:i="&ns_ai;" xmlns:o="&ns_other;" xmlns="http://www.w3.org/2000/svg">\n`
+      + '<switch><foreignObject requiredExtensions="&ns_ai;" width="1" height="1"><i:pgfRef xlink:href="#adobe_illustrator_pgf"></i:pgfRef></foreignObject>'
+      + '<g i:extraneous="self"><rect width="10" height="10"/></g></switch>\n<o:pgf>kept</o:pgf>\n'
+      + `${pgf}\n</svg>\n`;
+    const input = new Uint8Array(L(body('<i:pgf id="adobe_illustrator_pgf"><![CDATA[ Jane Svg Entity ]]></i:pgf>')));
+    assert.deepEqual(svgMetadata(input), ['Illustrator data']);
+    const out = stripSvg(input);
+    assert.deepEqual(Buffer.from(out), L(body('')));
+    assert.deepEqual(svgMetadata(out), []);
+  });
+
   test('other XML, a broken SVG and a clean one are left alone', () => {
     const xml = new Uint8Array(L('<?xml version="1.0"?><root><metadata>Jane Svg Other</metadata></root>'));
     assert.equal(pictureType(xml), 'svg');

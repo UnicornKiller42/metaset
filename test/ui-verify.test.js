@@ -51,6 +51,17 @@ describe('verify', () => {
     assert.deepEqual(textForms('ab').filter((s) => s === 'ab'), []);
   });
 
+  test('text forms: UTF-16LE, as Windows writes a non-Latin name', () => {
+    const name = 'Ярослава Квітка';
+    const le = Buffer.from(name, 'utf16le').toString('latin1');
+    assert.ok(textForms(name).includes(le));
+    assert.ok(textForms('Jü&').includes('J\x00\xfc\x00&\x00'));
+    const bytes = new Uint8Array(Buffer.concat([Buffer.from('XPAuthor\0\0'), Buffer.from(`${name}\0`, 'utf16le'), Buffer.from([0, 0, 7])]));
+    assert.deepEqual(findValue(bytes, name), [le]);
+    assert.deepEqual(checkGone(bytes, [name]).map((x) => x.value), [name]);
+    assert.deepEqual(findValue(new Uint8Array(Buffer.from(name, 'utf16le').subarray(0, 8)), name), []);
+  });
+
   test('binary() handles more than one chunk', () => {
     const b = new Uint8Array(70000).map((_, i) => i & 0xff);
     const s = binary(b);

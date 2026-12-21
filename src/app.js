@@ -5,7 +5,7 @@
 import * as model from './ui-model.js';
 import { presetsFor, presetLabel, resolvePreset, choicesFor, defaultChoices, presetById } from './presets.js';
 import { checkGone } from './verify.js';
-import { openFile, hiddenGone, olderNote, fixHint, UnsupportedError, OfficeComingSoon } from './ui-formats.js';
+import { openFile, openErrorText, saveName, hiddenGone, olderNote, fixHint, OfficeComingSoon } from './ui-formats.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -14,12 +14,12 @@ function h(tag, attrs = {}, ...children) {
   for (const [k, v] of Object.entries(attrs)) {
     if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
-    else if (k === 'text') el.textContent = v;
+    else if (k === 'text') el.textContent = model.showControls(v);
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (v === true) el.setAttribute(k, '');
     else el.setAttribute(k, v);
   }
-  for (const c of children.flat()) if (c != null && c !== false) el.append(c);
+  for (const c of children.flat()) if (c != null && c !== false) el.append(typeof c === 'string' ? model.showControls(c) : c);
   return el;
 }
 
@@ -27,37 +27,39 @@ const KIND_NAMES = { pdf: 'PDF', docx: 'Word document', xlsx: 'Excel workbook', 
 const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 let state = null;
+// Each open (a file or a sample) takes the next number before it waits on
+// anything. A file that finishes reading after a newer one was opened, or
+// after the page went back to the start, is dropped, so a big file read
+// slowly can't replace the small one you opened after it.
+let opening = 0;
 
 // ---------------------------------------------------------------- opening
 
 function showMessage(text, soft = false) {
   const m = $('message');
-  m.textContent = text;
+  m.textContent = model.showControls(text);
   m.classList.toggle('soft', soft);
   m.hidden = !text;
 }
 
-async function openBlob(file) {
+async function openBlob(file, run = ++opening) {
   showMessage('');
   let bytes;
   try {
     bytes = new Uint8Array(await file.arrayBuffer());
   } catch {
-    showMessage("metaset couldn't read that file from your device. Try choosing it again.");
-    return;
+    if (run === opening) showMessage("metaset couldn't read that file from your device. Try choosing it again.");
+    return false;
   }
+  if (run !== opening) return false;
   let doc;
   try {
     doc = await openFile(file.name, bytes);
   } catch (err) {
-    if (err instanceof OfficeComingSoon) showMessage('Office files are coming soon. For now metaset works with PDF files.', true);
-    else if (err instanceof UnsupportedError && err.message === 'old-office') {
-      showMessage('This is an older Office file (.doc, .xls or .ppt). metaset works with the newer kind. Open it in Word, Excel or PowerPoint and save it as .docx, .xlsx or .pptx first.');
-    } else if (err instanceof UnsupportedError) showMessage("metaset works with PDF, Word (.docx), Excel (.xlsx) and PowerPoint (.pptx) files. This file isn't one of those.");
-    else if (/OLE|password/i.test(err.message)) showMessage("This Office file is password-protected or very old, so metaset can't open it. Remove the password in the app, save it again, and open that copy.");
-    else showMessage(`metaset couldn't read this file. It may be damaged or not what its name says. (${err.message})`);
-    return;
+    if (run === opening) showMessage(openErrorText(err, bytes.length), err instanceof OfficeComingSoon);
+    return false;
   }
+  if (run !== opening) return false;
   state = {
     name: file.name,
     bytes,
@@ -74,6 +76,7 @@ async function openBlob(file) {
   state.initial = model.formFromValues(state.fields, doc.values);
   state.form = structuredClone(state.initial);
   render();
+  return true;
 }
 
 // ---------------------------------------------------------------- reading view
@@ -150,7 +153,7 @@ function markOptional(fields) {
 // The earlier-version note with its old values marked as still in the file.
 function noteWithOldValues(text) {
   const p = h('p');
-  for (const [i, part] of text.split(/“([^”]*)”/).entries()) p.append(i % 2 ? h('span', { class: 'old', text: part }) : part);
+  for (const [i, part] of text.split(/“([^”]*)”/).entries()) p.append(i % 2 ? h('span', { class: 'old', text: part }) : model.showControls(part));
   return p;
 }
 
@@ -383,7 +386,7 @@ function drawPreset() {
     opts.append(h('div', { class: 'inline-field' }, h('label', { for: id, text: o.label }), s));
   }
   const r = resolvePreset(state.presetId, state.choices, state.kind);
-  note.replaceChildren(h('strong', { text: `${presetLabel(preset, state.kind)}.` }), ` ${r.notes.join(' ')}`);
+  note.replaceChildren(h('strong', { text: `${presetLabel(preset, state.kind)}.` }), model.showControls(` ${r.notes.join(' ')}`));
   const match = model.presetMatchLine(r);
   $('preset-match').replaceChildren(h('span', { class: 'tick', 'aria-hidden': 'true' }), h('span', { text: match ?? '' }));
   $('preset-match').hidden = !match;
@@ -483,7 +486,7 @@ function renderFixHints() {
     if (!n.fix?.name) continue;
     const id = `fix-${n.fix.id}`;
     const hint = $(`${id}-hint`);
-    if (hint) hint.textContent = fixHint(n.fix, state.kind, author);
+    if (hint) hint.textContent = model.showControls(fixHint(n.fix, state.kind, author));
     const input = $(`${id}-name`);
     if (input) input.placeholder = author || (state.kind === 'pdf' ? 'No name' : 'Author');
   }
@@ -514,7 +517,7 @@ function save(e) {
     showResultError(`metaset couldn't write the new copy. (${err.message})`);
     return;
   }
-  const name = $('out-name').value.trim() || state.name;
+  const name = $('out-name').value.trim() || saveName(state.name, state.kind);
   state.saved = { bytes: out, name };
   download(out, name);
   showResult(changes, out);
@@ -572,7 +575,7 @@ function showResult(changes, out) {
   const summary = changes.removeAll ? 'All metadata was removed.'
     : nChanged === 0 ? 'No details changed.'
       : nChanged === 1 ? 'One detail changed.' : `${nChanged} details changed.`;
-  $('result-sub').textContent = `Saved as “${state.saved.name}” to your downloads. ${summary}`;
+  $('result-sub').textContent = model.showControls(`Saved as “${state.saved.name}” to your downloads. ${summary}`);
   $('after-card').replaceChildren(metaCard(allFields, after.values, { changed }));
   renderAfterHidden(after);
   $('mac-note').hidden = !isMac();
@@ -645,6 +648,11 @@ function verify(out, after) {
     ? ` ${partial === 1 ? 'One part was' : `${partial} parts were`} too large to search whole (a long video, for example), so metaset searched only the first megabyte of ${partial === 1 ? 'it' : 'each'}.`
     : '';
   const searched = partial ? 'metaset searched the file, including inside compressed parts,' : 'metaset searched every byte, including inside compressed parts,';
+  // Long lists (an InDesign History, say) were checked for their first values only.
+  const skipped = model.longLists(state.doc.extra);
+  const skippedLine = skipped.length
+    ? skipped.map((x) => ` ${x.label} is a long list, so only its first ${model.MAX_LIST_VALUES} values were looked for; ${x.count === 1 ? 'one more was' : `${x.count} more were`} not.`).join('')
+    : '';
   const earlierLine = earlier.length
     ? ` That includes ${earlier.map((i) => `“${i.shown}”`).join(', ')} from the earlier version that was still inside your file.`
     : '';
@@ -659,7 +667,7 @@ function verify(out, after) {
     v.className = 'verify';
     v.replaceChildren(
       h('p', { class: 'verdict-line', text: 'None of the old values are left in the new copy.' }),
-      h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine}${earlierLine}` }),
+      h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine}${skippedLine}${earlierLine}` }),
       list,
     );
     strike(list);
@@ -668,7 +676,7 @@ function verify(out, after) {
   v.className = 'verify found';
   v.replaceChildren(
     h('p', { class: 'verdict-line', text: found.length === 1 ? 'One old value is still somewhere in the saved file.' : `${found.length} old values are still somewhere in the saved file.` }),
-    h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine} It only changes the metadata. If the same words appear in the document itself, for example your name in the text, they stay there. The other old values were not found.` }),
+    h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine}${skippedLine} It only changes the metadata. If the same words appear in the document itself, for example your name in the text, they stay there. The other old values were not found.` }),
     list,
   );
 }
@@ -688,7 +696,7 @@ function render() {
   $('intro').hidden = true;
   $('file').hidden = false;
   $('result').hidden = true;
-  $('file-name').textContent = state.name;
+  $('file-name').textContent = model.showControls(state.name);
   const facts = [KIND_NAMES[state.kind] ?? 'File'];
   if (state.doc.facts.pages) facts.push(state.doc.facts.pages === 1 ? '1 page' : `${state.doc.facts.pages} pages`);
   facts.push(state.bytes.length < 1e6 ? `${Math.max(1, Math.round(state.bytes.length / 1024))} KB` : `${(state.bytes.length / 1e6).toFixed(1)} MB`);
@@ -697,14 +705,14 @@ function render() {
   state.fields = markOptional(state.fields);
   $('verdict-line').textContent = state.doc.flags.encrypted
     ? "This file is encrypted, so metaset can't change it."
-    : model.verdictLine(state.kind, state.doc.values);
+    : model.showControls(model.verdictLine(state.kind, state.doc.values));
   renderFlags();
 
   const form = $('edit-form');
   form.hidden = !!state.doc.flags.encrypted;
   $('remove-all').checked = false;
   $('remove-all').closest('.tile').classList.remove('on');
-  $('out-name').value = state.name;
+  $('out-name').value = saveName(state.name, state.kind);
   spoken = '';
   $('warnings').replaceChildren();
   renderPreset();
@@ -716,6 +724,7 @@ function render() {
 
 function reset() {
   state = null;
+  opening++;
   $('file').hidden = true;
   $('intro').hidden = false;
   showMessage('');
@@ -737,17 +746,19 @@ const SAMPLES = {
 
 async function openSample(id = 'pdf') {
   const s = SAMPLES[id];
-  if (!s) return;
+  if (!s) return false;
+  const run = ++opening;
   let file;
   try {
     const res = await fetch(s.url);
     if (!res.ok) throw new Error(String(res.status));
     file = new File([await res.blob()], s.name, { type: s.type });
   } catch {
-    showMessage("metaset couldn't load the sample file. Check your connection and try again.");
-    return;
+    if (run === opening) showMessage("metaset couldn't load the sample file. Check your connection and try again.");
+    return false;
   }
-  await openBlob(file);
+  if (run !== opening) return false;
+  return openBlob(file, run);
 }
 
 // ?sample=pdf (or docx) opens a sample, and &preset=<id> then picks that preset
@@ -755,9 +766,9 @@ async function openSample(id = 'pdf') {
 async function openFromAddress() {
   const q = new URLSearchParams(location.search);
   if (!q.has('sample')) return;
-  await openSample(q.get('sample') || 'pdf');
+  const opened = await openSample(q.get('sample') || 'pdf');
   const id = q.get('preset');
-  if (!state || !id || !presetsFor(state.kind).some((p) => p.id === id)) return;
+  if (!opened || !id || !presetsFor(state.kind).some((p) => p.id === id)) return;
   choosePreset(id);
 }
 

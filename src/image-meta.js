@@ -6,6 +6,7 @@
 // text in tEXt, zTXt and iTXt chunks (Author, Software, XMP) and EXIF in eXIf,
 // a WebP keeps EXIF and XMP in chunks of their own, and a GIF keeps XMP,
 // Photoshop and IPTC data in application extensions and text in comments,
+// a TIFF keeps text tags, XMP, IPTC, EXIF and GPS in its directories,
 // and an SVG keeps <metadata> and Inkscape's file names and paths.
 //
 //   jpegMetadata(bytes) -> ['EXIF', 'XMP', ...]  what a JPEG carries ([] if none)
@@ -19,9 +20,12 @@
 //                                                flags and RIFF size follow)
 //   gifMetadata(bytes), stripGif(bytes)          the same for GIF (whole
 //                                                extension blocks go)
+//   tiffMetadata(bytes), stripTiff(bytes)        the same for TIFF (entries go,
+//                                                their values become zeros, no
+//                                                offset moves)
 //   svgMetadata(bytes), stripSvg(bytes)          the same for SVG (elements
 //                                                and attributes are cut out)
-//   fileMetadata(bytes), stripFile(bytes)        any of the six, by its signature
+//   fileMetadata(bytes), stripFile(bytes)        any of the seven, by its signature
 //
 // Kept on purpose: JFIF (APP0, without a thumbnail of its own or a JFXX one), ICC colour
 // profiles (APP2), SPIFF (APP8), JPEG XT (APP11), Adobe (APP14, it says how
@@ -507,6 +511,187 @@ export function stripGif(d) {
   return concat(w.parts.filter(([, , k]) => !k).map(([a, b]) => d.subarray(a, b)));
 }
 
+// ---------------------------------------------------------------- TIFF
+
+// A TIFF ("II*\0" or "MM\0*") is a header, then a chain of image file
+// directories (IFDs), each a count, 12-byte entries (tag, type, count, and
+// the value or its offset) and the offset of the next IFD. Pictures, scans
+// and exports keep the artist, the software, the document and computer
+// names, a description and dates as text tags, XMP (tag 700), IPTC (33723)
+// and Photoshop data (34377) as blobs, and camera data and the GPS position
+// in EXIF and GPS IFDs. Taking bytes out would move every offset in the
+// file, so nothing moves: those entries leave their IFD (the entries after
+// them move up, the freed 12 bytes become zeros) and the bytes of their
+// values are zeroed. The picture data, the tags that say how to draw it
+// (size, colour, compression, strips and tiles, Orientation, ICC) and the
+// EXIF image size and colour space stay. Every IFD in the chain is cleaned,
+// and so are the pages in SubIFDs. A BigTIFF ("II+\0", 64-bit offsets) is
+// not cleaned: tiffMetadata reports nothing and stripTiff returns null.
+// Neither is a classic TIFF that does not walk (a broken IFD, more than 1024
+// IFDs, or more offset numbers than the file has bytes): isUnreadableTiff
+// tells those apart, so the caller can say so.
+const TIFF_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4 };
+// DocumentName, ImageDescription, Make, Model, PageName, Software, DateTime,
+// Artist, HostComputer, Copyright, and Windows' XPTitle to XPSubject.
+const TIFF_TEXT = new Set([269, 270, 271, 272, 285, 305, 306, 315, 316, 33432, 0x9c9b, 0x9c9c, 0x9c9d, 0x9c9e, 0x9c9f]);
+const TIFF_BLOB = { 700: 'XMP', 33723: 'IPTC', 34377: 'Photoshop' };
+const TIFF_EXIF = 34665;
+const TIFF_GPS = 34853;
+const TIFF_INTEROP = 40965;
+const TIFF_SUBIFDS = 330;
+// In the EXIF IFD: its version, FlashPix version, colour space, image size,
+// components configuration and the interoperability IFD stay.
+const EXIF_PLAIN = new Set([0x9000, 0xa000, 0xa001, 0xa002, 0xa003, 0x9101, TIFF_INTEROP]);
+
+const tiffOrder = (d) => (d[0] === 0x49 && d[1] === 0x49 ? true : d[0] === 0x4d && d[1] === 0x4d ? false : null);
+/** A BigTIFF, which metaset does not clean. */
+export const isBigTiff = (d) => d instanceof Uint8Array && d.length >= 4 && tiffOrder(d) !== null
+  && (tiffOrder(d) ? d[2] === 43 && d[3] === 0 : d[2] === 0 && d[3] === 43);
+
+// { ifds: [{ at, count, drop: Set(entry index) }], keep, zero, kinds } or
+// null when it is not a classic TIFF that walks. keep and zero are byte
+// ranges: what the kept entries use, and what the dropped ones held.
+function walkTiff(d) {
+  if (!(d instanceof Uint8Array) || d.length < 8) return null;
+  const le = tiffOrder(d);
+  if (le === null) return null;
+  const u16 = (o) => (le ? d[o] | (d[o + 1] << 8) : (d[o] << 8) | d[o + 1]);
+  const u32 = (o) => (le ? (d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)) >>> 0 : ((d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]) >>> 0);
+  if (u16(2) !== 42) return null;
+  const ifds = [];
+  const keep = [[0, 8]];
+  const zero = [];
+  const kinds = new Set();
+  const seen = new Set();
+  const fits = (at) => at >= 8 && at + 2 <= d.length && at + 2 + u16(at) * 12 + 4 <= d.length;
+  const entry = (at, n) => {
+    const e = at + 2 + n * 12;
+    const type = u16(e + 2);
+    const size = (TIFF_SIZE[type] ?? 0) * u32(e + 4);
+    const off = size > 4 ? u32(e + 8) : e + 8;
+    return { tag: u16(e), type, size, off, inline: size <= 4, ok: off + size <= d.length };
+  };
+  // Offset arrays are read at most once per byte of the file in all: more
+  // means arrays that overlap on purpose, and the walk gives up.
+  let budget = d.length;
+  const numbers = (x) => {
+    if (!x.ok || ![3, 4, 13].includes(x.type)) return [];
+    const w = x.type === 3 ? 2 : 4;
+    budget -= x.size / w;
+    if (budget < 0) return [];
+    const out = [];
+    for (let o = x.off; o < x.off + x.size; o += w) out.push(w === 2 ? u16(o) : u32(o));
+    return out;
+  };
+  // An IFD that goes whole (GPS): its entries and their values become zeros.
+  const zeroIfd = (at) => {
+    if (seen.has(at) || !fits(at)) return;
+    seen.add(at);
+    const count = u16(at);
+    zero.push([at, at + 2 + count * 12 + 4]);
+    for (let n = 0; n < count; n++) {
+      const x = entry(at, n);
+      if (!x.inline && x.ok) zero.push([x.off, x.off + x.size]);
+    }
+  };
+  // kind: 'image' (the chain and SubIFDs), 'exif', or 'plain' (kept as it is).
+  // The offset of the next IFD, 0 at the end; -1 when it does not walk.
+  const visit = (at, kind, depth) => {
+    if (seen.has(at)) return 0;
+    if (!fits(at) || depth > 8 || seen.size > 1024) return -1;
+    seen.add(at);
+    const count = u16(at);
+    keep.push([at, at + 2 + count * 12 + 4]);
+    const drop = new Set();
+    const data = {};
+    for (let n = 0; n < count; n++) {
+      const x = entry(at, n);
+      let label = null;
+      if (kind === 'image') label = TIFF_TEXT.has(x.tag) || x.tag === TIFF_GPS ? 'EXIF' : TIFF_BLOB[x.tag] ?? null;
+      else if (kind === 'exif') label = EXIF_PLAIN.has(x.tag) ? null : 'EXIF';
+      if (label) {
+        drop.add(n);
+        kinds.add(label);
+        if (!x.inline && x.ok) zero.push([x.off, x.off + x.size]);
+        if (x.tag === TIFF_GPS) for (const p of numbers(x)) zeroIfd(p);
+        continue;
+      }
+      if (!x.inline && x.ok) keep.push([x.off, x.off + x.size]);
+      if (kind === 'plain') continue;
+      data[x.tag] = x;
+      const sub = x.tag === TIFF_EXIF && kind === 'image' ? 'exif' : x.tag === TIFF_SUBIFDS && kind === 'image' ? 'image'
+        : x.tag === TIFF_INTEROP && kind === 'exif' ? 'plain' : null;
+      if (sub) for (const p of numbers(x)) if (visit(p, sub, depth + 1) < 0) return -1;
+    }
+    // Strips and tiles: the picture itself.
+    for (const [o, c] of [[273, 279], [324, 325]]) {
+      if (!data[o] || !data[c]) continue;
+      const offs = numbers(data[o]);
+      const lens = numbers(data[c]);
+      offs.forEach((p, i) => keep.push([p, p + (lens[i] ?? 0)]));
+    }
+    ifds.push({ at, count, drop });
+    return u32(at + 2 + count * 12);
+  };
+  for (let at = u32(4), depth = 0; at; depth++) {
+    at = visit(at, 'image', 0);
+    if (at < 0 || depth > 4096) return null;
+  }
+  if (budget < 0) return null;
+  return { ifds, keep, zero, kinds };
+}
+
+/** A classic TIFF that metaset cannot walk, and so neither reports nor cleans. */
+export const isUnreadableTiff = (d) => pictureType(d) === 'tiff' && !isBigTiff(d) && walkTiff(d) === null;
+
+export function tiffMetadata(d) {
+  const w = walkTiff(d);
+  return w ? [...w.kinds] : [];
+}
+
+export function stripTiff(d) {
+  const w = walkTiff(d);
+  if (!w || !w.ifds.some((x) => x.drop.size)) return null;
+  const out = new Uint8Array(d);
+  // Bytes a kept entry, an IFD or the picture uses are never zeroed, even
+  // when a dropped value claims to overlap them.
+  // Each range adds 1 at its start and takes 1 off at its end, so many
+  // dropped values that claim the same large range cost one pass, not one each.
+  const kept = new Int32Array(d.length + 1);
+  const gone = new Int32Array(d.length + 1);
+  const mark = (m, ranges) => {
+    for (const [a, b] of ranges) {
+      const x = Math.min(a, d.length);
+      const y = Math.min(b, d.length);
+      if (x < y) {
+        m[x]++;
+        m[y]--;
+      }
+    }
+  };
+  mark(kept, w.keep);
+  mark(gone, w.zero);
+  for (let i = 0, k = 0, z = 0; i < d.length; i++) {
+    k += kept[i];
+    z += gone[i];
+    if (z > 0 && k === 0) out[i] = 0;
+  }
+  for (const { at, count, drop } of w.ifds) {
+    if (!drop.size) continue;
+    const entries = [];
+    for (let n = 0; n < count; n++) if (!drop.has(n)) entries.push(d.subarray(at + 2 + n * 12, at + 14 + n * 12));
+    const n = entries.length;
+    const end = at + 2 + count * 12 + 4;
+    const next = d.subarray(end - 4, end);
+    out.fill(0, at, end);
+    if (tiffOrder(d)) out.set([n & 0xff, n >> 8], at);
+    else out.set([n >> 8, n & 0xff], at);
+    entries.forEach((e, i) => out.set(e, at + 2 + i * 12));
+    out.set(next, at + 2 + n * 12);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- SVG
 
 // Office (365 and 2019 on) keeps an inserted SVG as it is, next to a PNG it
@@ -518,9 +703,19 @@ export function stripGif(d) {
 // copy of the drawing in <i:pgf>. None of it is drawn. Those elements and
 // attributes go; comments (they name the app), the drawing and every other
 // byte stay. The bytes are cut, not decoded and encoded again, so any
-// encoding the file declares stays as it was.
-const SVG_ELEMENTS = new Map([['metadata', 'SVG metadata'], ['i:pgf', 'Illustrator data']]);
-const SVG_PATH_ATTR = /\s+(?:sodipodi:(?:docname|docbase|absref)|inkscape:export-filename)\s*=\s*(?:"[^"]*"|'[^']*')/g;
+// encoding the file declares stays as it was. Prefixes are resolved by
+// their namespace, so a file saved again by another app (with ns1:docname,
+// say) is cleaned too; a prefix used without a declaration counts as the
+// namespace Inkscape and Illustrator give it, and one declared through an
+// entity of the DOCTYPE (Illustrator's xmlns:i="&ns_ai;") as its value.
+const SODIPODI = 'http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd';
+const INKSCAPE = 'http://www.inkscape.org/namespaces/inkscape';
+const ILLUSTRATOR = 'http://ns.adobe.com/AdobeIllustrator/10.0/';
+const SVG_PREFIXES = Object.assign(Object.create(null), { sodipodi: SODIPODI, inkscape: INKSCAPE, i: ILLUSTRATOR });
+const SVG_PATH_ATTRS = new Set([`${SODIPODI} docname`, `${SODIPODI} docbase`, `${SODIPODI} absref`, `${INKSCAPE} export-filename`]);
+const SVG_ATTR = /\s+([^\s=/>"']+)\s*=\s*(?:"[^"]*"|'[^']*')/g;
+// A general entity in a DOCTYPE's internal subset: its name and value.
+const SVG_ENTITY = /<!ENTITY\s+([^\s%"'>]+)\s+(?:"([^"]*)"|'([^']*)')\s*>/g;
 // Comments, CDATA, processing instructions, the DOCTYPE (with its internal
 // subset) and tags, whose attribute values may hold '>'.
 const SVG_TOKEN = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE(?:[^>[]|\[[\s\S]*?\])*>|<(\/?)([^\s/>!?]+)(?:[^>"']|"[^"]*"|'[^']*')*>/g;
@@ -540,9 +735,20 @@ function walkSvg(d) {
   const cuts = [];
   let root = null;
   let open = null; // { name, start, depth } of an element that goes
+  // prefix -> its namespaces, innermost last; and per open element, the
+  // prefixes it declared. A lookup costs the same however deep the element.
+  const bound = new Map(Object.entries(SVG_PREFIXES).map(([p, u]) => [p, [u]]));
+  const scope = [];
   SVG_TOKEN.lastIndex = 0;
+  // Entities the DOCTYPE declares: Illustrator binds its prefixes through
+  // them (xmlns:i="&ns_ai;"). The first declaration of a name counts.
+  const entities = new Map();
+  const expand = (v) => v.replace(/&([^\s&;#]+);/g, (e, n) => entities.get(n) ?? e);
   for (let m; (m = SVG_TOKEN.exec(s));) {
     const [tag, slash, name] = m;
+    if (tag.startsWith('<!DOCTYPE')) {
+      for (const e of tag.matchAll(SVG_ENTITY)) if (!entities.has(e[1])) entities.set(e[1], e[2] ?? e[3]);
+    }
     if (!name) continue;
     const end = m.index + tag.length;
     const empty = !slash && tag.endsWith('/>');
@@ -554,14 +760,34 @@ function walkSvg(d) {
       }
       continue;
     }
-    if (slash) continue;
-    if (root === null) root = name.replace(/^[^:]*:/, '');
-    const kind = SVG_ELEMENTS.get(name) ?? SVG_ELEMENTS.get(name.replace(/^[^:]*:/, ''));
-    if (kind) {
-      if (!empty) open = { name, start: m.index, inner: end, depth: 1, kind };
+    if (slash) {
+      for (const p of scope.pop() ?? []) bound.get(p).pop();
       continue;
     }
-    for (const a of tag.matchAll(SVG_PATH_ATTR)) cuts.push([m.index + a.index, m.index + a.index + a[0].length, 'file paths']);
+    const from = m.index + 1 + name.length;
+    const attrs = [...s.slice(from, end).matchAll(SVG_ATTR)];
+    const declared = [];
+    for (const a of attrs) {
+      if (!a[1].startsWith('xmlns:')) continue;
+      const p = a[1].slice(6);
+      if (!bound.has(p)) bound.set(p, []);
+      bound.get(p).push(expand(a[0].replace(/^[^=]*=\s*["']/, '').slice(0, -1)));
+      declared.push(p);
+    }
+    const local = (q) => q.slice(q.indexOf(':') + 1);
+    const uri = (q) => (q.includes(':') ? bound.get(q.slice(0, q.indexOf(':')))?.at(-1) ?? null : null);
+    if (root === null) root = local(name);
+    const kind = local(name) === 'metadata' ? 'SVG metadata' : uri(name) === ILLUSTRATOR && local(name) === 'pgf' ? 'Illustrator data' : null;
+    if (kind) {
+      if (!empty) open = { name, start: m.index, inner: end, depth: 1, kind };
+      for (const p of declared) bound.get(p).pop();
+      continue;
+    }
+    for (const a of attrs) {
+      if (SVG_PATH_ATTRS.has(`${uri(a[1])} ${local(a[1])}`)) cuts.push([from + a.index, from + a.index + a[0].length, 'file paths']);
+    }
+    if (!empty) scope.push(declared);
+    else for (const p of declared) bound.get(p).pop();
   }
   if (root !== 'svg' || open) return null;
   return { cuts };
@@ -587,7 +813,7 @@ export function stripSvg(d) {
 
 // ---------------------------------------------------------------- by signature
 
-// 'jpeg', 'png', 'jpx', 'webp', 'gif', 'svg' or null, from the first 12
+// 'jpeg', 'png', 'jpx', 'webp', 'gif', 'tiff', 'svg' or null, from the first 12
 // bytes. 'svg' is any text that starts with '<' (after a UTF-8 byte order
 // mark and spaces): svgMetadata and stripSvg check for the <svg> root.
 export const pictureType = (d) => {
@@ -597,12 +823,13 @@ export const pictureType = (d) => {
   if (latin(d, 4, 4) === 'jP  ') return 'jpx';
   if (d.length >= 12 && latin(d, 0, 4) === 'RIFF' && latin(d, 8, 4) === 'WEBP') return 'webp';
   if (/^GIF8[79]a$/.test(latin(d, 0, 6))) return 'gif';
+  if (/^(?:II[*+]\0|MM\0[*+])$/.test(latin(d, 0, 4))) return 'tiff';
   if (/^(?:\xef\xbb\xbf)?\s*<[?!a-zA-Z_]/.test(latin(d, 0, 12))) return 'svg';
   return null;
 };
 const BY = {
   jpeg: [jpegMetadata, stripJpeg], png: [pngMetadata, stripPng], jpx: [jpxMetadata, stripJpx], webp: [webpMetadata, stripWebp],
-  gif: [gifMetadata, stripGif], svg: [svgMetadata, stripSvg],
+  gif: [gifMetadata, stripGif], svg: [svgMetadata, stripSvg], tiff: [tiffMetadata, stripTiff],
 };
 export const fileMetadata = (d) => (BY[pictureType(d)]?.[0](d) ?? []);
 export const stripFile = (d) => (BY[pictureType(d)]?.[1](d) ?? null);

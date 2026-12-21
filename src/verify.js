@@ -38,15 +38,26 @@ function utf16be(value) {
   return s;
 }
 
+// Windows writes UTF-16LE: XPAuthor and the other XP tags in EXIF, and the
+// property sets of older Office files embedded as OLE objects.
+function utf16le(value) {
+  let s = '';
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    s += String.fromCharCode(c & 0xff, c >> 8);
+  }
+  return s;
+}
+
 const xmlEscape = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 // Every way a string can sit in a PDF or Office file: Latin-1, UTF-8,
-// UTF-16BE, each of those as hex (either case), and XML-escaped text.
+// UTF-16BE, UTF-16LE, each of those as hex (either case), and XML-escaped text.
 // Forms shorter than 3 characters are left out: they match by chance.
 export function textForms(value) {
   value = String(value);
   const out = new Set();
-  const encs = [utf16be(value), utf8(value)];
+  const encs = [utf16be(value), utf16le(value), utf8(value)];
   if (/^[\x00-\xff]*$/.test(value)) encs.push(value); // Latin-1 only when it fits
   for (const b of encs) {
     out.add(b);

@@ -438,6 +438,34 @@ function pageCountOf(doc) {
   return typeof n === 'number' ? n : null;
 }
 
+// A file cut off before its end, as after a download that did not finish:
+// its table had to be rebuilt, no %%EOF follows its last object, and
+// something the document uses is not there (or ends mid-object). A copy of
+// it would lose those parts without a word. Only a %%EOF after the last
+// object counts, wherever padding puts it: a linearized file has one near
+// its start, and a complete file may point at objects it never had.
+function isCutOff(doc) {
+  if (!doc.repaired) return false;
+  let lastObj = -1;
+  for (const h of doc.headers().values()) lastObj = Math.max(lastObj, h.offset);
+  if (doc.src.lastIndexOf('%%EOF') > lastObj) return false;
+  const seen = new Set();
+  const todo = [doc.trailer?.get('Root')];
+  while (todo.length) {
+    const v = todo.pop();
+    if (v instanceof PDFRef) {
+      if (seen.has(v.num)) continue;
+      seen.add(v.num);
+      const target = doc.getObject(v.num, v.gen);
+      if (target === null || target === undefined) return true;
+      todo.push(target);
+    } else if (Array.isArray(v)) todo.push(...v);
+    else if (v instanceof PDFDict) todo.push(...v.map.values());
+    else if (v instanceof PDFStream) todo.push(v.dict);
+  }
+  return false;
+}
+
 export function readMetadata(bytes) {
   const doc = new PDFDocument(toBytes(bytes));
   return readFromDocument(doc);
@@ -468,9 +496,11 @@ function readFromDocument(doc) {
   let signed = false;
   let pageCount = null;
   let warnings = [];
+  let cutOff = false;
   try {
     signed = isSigned(doc);
     pageCount = pageCountOf(doc);
+    cutOff = !encrypted && isCutOff(doc);
   } catch (err) {
     if (isLimitError(err)) throw err;
     // encrypted or damaged: leave the defaults
@@ -496,6 +526,7 @@ function readFromDocument(doc) {
     revisions: doc.revisions,
     older: encrypted ? [] : olderInfo(doc, raw),
     repaired: doc.repaired,
+    cutOff,
     warnings,
   };
 }

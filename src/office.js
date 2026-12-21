@@ -10,7 +10,7 @@
 // those attributes in the parts that hold them, and drops the thumbnail.
 
 import { readZip, writeZip, growthHint, DOS_EPOCH, ZipError, ZipLimitError } from './zip.js';
-import { fileMetadata, stripFile, pictureType } from './image-meta.js';
+import { fileMetadata, stripFile, pictureType, isBigTiff, isUnreadableTiff } from './image-meta.js';
 
 export { ZipError };
 export class OfficeError extends Error {}
@@ -329,10 +329,12 @@ function findPropsPart(pkg, rels, which) {
 function detectKind(pkg) {
   const ct = pkg.xml('[Content_Types].xml');
   const types = ct ? elements(ct).map((e) => attr(e, 'ContentType') ?? '') : [];
+  // Only a main part's type (".main+xml") says what the package is: an
+  // embedded .docm in a workbook is listed as "ms-word.document.macroEnabled.12".
   const has = (re) => types.some((t) => re.test(t));
-  if (has(/wordprocessingml\.(document|template)(\.main\+xml|\.macroEnabled)|ms-word\.(document|template)\.macroEnabled/i)) return 'docx';
-  if (has(/spreadsheetml\.(sheet|template)\.main\+xml|ms-excel\.(sheet|template|addin)\.macroEnabled/i)) return 'xlsx';
-  if (has(/presentationml\.(presentation|slideshow|template)\.main\+xml|ms-powerpoint\.(presentation|slideshow|template|addin)\.macroEnabled/i)) return 'pptx';
+  if (has(/(?:wordprocessingml\.(document|template)|ms-word\.(document|template)\.macroEnabled\w*)\.main\+xml/i)) return 'docx';
+  if (has(/(?:spreadsheetml\.(sheet|template)|ms-excel\.(sheet|template|addin)\.macroEnabled)\.main\+xml/i)) return 'xlsx';
+  if (has(/(?:presentationml\.(presentation|slideshow|template)|ms-powerpoint\.(presentation|slideshow|template|addin)\.macroEnabled)\.main\+xml/i)) return 'pptx';
   if (pkg.get('word/document.xml')) return 'docx';
   if (pkg.get('xl/workbook.xml')) return 'xlsx';
   if (pkg.get('ppt/presentation.xml')) return 'pptx';
@@ -631,6 +633,19 @@ const shortenConnPaths = (k, v) => {
   return CONN_TEXT_ATTRS.has(k) ? shortenMergePaths(v) : v;
 };
 
+// A cell formula that links to another program's document by DDE, such as
+// =WINWORD|'C:\Users\jdoe\Documents\Report.docx'!OLE_LINK1, keeps the
+// document's path in an external link part as text, not as a relationship:
+// <ddeLink ddeService="WINWORD" ddeTopic="C:\Users\jdoe\...\Report.docx">.
+// Only a topic that is a path as a whole counts ("System" stays).
+const DDE_PARTS = /^xl\/externalLinks\/[^/]+\.xml$/i;
+const ddeTagRe = () => tagRe('ddeLink'); // tagRe is defined further down
+const ddePath = (tag) => {
+  const v = relAttrs(tag).ddeTopic;
+  return v && isLocalTarget(v) ? v : null;
+};
+const shortenDdeLinks = (t) => (t.includes('ddeLink') ? t.replace(ddeTagRe(), (tag) => editTagAttrs(tag, (k, v) => (k === 'ddeTopic' && ddePath(tag) ? shortTarget(v, false) : undefined))) : t);
+
 // Word and PowerPoint keep a copy of every hyperlink in docProps/app.xml,
 // six variants per link (four numbers, the address and the place in it):
 // <HLinks><vt:vector><vt:variant><vt:lpwstr>C:\Users\jdoe\...</vt:lpwstr>.
@@ -769,8 +784,8 @@ const shortenPicturePaths = (t) => {
 
 // [{ part, target }] for the local external links in the package's rels
 // parts, the mail merge paths in word/settings.xml, the data sources in
-// xl/connections.xml, the link fields in Word's text parts and the paths
-// pictures keep (with picture: true).
+// xl/connections.xml, the DDE links in xl/externalLinks, the link fields in
+// Word's text parts and the paths pictures keep (with picture: true).
 function localLinks(pkg, warnings) {
   const out = [];
   for (const e of pkg.zip.entries) {
@@ -796,6 +811,13 @@ function localLinks(pkg, warnings) {
         for (const [k, v] of Object.entries(relAttrs(tag))) {
           for (const target of connPaths(k, v)) out.push({ part: e.name, target });
         }
+      }
+      continue;
+    }
+    if (DDE_PARTS.test(e.name)) {
+      for (const tag of safeText(pkg, e, warnings).match(ddeTagRe()) ?? []) {
+        const target = ddePath(tag);
+        if (target) out.push({ part: e.name, target });
       }
       continue;
     }
@@ -916,7 +938,7 @@ function embeddedWarnings(pkg, depth, warnings) {
 
 // ---------------------------------------------------------------- pictures
 
-// Pictures in the document (JPEG, PNG, JPEG 2000, WebP, GIF, SVG by their bytes,
+// Pictures in the document (JPEG, PNG, JPEG 2000, WebP, GIF, TIFF, SVG by their bytes,
 // whatever the name): word/media, xl/media, ppt/media, theme/media in .thmx, and deeper ones.
 const MEDIA_PARTS = /(?:^|\/)media\/[^/]+$/i;
 
@@ -928,11 +950,20 @@ const isPicture = (e) => pictureType(e.head(12)) !== null;
 function mediaWarnings(pkg) {
   const parts = [];
   const kinds = new Set();
+  const big = [];
+  const broken = [];
   for (const e of pkg.zip.entries) {
     if (!MEDIA_PARTS.test(e.name) || !isPicture(e)) continue;
+    if (isBigTiff(e.head(12))) {
+      big.push(e.name);
+      continue;
+    }
     let found;
     try {
-      found = fileMetadata(e.read());
+      const data = e.read();
+      found = fileMetadata(data);
+      // A TIFF that does not walk reports nothing, but is not known to be clean.
+      if (!found.length && isUnreadableTiff(data)) broken.push(e.name);
     } catch (err) {
       if (err instanceof ZipLimitError) throw err;
       continue; // unreadable: the writer copies it as it is
@@ -941,7 +972,25 @@ function mediaWarnings(pkg) {
     parts.push(e.name);
     for (const k of found) kinds.add(k);
   }
-  if (!parts.length) return [];
+  // A BigTIFF is copied as it is: metaset does not walk its 64-bit offsets.
+  // So is a TIFF whose directories do not walk; Remove everything keeps it
+  // too, as it keeps every other picture it can't read.
+  const keptNotes = [];
+  if (big.length) keptNotes.push({
+    type: 'image-bigtiff',
+    message: `${big.length === 1 ? '1 picture is a BigTIFF, which metaset does not clean; it is' : `${big.length} pictures are BigTIFFs, which metaset does not clean; they are`} copied as ${big.length === 1 ? 'it is' : 'they are'}, with any metadata inside, so check ${big.length === 1 ? 'it' : 'them'} in an image editor`,
+    parts: big,
+    names: [],
+    count: big.length,
+  });
+  if (broken.length) keptNotes.push({
+    type: 'image-unreadable-tiff',
+    message: `${broken.length === 1 ? '1 TIFF picture could not be read, so any names or camera data in it were kept; check it' : `${broken.length} TIFF pictures could not be read, so any names or camera data in them were kept; check them`} in an image editor`,
+    parts: broken,
+    names: [],
+    count: broken.length,
+  });
+  if (!parts.length) return keptNotes;
   const list = [...kinds].sort();
   return [{
     type: 'image-camera-data',
@@ -951,7 +1000,7 @@ function mediaWarnings(pkg) {
     count: parts.length,
     kinds: list,
     dropped: true,
-  }];
+  }, ...keptNotes];
 }
 
 // ---------------------------------------------------------------- the folder a workbook was saved in
@@ -1602,7 +1651,8 @@ function nextRelId(rels) {
  *   shortenLocalLinks,    // external links (rels TargetMode="External") to local paths
  *                         // (file:, C:\, \\server, /Users/...) and the paths of a Word
  *                         // mail merge data source in word/settings.xml and of Excel
- *                         // data connections in xl/connections.xml, and the paths a
+ *                         // data connections in xl/connections.xml and DDE links in
+ *                         // xl/externalLinks, and the paths a
  *                         // picture keeps in its name, alt text or title, become the
  *                         // file name alone; default: on with removeAll, off otherwise
  *   keepImageMeta,        // keep EXIF, XMP, Photoshop data and comments in JPEG media
@@ -1985,6 +2035,16 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
         const s = shortenConnPaths(k, v);
         return s === v ? undefined : s;
       }));
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+    // DDE links in Excel's external link parts: only the topic paths change.
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!DDE_PARTS.test(e.name) || removed.has(key)) continue;
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
+      const after = shortenDdeLinks(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
   }
