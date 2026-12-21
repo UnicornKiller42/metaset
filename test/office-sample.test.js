@@ -94,7 +94,8 @@ describe('Word sample file', () => {
     assert.deepEqual(w['local-file-links'].targets, ['C:/Users/jdoe/Documents/portfolio.pdf']);
     const doc = await openFile('jane-doe-cover-letter.docx', sampleBytes());
     const notes = Object.fromEntries(doc.hidden.map((n) => [n.type, n.text]));
-    assert.match(notes['local-file-links'], /^A link in this document points to files on the computer it was made on, such as C:\/Users\/jdoe\/Documents\/portfolio\.pdf/);
+    assert.match(notes['local-file-links'], /^A link in this document points to a file on the computer it was made on, such as /);
+    assert.ok(notes['local-file-links'].includes(`such as ${w['local-file-links'].targets[0]},`));
     assert.match(notes['image-camera-data'], /^A picture in this document carries camera data inside the picture file/);
     for (const n of doc.notes) assert.doesNotMatch(n, /safe/i);
     for (const r of checkGone(sampleBytes(), [PHOTO.make, PHOTO.serial, PHOTO.software, 'jdoe'])) assert.notDeepEqual(r.found, [], r.value);
@@ -105,7 +106,7 @@ describe('Word sample file', () => {
     const out = await savedRemovingAll();
     const after = doc.reread(out);
     assert.deepEqual(after.hidden.map((n) => n.type), ['comment-authors']);
-    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['links to files on this computer', 'camera data in images']);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['folder paths of linked files', 'camera data in images']);
     const values = [PHOTO.make, PHOTO.model, PHOTO.serial, PHOTO.software, PHOTO.taken, 'jdoe', 'C:/Users'];
     for (const r of checkGone(out, values)) assert.deepEqual(r.found, [], r.value);
     const zip = readZip(out);
@@ -146,7 +147,7 @@ describe('the Word sample in the app', () => {
   test('precached, under a new cache version', () => {
     assert.ok(list.includes(NAME));
     assert.ok(list.includes('examples/jane-doe-cv.pdf'));
-    assert.match(sw, /const CACHE_VERSION = 'v128';/);
+    assert.match(sw, /const CACHE_VERSION = 'v135';/);
   });
 
   test('a second button opens it', () => {

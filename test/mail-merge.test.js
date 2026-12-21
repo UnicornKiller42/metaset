@@ -108,6 +108,6 @@ describe('mail merge data source', () => {
     const note = doc.hidden.find((n) => n.type === 'local-file-links');
     assert.match(note.text, /^4 links in this document point to files on the computer it was made on, such as C:\\Users\\jane\.doe\\Documents\\Mailing\\Contacts 2026\.xlsx/);
     const after = await openFile('letter.docx', writeOfficeMetadata(excelLetter(), {}, { removeAll: true }));
-    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['links to files on this computer']);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['folder paths of linked files']);
   });
 });

@@ -125,6 +125,6 @@ describe('classic Mac paths in links', () => {
     assert.ok(note);
     assert.ok(note.text.includes(TEMPLATE), note.text);
     const after = await openFile('letter.docx', writeOfficeMetadata(docx(settingsRels(TEMPLATE)), {}, { removeAll: true }));
-    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['links to files on this computer']);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['folder paths of linked files']);
   });
 });

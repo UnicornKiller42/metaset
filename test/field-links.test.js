@@ -118,6 +118,6 @@ describe('Word field codes that link to files', () => {
     const note = doc.hidden.find((n) => n.type === 'local-file-links');
     assert.match(note.text, /^3 links in this document point to files on the computer it was made on/);
     const after = await openFile('report.docx', writeOfficeMetadata(docx(), {}, { removeAll: true }));
-    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['links to files on this computer']);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['folder paths of linked files']);
   });
 });

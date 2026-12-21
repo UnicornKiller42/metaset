@@ -1082,6 +1082,8 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
   const kinds = new Set();
   const big = [];
   const broken = [];
+  let linked = 0; // pictures with a link to a local file (SVG)
+  let linkOnly = 0; // of those, the ones with nothing else
   for (const e of pkg.zip.entries) {
     if (!re.test(e.name) || !isPicture(e)) continue;
     if (isBigTiff(e.head(12))) {
@@ -1101,6 +1103,10 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
     if (!found.length) continue;
     parts.push(e.name);
     for (const k of found) kinds.add(k);
+    if (found.includes('local links')) {
+      linked += 1;
+      if (found.length === 1) linkOnly += 1;
+    }
   }
   // A BigTIFF is copied as it is: metaset does not walk its 64-bit offsets.
   // So is a TIFF whose directories do not walk; Remove everything keeps it
@@ -1129,6 +1135,8 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
     names: [],
     count: parts.length,
     kinds: list,
+    linked,
+    linkOnly,
     dropped: true,
   }, ...keptNotes];
 }

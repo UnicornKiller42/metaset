@@ -158,7 +158,7 @@ const OFFICE_TEXT = {
     const descriptions = w.descriptions ?? 0;
     const links = w.count - pictures - descriptions;
     const what = [
-      links && `${plural(links, 'A link in this document points', '# links in this document point')} to files`,
+      links && plural(links, 'A link in this document points to a file', '# links in this document point to files'),
       pictures && `${plural(pictures, `${links ? 'a' : 'A'} picture keeps the path of the file it was`, '# pictures keep the paths of the files they were')} inserted from`,
       descriptions && (links || pictures
         ? plural(descriptions, 'a file description names a file', '# file descriptions name files')
@@ -227,11 +227,27 @@ const OFFICE_TEXT = {
     const named = [...new Set(w.all.flatMap((x) => x.parts ?? []).filter((p) => RENAMED_PARTS.test(p)))];
     const what = named.some((p) => /^word\//i.test(p)) ? 'comments or tracked changes' : 'comments';
     const fixNote = named.length ? ` If you change the names on the ${what}, metaset can't change them in ${plural(named.length, 'that part', 'those parts')}, so any name in ${plural(named.length, 'it', 'them')} stays.` : '';
-    return `metaset couldn't read ${!n ? 'a part of this file' : n > 3 ? `${parts.slice(0, 3).join(', ')} and ${n - 3} more parts` : listText(parts)}, so it can't tell whether ${plural(Math.max(n, 1), 'that part names', 'those parts name')} anyone. metaset keeps ${plural(Math.max(n, 1), 'it', 'them')} unchanged in the new copy.${fixNote}${propsNote ? ` ${propsNote}` : ''}`;
+    return `metaset couldn't read ${!n ? 'a part of this file' : n > 3 ? `${parts.slice(0, 3).join(', ')} and ${plural(n - 3, 'one more part', '# more parts')}` : listText(parts)}, so it can't tell whether ${plural(Math.max(n, 1), 'that part names', 'those parts name')} anyone. metaset keeps ${plural(Math.max(n, 1), 'it', 'them')} unchanged in the new copy.${fixNote}${propsNote ? ` ${propsNote}` : ''}`;
   },
   'image-bigtiff': (w) => `${plural(w.count, 'A picture in this document is a BigTIFF', '# pictures in this document are BigTIFFs')}, which metaset can't clean, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
   'image-unreadable-tiff': (w) => `metaset couldn't read ${plural(w.count, 'a TIFF picture', '# TIFF pictures')} in this document, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
-  'image-camera-data': (w) => `${plural(w.count, 'A picture', '# pictures')} in this document ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF, a PNG's text or an SVG's metadata, which can name a camera and its serial number, a place, an editing app, a person or a folder on their computer. metaset leaves this out of the new copy.`,
+  // An SVG's link to a file on the computer is no camera data: every save
+  // shortens it to the file name. w.linked pictures have one, w.linkOnly
+  // of them nothing else.
+  'image-camera-data': (w) => {
+    const data = w.count - (w.linkOnly ?? 0);
+    const linked = w.linked ?? 0;
+    const camera = data ? `${plural(data, 'A picture', '# pictures')} in this document ${plural(data, 'carries', 'carry')} camera data inside the picture file, such as EXIF, a PNG's text or an SVG's metadata, which can name a camera and its serial number, a place, an editing app, a person or a folder on their computer. metaset leaves this out of the new copy.` : '';
+    if (!linked) return camera;
+    let lead;
+    if (!data) lead = plural(linked, 'A picture in this document links to a file', '# pictures in this document link to files');
+    else if (!w.linkOnly && linked === w.count) lead = plural(linked, 'It also links to a file', 'They also link to files');
+    else if (w.linkOnly === linked) lead = plural(linked, 'Another picture links to a file', '# other pictures link to files');
+    else if (!w.linkOnly) lead = plural(linked, 'One of them links to a file', '# of them link to files');
+    else lead = plural(linked, 'A picture links to a file', '# pictures link to files');
+    const links = `${lead} on the computer ${plural(linked, 'it was', 'they were')} made on, which can show a user name and folder names. metaset shortens ${plural(linked, 'the link', 'the links')} to the file name in the new copy.`;
+    return camera ? `${camera} ${links}` : links;
+  },
 };
 
 // Custom XML parts, in the file (lead "The file has") or in documents
@@ -378,7 +394,7 @@ const HIDDEN_LABEL = {
   'embedded-custom-xml': 'custom XML parts of embedded documents',
   'bad-date': 'unreadable dates',
   'unreadable-part': 'unreadable parts',
-  'local-file-links': 'links to files on this computer',
+  'local-file-links': 'folder paths of linked files',
   'saved-folder': 'folder it was saved in',
   'reserved-by': 'name on the password to modify',
   'refreshed-by': 'name on the pivot table refresh',

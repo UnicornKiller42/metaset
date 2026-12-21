@@ -62,7 +62,7 @@ describe('paths in the descriptions of file specifications', () => {
     const note = doc.hidden.find((n) => n.type === 'local-file-links');
     assert.match(note.text, /^3 file descriptions in this document name files on the computer it was made on, such as /);
     const after = doc.reread(doc.write({ removeAll: true }));
-    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['links to files on this computer']);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['folder paths of linked files']);
   });
 });
 

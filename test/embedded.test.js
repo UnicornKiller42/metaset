@@ -222,6 +222,6 @@ describe('embedded documents', () => {
     assert.match(notes['local-file-links'].text, /“Remove everything” shortens them to the file name\.$/);
     for (const n of doc.hidden) assert.doesNotMatch(n.text, /safe/i);
     const after = await openFile('cv.docx', writeOfficeMetadata(cv(), {}, { removeAll: true }));
-    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['metadata of embedded documents', 'links to files on this computer']);
+    assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['metadata of embedded documents', 'folder paths of linked files']);
   });
 });

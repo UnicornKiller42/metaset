@@ -24,7 +24,8 @@
 //                                                their values become zeros, no
 //                                                offset moves)
 //   svgMetadata(bytes), stripSvg(bytes)          the same for SVG (elements
-//                                                and attributes are cut out)
+//                                                and attributes are cut out,
+//                                                local links shortened)
 //   fileMetadata(bytes), stripFile(bytes)        any of the seven, by its signature
 //
 // Kept on purpose: JFIF (APP0, without a thumbnail of its own or a JFXX one), ICC colour
@@ -34,6 +35,8 @@
 // photo turned by its EXIF Orientation keeps that one tag, in an EXIF block
 // that holds nothing else, so apps that honour it show the picture the same
 // way up.
+
+import { isLocalTarget, shortTarget } from './local-paths.js';
 
 // ---------------------------------------------------------------- JPEG
 
@@ -754,7 +757,12 @@ export function stripTiff(d) {
 // an RDF <metadata> block with the creator, rights and title; Illustrator
 // puts XMP in <metadata> and, with "Preserve Illustrator Editing", its own
 // copy of the drawing in <i:pgf>. None of it is drawn. Those elements and
-// attributes go; comments (they name the app), the drawing and every other
+// attributes go. A linked picture or link (href, xlink:href) to a file on
+// the author's computer keeps its file name alone, as in Office: Inkscape
+// writes the full path there when it can't write a relative one, the same
+// path as in sodipodi:absref. They are reported as 'local links', apart
+// from the 'file paths' that go, as the notes say what happens to each;
+// comments (they name the app), the drawing and every other
 // byte stay. The bytes are cut, not decoded and encoded again, so any
 // encoding the file declares stays as it was. Prefixes are resolved by
 // their namespace, so a file saved again by another app (with ns1:docname,
@@ -764,7 +772,8 @@ export function stripTiff(d) {
 const SODIPODI = 'http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd';
 const INKSCAPE = 'http://www.inkscape.org/namespaces/inkscape';
 const ILLUSTRATOR = 'http://ns.adobe.com/AdobeIllustrator/10.0/';
-const SVG_PREFIXES = Object.assign(Object.create(null), { sodipodi: SODIPODI, inkscape: INKSCAPE, i: ILLUSTRATOR });
+const XLINK = 'http://www.w3.org/1999/xlink';
+const SVG_PREFIXES = Object.assign(Object.create(null), { sodipodi: SODIPODI, inkscape: INKSCAPE, i: ILLUSTRATOR, xlink: XLINK });
 const SVG_PATH_ATTRS = new Set([`${SODIPODI} docname`, `${SODIPODI} docbase`, `${SODIPODI} absref`, `${INKSCAPE} export-filename`]);
 const SVG_ATTR = /\s+([^\s=/>"']+)\s*=\s*(?:"[^"]*"|'[^']*')/g;
 // A general entity in a DOCTYPE's internal subset: its name and value.
@@ -838,6 +847,13 @@ function walkSvg(d) {
     }
     for (const a of attrs) {
       if (SVG_PATH_ATTRS.has(`${uri(a[1])} ${local(a[1])}`)) cuts.push([from + a.index, from + a.index + a[0].length, 'file paths']);
+      else if (local(a[1]) === 'href' && (!a[1].includes(':') || uri(a[1]) === XLINK)) {
+        // A link to a file on the author's computer: its file name alone.
+        const start = from + a.index + a[0].search(/["']/) + 1;
+        const stop = from + a.index + a[0].length - 1;
+        const value = s.slice(start, stop);
+        if (isLocalTarget(value.trim())) cuts.push([start, stop, 'local links', shortTarget(value.trim(), false)]);
+      }
     }
     if (!empty) scope.push(declared);
     else for (const p of declared) bound.get(p).pop();
@@ -856,8 +872,9 @@ export function stripSvg(d) {
   if (!w || !w.cuts.length) return null;
   const pieces = [];
   let p = 0;
-  for (const [a, b] of w.cuts) {
+  for (const [a, b, , put] of w.cuts) {
     pieces.push(d.subarray(p, a));
+    if (put) pieces.push(Uint8Array.from(put, (c) => c.charCodeAt(0)));
     p = b;
   }
   pieces.push(d.subarray(p));

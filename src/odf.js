@@ -14,6 +14,7 @@ import { parseIsoDate } from './text.js';
 import {
   OfficeError, parseXml, serializeXml, decodeXmlBytes, unescapeXml, escText, cleanText, mediaWarnings, cleanPictures,
 } from './office.js';
+import { isLocalTarget, showTarget, shortTarget } from './local-paths.js';
 
 export { OfficeError };
 
@@ -330,20 +331,28 @@ function renameBlocks(text, block, name) {
   return text.replace(block, (whole) => whole.replace(CREATOR, (_, prefix) => `<${prefix}creator>${escText(name)}</${prefix}creator>`).replace(INITIALS, ''));
 }
 
-// The printer's name and the driver's setup data LibreOffice keeps.
+// The printer's name and the driver's setup data LibreOffice keeps, and
+// the fax printer Writer keeps (PrintFaxName, empty in most files: an empty
+// one names nothing, so it stays and is not reported).
 const PRINTER_ITEMS = new Set(['PrinterName', 'PrinterSetup']);
+const FAX_ITEM = 'PrintFaxName';
 const CONFIG_ITEM = elementRe('config-item');
 const configName = (attrs) => /(?:^|\s)(?:[\w.-]+:)?name\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+// Does this config-item go: its name (attributes) and its value.
+const isPrinterItem = (attrs, value) => {
+  const n = configName(attrs);
+  const name = n && (n[1] ?? n[2]);
+  return PRINTER_ITEMS.has(name) || (name === FAX_ITEM && !!value?.trim());
+};
 
 function printerItems(text) {
   const printers = [];
   let found = false;
   for (const m of text.matchAll(CONFIG_ITEM)) {
-    const n = configName(m[2]);
-    const name = n && (n[1] ?? n[2]);
-    if (!PRINTER_ITEMS.has(name)) continue;
+    if (!isPrinterItem(m[2], m[3])) continue;
     found = true;
-    if (name === 'PrinterName' && m[3]?.trim()) printers.push(unescapeXml(m[3].trim()));
+    const n = configName(m[2]);
+    if (['PrinterName', FAX_ITEM].includes(n[1] ?? n[2]) && m[3]?.trim()) printers.push(unescapeXml(m[3].trim()));
   }
   return { found, printers: uniq(printers) };
 }
@@ -362,10 +371,32 @@ function mergeSources(text) {
 // address, e-mail...): what they show is part of the text.
 const AUTHOR_FIELD = /<((?:[\w.-]+:)?)(author-name|author-initials|sender-[\w-]+)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*?(?:\/>|>([^<]*)<\/\1\2\s*>)/g;
 
-const withoutPrinter = (text) => text.replace(CONFIG_ITEM, (whole, _p, attrs) => {
-  const n = configName(attrs);
-  return PRINTER_ITEMS.has(n && (n[1] ?? n[2])) ? '' : whole;
-});
+// Links to files on the author's computer or network in content.xml and
+// styles.xml (and those of embedded objects): hyperlinks, linked pictures,
+// objects and plug-ins, linked sections, and the sources of linked sheets
+// and cell ranges. Their xlink:href is reported and "Remove everything"
+// shortens it to the file name, as for Office links. Links inside the
+// package (Pictures/..., ./Object 1) and web links stay.
+const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+const HREF_ATTR = /(\s)((?:[\w.-]+:)?href)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
+const linkParts = (name) => NAME_PARTS.test(name) || OBJECT_NAME_PARTS.test(name);
+function localHrefs(text) {
+  const out = [];
+  for (const m of text.matchAll(LINK_TAG)) {
+    for (const a of m[0].matchAll(HREF_ATTR)) {
+      const v = unescapeXml(a[4] ?? a[5]);
+      if (v && isLocalTarget(v)) out.push({ target: v, picture: m[1] === 'image' });
+    }
+  }
+  return out;
+}
+const shortenHrefs = (text) => text.replace(LINK_TAG, (tag, local) => tag.replace(HREF_ATTR, (whole, sp, qname, eq, dq, sq) => {
+  const v = unescapeXml(dq ?? sq);
+  return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, local !== 'image'))}"` : whole;
+}));
+
+const withoutPrinter = (text) => text.replace(CONFIG_ITEM, (whole, _p, attrs, value) => (isPrinterItem(attrs, value) ? '' : whole));
 
 // ---------------------------------------------------------------- read
 
@@ -465,6 +496,34 @@ export function readOdfMetadata(bytes) {
     }
   }
 
+  // Links to local files.
+  {
+    const links = [];
+    for (const e of pkg.zip.entries) {
+      if (!linkParts(e.name) || !readable(e)) continue;
+      for (const l of localHrefs(readText(e) ?? '')) links.push({ part: e.name, ...l, shown: showTarget(l.target) });
+    }
+    if (links.length) {
+      const targets = uniq(links.map((l) => l.shown)).sort();
+      const n = links.length;
+      const pictures = links.filter((l) => l.picture).length;
+      const what = [
+        n > pictures && `${n - pictures === 1 ? '1 link points' : `${n - pictures} links point`} to files`,
+        pictures && `${pictures === 1 ? '1 picture keeps the path of the file it was' : `${pictures} pictures keep the paths of the files they were`} inserted from`,
+      ].filter(Boolean).join(' and ');
+      warnings.push({
+        type: 'local-file-links',
+        message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
+        parts: uniq(links.map((l) => l.part)),
+        names: [],
+        count: n,
+        pictures,
+        targets,
+        links,
+      });
+    }
+  }
+
   const macros = pkg.zip.entries.filter((e) => MACRO_PARTS.test(e.name) && !e.name.endsWith('/')).map((e) => e.name);
   if (macros.length) warnings.push({ type: 'odf-macros', message: 'The file has macros (Basic or scripts); metaset keeps them.', parts: macros, names: [], count: macros.length });
 
@@ -502,12 +561,15 @@ export function readOdfMetadata(bytes) {
  *     trackedChangeAuthors,  // a name to put on every tracked change
  *     removeThumbnail,       // leave out Thumbnails/ and its manifest entries
  *     keepImageMeta,         // keep camera data in pictures
+ *     shortenLocalLinks,     // links to local files keep only the file name
+ *                            // (default: removeAll)
  *   }
  * Every save leaves out the printer in settings.xml and the digital
  * signature, which the new copy would break anyway.
  */
 export function writeOdfMetadata(bytes, changes = {}, options = {}) {
   const removeAll = !!options.removeAll;
+  const shorten = options.shortenLocalLinks ?? removeAll;
   const name = (key) => {
     const v = options[key];
     if (v == null || v === false) return removeAll ? 'Author' : null;
@@ -585,6 +647,17 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
         const next = renameBlocks(renameBlocks(text, ANNOTATION, NO_NAME), CHANGE_INFO, NO_NAME);
         if (next !== text) replaced.set(e.name, utf8.encode(next));
       }
+    }
+  }
+
+  // Links to local files: only their xlink:href changes.
+  if (shorten) {
+    for (const e of pkg.zip.entries) {
+      if (!linkParts(e.name) || !readable(e)) continue;
+      const text = replaced.has(e.name) ? new TextDecoder().decode(replaced.get(e.name)) : readText(e);
+      if (text == null) continue;
+      const next = shortenHrefs(text);
+      if (next !== text) replaced.set(e.name, utf8.encode(next));
     }
   }
 

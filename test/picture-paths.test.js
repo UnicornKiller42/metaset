@@ -141,7 +141,7 @@ describe('paths pictures keep from the file they were inserted from', () => {
     assert.match(one.hidden.find((n) => n.type === 'local-file-links').text, /^A picture keeps the path of the file it was inserted from on the computer it was made on, such as Macintosh HD:Users:qmarlowe/);
     const after = await openFile('trip.docx', writeOfficeMetadata(docx(wordBody()), {}, { removeAll: true }));
     assert.ok(!after.hidden.some((n) => n.type === 'local-file-links'));
-    assert.ok(hiddenGone(doc.hidden, after.hidden).some((g) => /files on this computer/.test(g)), JSON.stringify(hiddenGone(doc.hidden, after.hidden)));
+    assert.ok(hiddenGone(doc.hidden, after.hidden).some((g) => /folder paths of linked files/.test(g)), JSON.stringify(hiddenGone(doc.hidden, after.hidden)));
   });
 
   test('a link and a picture together', () => {
