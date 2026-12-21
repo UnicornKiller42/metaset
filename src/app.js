@@ -5,7 +5,7 @@
 import * as model from './ui-model.js';
 import { presetsFor, presetLabel, resolvePreset, choicesFor, defaultChoices, presetById } from './presets.js';
 import { checkGone } from './verify.js';
-import { openFile, openErrorText, saveName, hiddenGone, olderNote, fixHint, whereStill, OfficeComingSoon } from './ui-formats.js';
+import { openFile, openErrorText, saveErrorText, rereadErrorText, searchErrorText, saveName, hiddenGone, olderNote, fixHint, whereStill, OfficeComingSoon } from './ui-formats.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -530,7 +530,7 @@ function save(e) {
   try {
     out = state.doc.write(changes);
   } catch (err) {
-    showResultError(`metaset couldn't write the new copy. (${err.message})`);
+    showResultError(saveErrorText(err));
     return;
   }
   // A typed name gets the ending of the kind of file too: without it, or
@@ -582,8 +582,8 @@ function showResult(changes, out) {
   let after;
   try {
     after = state.doc.reread(out);
-  } catch (err) {
-    showResultError(`The new copy was saved, but metaset couldn't read it back. (${err.message})`, { saved: true });
+  } catch {
+    showResultError(rereadErrorText(), { saved: true });
     return;
   }
   const fields = markOptional(model.fieldList(state.kind, after.values));
@@ -658,7 +658,7 @@ function verify(out, after) {
     checked = checkGone(out, terms, {}, report);
   } catch (err) {
     v.className = 'verify';
-    v.replaceChildren(h('p', { class: 'verdict-line', text: `metaset couldn't search the saved file for the old values. (${err.message})` }));
+    v.replaceChildren(h('p', { class: 'verdict-line', text: searchErrorText(err) }));
     return;
   }
   const results = new Map(checked.map((r) => [r.value, r]));

@@ -76,6 +76,6 @@ describe('the result section after a failed save', () => {
   });
 
   test('a copy that was not read back is passed on as saved', () => {
-    assert.match(fn('function showResult('), /couldn't read it back[^\n]*\{ saved: true \}\)/);
+    assert.match(fn('function showResult('), /showResultError\(rereadErrorText\(\), \{ saved: true \}\)/);
   });
 });

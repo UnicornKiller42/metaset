@@ -82,6 +82,24 @@ describe('PDF warnings: names hidden elsewhere', () => {
     assert.equal(w['image-xmp'].dropped, true);
   });
 
+  test('the message on attached files agrees with its count', () => {
+    const two = byType(readMetadata(hiddenPdf()).warnings)['embedded-files'];
+    assert.equal(two.message, '2 attached files carry their own names, dates and metadata (dated 2023-01-02T03:04:05Z to 2023-02-03T04:05:06Z); metaset keeps them unless asked to remove them.');
+    const pdf = makePdf([{
+      objects: [
+        [1, '<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 20 0 R >> >>'],
+        ...pages(['One attachment']),
+        [20, '<< /Names [(plan.txt) 21 0 R] >>'],
+        [21, '<< /Type /Filespec /F (plan.txt) /EF << /F 22 0 R >> >>'],
+        [22, stream('/Type /EmbeddedFile', 'plan')],
+      ],
+      trailer: '/Root 1 0 R',
+    }]);
+    const one = byType(readMetadata(pdf).warnings)['embedded-files'];
+    assert.equal(one.count, 1);
+    assert.equal(one.message, '1 attached file carries its own name, dates and metadata; metaset keeps it unless asked to remove it.');
+  });
+
   test('after writeMetadata: comments, attachments, fields and scripts remain; page app data and image XMP are gone', () => {
     const out = writeMetadata(hiddenPdf(), { info: { Author: 'Grace Newauthor' } });
     const { warnings } = readMetadata(out);
@@ -147,13 +165,28 @@ describe('PDF warnings in the UI', () => {
     const text = doc.notes.join('\n');
     assert.match(text, /3 comments or markups dated between 2024-05-03 and 2024-05-05, and they name who wrote them: Jane Doe, J\. Doe \(draft\)\./);
     assert.match(text, /2 attached files: budget\.xlsx, notes\.txt\./);
-    assert.match(text, /A form field in this PDF is filled in\./);
+    assert.match(text, /A form field in this PDF is filled in\. metaset doesn't change what is typed into it, so check the value before you send the file\./);
     assert.match(text, /a script \(JavaScript\)/);
     assert.match(text, /A page in this PDF keeps private data .* metaset leaves this out of the new copy\./);
     assert.match(text, /An image in this PDF carries its own XMP metadata/);
     assert.doesNotMatch(text, /Grace|safe/i);
     const fixes = doc.hidden.filter((n) => n.fix).map((n) => n.fix.id);
     assert.deepEqual(fixes, ['annotation-authors', 'embedded-files', 'javascript'], 'a checkbox next to each of these, none for fields');
+  });
+
+  test('the note on filled-in form fields says it for one field and them for more', () => {
+    const [one] = hiddenNotes([{ type: 'form-fields', count: 1, names: [] }], 'pdf');
+    assert.equal(one.text, "A form field in this PDF is filled in. metaset doesn't change what is typed into it, so check the value before you send the file.");
+    const [three] = hiddenNotes([{ type: 'form-fields', count: 3, names: [] }], 'pdf');
+    assert.equal(three.text, "3 form fields in this PDF are filled in. metaset doesn't change what is typed into them, so check the values before you send the file.");
+  });
+
+  test('the note on attached files says its own metadata for one file and for more', () => {
+    const [one] = hiddenNotes([{ type: 'embedded-files', count: 1, names: ['budget.xlsx'], files: [{ name: 'budget.xlsx', created: null, modified: null }] }], 'pdf');
+    assert.equal(one.text, 'This PDF has an attached file: budget.xlsx. It keeps its own name and can carry its own metadata.');
+    const [two] = hiddenNotes([{ type: 'embedded-files', count: 2, names: ['budget.xlsx', 'notes.txt'], files: [{ name: 'budget.xlsx', created: null, modified: null }, { name: 'notes.txt', created: null, modified: null }] }], 'pdf');
+    assert.equal(two.text, 'This PDF has 2 attached files: budget.xlsx, notes.txt. Each keeps its own name and can carry its own metadata.');
+    assert.doesNotMatch(two.text, /their/);
   });
 
   test('read back after saving: which remain, and which the copy left out', async () => {

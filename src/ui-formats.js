@@ -36,13 +36,20 @@ const isOdf = (b) => isZip(b) && b.length >= 38 + 35
 
 // Flat OpenDocument: the whole document as one XML file (.fodt, .fods,
 // .fodp, .fodg), which LibreOffice saves for version control. metaset
-// doesn't write those, so they are refused with a way out.
+// doesn't write those, so they are refused with a way out. A drawing
+// (.fodg) gets its own line: metaset isn't made for drawings (.odg) either,
+// so saving it as the zipped kind wouldn't help.
 const FLAT_ODF_EXT = /\.fod[tspg]$/i;
-const isFlatOdf = (b) => /<office:document[\s>]/.test(new TextDecoder().decode(b.subarray(0, 4096)));
+const head = (b) => new TextDecoder().decode(b.subarray(0, 4096));
+const isFlatOdf = (b) => /<office:document[\s>]/.test(head(b));
+const isFlatDrawing = (name, b) => /\.fodg$/i.test(name)
+  || /office:mimetype\s*=\s*["']application\/vnd\.oasis\.opendocument\.graphics/.test(head(b));
 
 export function detectKind(name, bytes) {
   if (isPdf(bytes)) return 'pdf';
-  if (!isZip(bytes) && (FLAT_ODF_EXT.test(name) || isFlatOdf(bytes))) throw new UnsupportedError('flat-odf');
+  if (!isZip(bytes) && (FLAT_ODF_EXT.test(name) || isFlatOdf(bytes))) {
+    throw new UnsupportedError(isFlatDrawing(name, bytes) ? 'flat-odg' : 'flat-odf');
+  }
   if (isOdf(bytes)) return 'odf';
   if (isZip(bytes) && OFFICE_EXT.test(name)) return 'office';
   if (ODF_EXT.test(name)) return 'odf';
@@ -331,9 +338,9 @@ const PDF_TEXT = {
     const names = namesOf(w);
     const dated = datedText((w.files ?? []).flatMap((f) => [f.created, f.modified]));
     return `This PDF has ${plural(w.count, 'an attached file', '# attached files')}${names ? `: ${names}` : ''}.`
-      + ` ${plural(w.count, 'It keeps its', 'Each keeps its')} own name${dated ? ' and dates' : ''} and can carry ${plural(w.count, 'its', 'their')} own metadata${dated ? ` (${dated.trim()})` : ''}.`;
+      + ` ${plural(w.count, 'It keeps its', 'Each keeps its')} own name${dated ? ' and dates' : ''} and can carry its own metadata${dated ? ` (${dated.trim()})` : ''}.`;
   },
-  'form-fields': (w) => `${plural(w.count, 'A form field in this PDF is', '# form fields in this PDF are')} filled in. metaset doesn't change what is typed into them, so check the values before you send the file.`,
+  'form-fields': (w) => `${plural(w.count, 'A form field in this PDF is', '# form fields in this PDF are')} filled in. metaset doesn't change what is typed into ${plural(w.count, 'it', 'them')}, so check ${plural(w.count, 'the value', 'the values')} before you send the file.`,
   javascript: (w) => {
     const other = w.other ?? 0;
     const link = w.bookmarks ? 'a link or bookmark' : 'a link';
@@ -514,7 +521,7 @@ export function hiddenNotes(warnings, kind = 'office') {
       grouped.add(w.type);
       out.push({ type: w.type, text: OFFICE_TEXT[w.type]({ ...w, all: warnings.filter((x) => x.type === w.type) }) });
     } else if (kind !== 'pdf' && OFFICE_TEXT[w.type]) {
-      withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w), ...(w.dropped ? { dropped: true } : {}), ...(w.type === 'embedded-documents' && !w.count ? { keptOnly: true } : {}) });
+      withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w), ...(w.dropped ? { dropped: true } : {}), ...(w.type === 'embedded-documents' && !w.count ? { keptOnly: true } : {}), ...goneLabels(w) });
     } else if (kind === 'pdf' && PDF_TEXT[w.type]) {
       withFix(w, { type: w.type, text: PDF_TEXT[w.type](w), dropped: !!w.dropped });
     } else if (w.message && !unknown.has(w.type)) {
@@ -550,7 +557,15 @@ export function hiddenGone(before, after) {
   // A note that only says what stays (names in an embedded document's
   // comments) does not count as the thing the copy left out still being there.
   const still = new Set((after ?? []).filter((n) => !n.keptOnly).map((n) => n.type));
-  return [...new Set((before ?? []).filter((n) => !still.has(n.type)).map((n) => HIDDEN_LABEL[n.type] ?? n.type))];
+  return [...new Set((before ?? []).filter((n) => !still.has(n.type)).flatMap((n) => n.gone ?? [HIDDEN_LABEL[n.type] ?? n.type]))];
+}
+
+// A picture's link to a local file (SVG) is no camera data: the copy has
+// the link, shortened, so what it no longer has is the link's folder path.
+function goneLabels(w) {
+  if (w.type !== 'image-camera-data' || !w.linked) return {};
+  const data = w.count - (w.linkOnly ?? 0);
+  return { gone: [data && HIDDEN_LABEL[w.type], HIDDEN_LABEL['local-file-links']].filter(Boolean) };
 }
 
 function officeView(m) {
@@ -659,13 +674,55 @@ export function openErrorText(err, size) {
   if (err instanceof UnsupportedError && err.message === 'flat-odf') {
     return 'This is a flat OpenDocument file (.fodt, .fods or .fodp), the whole document saved as one XML file. metaset works with the usual zipped kind. Open it in LibreOffice and save it as .odt, .ods or .odp first.';
   }
+  if (err instanceof UnsupportedError && err.message === 'flat-odg') {
+    return "This is a flat OpenDocument drawing (.fodg), the whole drawing saved as one XML file. metaset works with OpenDocument text documents, spreadsheets and presentations, not drawings (.odg). If a PDF of it will do, open it in LibreOffice Draw, export it as PDF and open that PDF here.";
+  }
   if (err instanceof UnsupportedError) return "metaset works with PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) and OpenDocument (.odt, .ods, .odp) files. This file isn't one of those.";
   // A part or stream that unpacks to more than metaset holds in memory: the
   // file is too large for it, not damaged, and the error's own line says
   // which part and how far. Matched by name, so zip.js isn't loaded for it.
   if (err?.name === 'ZipLimitError' || err?.name === 'PDFLimitError') return `This file is too large for metaset to open in the browser. ${err.message}`;
-  if (/OLE|password/i.test(err?.message ?? '')) return "This Office file is password-protected or very old, so metaset can't open it. Remove the password in the app, save it again, and open that copy.";
+  // office.js and odf.js say so when the file is an OLE compound file, as
+  // a password-protected Office file is. Matched at the start of the line:
+  // other errors name a part, such as word/embeddings/oleObject1.bin.
+  if (/^this is an OLE compound file:/.test(err?.message ?? '')) return "This Office file is password-protected or very old, so metaset can't open it. Remove the password in the app, save it again, and open that copy.";
   return "metaset couldn't read this file. It may be damaged, or not the kind of file its name says.";
+}
+
+// The one line the reader sees when the new copy can't be written. An
+// OpenDocument file takes only a whole number as its revision number and
+// only a duration (or minutes) as its editing time, so a box with something
+// else in it is named, with what it takes. A file too large to handle keeps
+// the error's own line, which says so; other errors are the writer's own
+// words, which tell the reader nothing they can act on.
+export function saveErrorText(err) {
+  const msg = err?.message ?? '';
+  if (/^revision: not a whole number/.test(msg)) {
+    return "metaset couldn't write the new copy: Revision number takes only a whole number, such as 3. Change it or empty the box, and save again.";
+  }
+  if (/^editingDuration: not a duration/.test(msg)) {
+    return "metaset couldn't write the new copy: Time spent editing takes a duration as the file stores it, such as PT1H30M, or a number of minutes, such as 90. Change it or empty the box, and save again.";
+  }
+  if (['ZipLimitError', 'PDFLimitError', 'WorkLimitError'].includes(err?.name)) return `metaset couldn't write the new copy. ${msg}`;
+  return "metaset couldn't write the new copy, so nothing was downloaded. Part of this file may be damaged in a way metaset can't work around. Open it in the app it was made with, save it again, and open that copy here.";
+}
+
+// The line shown when the new copy was saved and handed to the browser but
+// metaset's own reader fails on it. The copy is in the downloads; what is
+// in it, and whether it opens, is unknown, so the line says to check it in
+// its app. The reader's own words tell the reader nothing they can act on.
+export function rereadErrorText() {
+  return "The new copy was saved to your downloads, but metaset couldn't open it again, so it can't show what the copy holds or check that the old values are gone. Open the copy in the app it was made with: if it opens, look over its details there before you share it; if it doesn't, delete it and keep the original.";
+}
+
+// The line shown when the saved copy read back, its details are on the page,
+// but the search of the whole file for the old values failed. The copy is
+// fine to open; only the search is missing. A file too large to search keeps
+// the error's own line, which says so; other errors are the search's own
+// words, which tell the reader nothing.
+export function searchErrorText(err) {
+  const why = err?.name === 'VerifyLimitError' ? ` ${err.message}` : '';
+  return `The copy was saved with the details shown above, but metaset couldn't search the rest of it for the old values.${why} An old value may still be in it somewhere else. Before you share it, open it in its app and search it for the values you removed.`;
 }
 
 // The name the clean copy is offered under: the file's own name, with its

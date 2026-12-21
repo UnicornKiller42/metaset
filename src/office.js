@@ -1128,9 +1128,17 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
   });
   if (!parts.length) return keptNotes;
   const list = [...kinds].sort();
+  // A link to a local file (SVG) is no camera data, and it is shortened to
+  // the file name, not left out: it gets its own sentence.
+  const data = parts.length - linkOnly;
+  const dataKinds = list.filter((k) => k !== 'local links');
+  const message = [
+    data && `${data === 1 ? '1 picture carries' : `${data} pictures carry`} camera or editing data inside the picture file (${dataKinds.join(', ')}); metaset leaves it out of the new copy.`,
+    linked && `${linked === 1 ? '1 picture links to a file' : `${linked} pictures link to files`} on the computer ${linked === 1 ? 'it was' : 'they were'} made on; metaset shortens ${linked === 1 ? 'the link' : 'the links'} to the file name in the new copy.`,
+  ].filter(Boolean).join(' ');
   return [{
     type: 'image-camera-data',
-    message: `${parts.length === 1 ? '1 picture carries' : `${parts.length} pictures carry`} camera or editing data inside the picture file (${list.join(', ')}); metaset leaves it out of the new copy.`,
+    message,
     parts: uniq(parts),
     names: [],
     count: parts.length,

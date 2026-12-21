@@ -575,9 +575,10 @@ export function pdfWarnings(doc) {
   }
   const files = [...embedded, ...attached];
   if (files.length) {
+    const one = files.length === 1;
     warnings.push({
       type: 'embedded-files',
-      message: `Attached files carry their own names, dates and metadata${listDates(files.flatMap((f) => [f.created, f.modified]))}; metaset keeps them unless asked to remove them.`,
+      message: `${one ? '1 attached file carries its own name, dates and metadata' : `${files.length} attached files carry their own names, dates and metadata`}${listDates(files.flatMap((f) => [f.created, f.modified]))}; metaset keeps ${one ? 'it' : 'them'} unless asked to remove ${one ? 'it' : 'them'}.`,
       names: uniq(files.map((f) => f.name)),
       count: files.length,
       files,
