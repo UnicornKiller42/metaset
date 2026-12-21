@@ -82,6 +82,19 @@ async function openBlob(file, run = ++opening) {
   return true;
 }
 
+// metaset opens one file at a time. When several are dropped together, it
+// opens the first and says so, instead of leaving the others out silently.
+async function openDropped(files) {
+  const f = files[0];
+  if (!f) return false;
+  const opened = await openBlob(f);
+  const rest = files.length - 1;
+  if (opened && rest > 0) {
+    showMessage(`metaset opens one file at a time, so it opened “${f.name}” and not the other ${rest === 1 ? 'one' : rest}. Drop or choose each of them on its own when you are done with this one.`, true);
+  }
+  return opened;
+}
+
 // ---------------------------------------------------------------- reading view
 
 const fmtDate = new Intl.DateTimeFormat(undefined, {
@@ -535,16 +548,20 @@ function isMac() {
   return /Macintosh/.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1);
 }
 
-function showResultError(text) {
+// The section takes the focus, so its name is what a screen reader says
+// first: the error line, not the hidden heading over a good copy. saved: the
+// copy was written and handed to the browser, so it can be downloaded again.
+function showResultError(text, { saved = false } = {}) {
   const box = $('result');
   box.hidden = false;
+  box.setAttribute('aria-labelledby', 'result-error');
   $('result-sub').textContent = '';
   $('after-card').replaceChildren();
   $('after-hidden').replaceChildren();
   $('verify').className = 'verify found';
-  $('verify').replaceChildren(h('p', { class: 'verdict-line', text }));
+  $('verify').replaceChildren(h('p', { class: 'verdict-line', id: 'result-error', text }));
   $('result-title').hidden = true;
-  $('download-again').hidden = true;
+  $('download-again').hidden = !saved;
   $('mac-note').hidden = true;
   showSection(box);
 }
@@ -559,13 +576,14 @@ function showSection(box) {
 function showResult(changes, out) {
   const box = $('result');
   box.hidden = false;
+  box.setAttribute('aria-labelledby', 'result-title');
   $('download-again').hidden = false;
   $('result-title').hidden = false;
   let after;
   try {
     after = state.doc.reread(out);
   } catch (err) {
-    showResultError(`The new copy was saved, but metaset couldn't read it back. (${err.message})`);
+    showResultError(`The new copy was saved, but metaset couldn't read it back. (${err.message})`, { saved: true });
     return;
   }
   const fields = markOptional(model.fieldList(state.kind, after.values));
@@ -668,7 +686,7 @@ function verify(out, after) {
   const list = h('ul', { class: 'gone', 'aria-label': found.length ? 'Old values, and whether they are still in the saved file' : 'Old values that are gone' },
     ordered.map((i) => (isFound(i)
       ? h('li', { class: 'found' }, h('span', { class: 'still', text: shownOld(i) }), h('span', { class: 'what', text: `${oldLabel(i)}, ${where(i)}` }))
-      : h('li', {}, h('s', { text: shownOld(i) }), h('span', { class: 'what', text: oldLabel(i) })))));
+      : h('li', {}, h('s', { text: shownOld(i) }), h('span', { class: 'what' }, oldLabel(i), h('span', { class: 'visually-hidden', text: ', not found' }))))));
   const n = items.length === 1 ? 'one old value' : `${items.length} old values`;
   if (!found.length) {
     v.className = 'verify';
@@ -784,7 +802,9 @@ async function openFromAddress() {
 // sw.js answers from the network first, so a new deploy normally shows on
 // the next visit. When a new version takes over while this page is open
 // (for example the network was slow at load), reload once if no file is
-// open; with a file open, only offer a reload.
+// open; with a file open, only offer a reload. The note's live region is on
+// the page from the start and the note is written into it, because a screen
+// reader reads out a region whose text changes, not a hidden one shown.
 function watchForUpdates() {
   const sw = navigator.serviceWorker;
   const hadController = !!sw.controller;
@@ -796,9 +816,12 @@ function watchForUpdates() {
       location.reload();
       return;
     }
-    $('update-note').hidden = false;
+    const note = $('update-note');
+    if (note.children.length) return;
+    note.replaceChildren('A new version of metaset is ready. ',
+      h('button', { type: 'button', class: 'link', text: 'Reload', onclick: () => location.reload() }),
+      ' when you are done with this file.');
   });
-  $('update-reload').addEventListener('click', () => location.reload());
 }
 
 // ---------------------------------------------------------------- wiring
@@ -839,8 +862,7 @@ function init() {
     e.preventDefault();
     depth = 0;
     document.body.classList.remove('dragging');
-    const f = e.dataTransfer.files?.[0];
-    if (f) openBlob(f);
+    openDropped(e.dataTransfer.files ?? []);
   });
 
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {

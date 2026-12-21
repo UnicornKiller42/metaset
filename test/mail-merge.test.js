@@ -98,8 +98,9 @@ describe('mail merge data source', () => {
     const input = excelLetter();
     const out = writeOfficeMetadata(input, { core: { title: 'Letter' } }, {});
     assert.equal(text(out, 'word/settings.xml'), text(input, 'word/settings.xml'));
-    const plain = docx('<w:attachedTemplate r:id="rId1"/><w:docVars><w:docVar w:name="x" w:val="Data Source=C:\\Users\\x\\a.xlsx"/></w:docVars>', null);
-    assert.equal(byType(readOfficeMetadata(plain).warnings)['local-file-links'], undefined, 'only the mail merge values count');
+    // (Paths in document variables count too since patch 68: see doc-variables.test.js.)
+    const plain = docx('<w:attachedTemplate r:id="rId1"/><w:attachedSchema w:val="Data Source=C:\\Users\\x\\a.xlsx"/>', null);
+    assert.equal(byType(readOfficeMetadata(plain).warnings)['local-file-links'], undefined, 'only the mail merge values and document variables count');
   });
 
   test('the note in the app, and what the save removed', async () => {

@@ -617,7 +617,9 @@ async function openOdf(name, bytes) {
 export function openErrorText(err, size) {
   if (size === 0) return "This file is empty (0 bytes), so there's nothing in it to clean. It may not have finished downloading or saving. Open a full copy of it.";
   if (err instanceof CutOffError) return "This PDF is cut off before its end, as after a download that didn't finish, so parts of it are missing. metaset won't make a copy of it. Download or export the PDF again and open the new file.";
-  if (err instanceof OfficeComingSoon) return 'Office files are coming soon. For now metaset works with PDF files.';
+  // The module that reads Office or OpenDocument files didn't load, as when
+  // the network failed before it was ever cached.
+  if (err instanceof OfficeComingSoon) return "metaset couldn't load the part of itself that reads Word, Excel, PowerPoint and OpenDocument files, so it can't open this one now. Reload the page while you are online and open the file again.";
   if (err instanceof UnsupportedError && err.message === 'old-office') {
     return 'This is an older Office file (.doc, .xls or .ppt). metaset works with the newer kind. Open it in Word, Excel or PowerPoint and save it as .docx, .xlsx or .pptx first.';
   }
@@ -625,6 +627,10 @@ export function openErrorText(err, size) {
     return 'This is a flat OpenDocument file (.fodt, .fods or .fodp), the whole document saved as one XML file. metaset works with the usual zipped kind. Open it in LibreOffice and save it as .odt, .ods or .odp first.';
   }
   if (err instanceof UnsupportedError) return "metaset works with PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) and OpenDocument (.odt, .ods, .odp) files. This file isn't one of those.";
+  // A part or stream that unpacks to more than metaset holds in memory: the
+  // file is too large for it, not damaged, and the error's own line says
+  // which part and how far. Matched by name, so zip.js isn't loaded for it.
+  if (err?.name === 'ZipLimitError' || err?.name === 'PDFLimitError') return `This file is too large for metaset to open in the browser. ${err.message}`;
   if (/OLE|password/i.test(err?.message ?? '')) return "This Office file is password-protected or very old, so metaset can't open it. Remove the password in the app, save it again, and open that copy.";
   return "metaset couldn't read this file. It may be damaged, or not the kind of file its name says.";
 }

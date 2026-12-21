@@ -5,7 +5,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readMetadata } from '../src/pdf.js';
-import { openFile, openErrorText, saveName, CutOffError } from '../src/ui-formats.js';
+import { openFile, openErrorText, saveName, CutOffError, OfficeComingSoon } from '../src/ui-formats.js';
 import { writeZip } from '../src/zip.js';
 import { makePdf, pages } from './helpers.js';
 
@@ -129,5 +129,14 @@ describe('a macro-enabled PowerPoint show (.ppsm)', () => {
     assert.equal(doc.kind, 'pptx');
     assert.equal(saveName('show.ppsm', doc.kind), 'show.ppsm');
     assert.equal(saveName('show.ppsm', 'pdf'), 'show.pdf');
+  });
+});
+
+describe('the part that reads Office and OpenDocument files does not load', () => {
+  test('the line says so instead of calling those files unsupported', () => {
+    const line = openErrorText(new OfficeComingSoon(), 1000);
+    assert.doesNotMatch(line, /coming soon|works with PDF files/i);
+    assert.match(line, /couldn't load/);
+    assert.match(line, /Reload the page/);
   });
 });

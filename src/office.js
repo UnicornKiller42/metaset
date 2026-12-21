@@ -711,6 +711,12 @@ const relAttrs = (tag) => {
 const MERGE_PARTS = /^word\/settings\.xml$/i;
 const mergeTagRe = () => tagRe('connectString|query|udl'); // tagRe is defined further down
 const MERGE_PATH = /(?<![\w.])(?:file:\/*)?(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var)\/)[^;`"'<>|\r\n]*/g;
+// Document variables (<w:docVars><w:docVar w:name w:val>, also in
+// settings.xml) are shown by no dialog, only to macros and DOCVARIABLE
+// fields; templates and document management systems keep paths there (the
+// folder a document was filed in, the template it came from). A path there
+// is found and shortened as in a mail merge's connection string.
+const docVarRe = () => tagRe('docVar'); // tagRe is defined further down
 const mergePaths = (v) => (v.match(MERGE_PATH) ?? []).map((p) => p.trimEnd()).filter(Boolean);
 const shortenMergePaths = (v) => v.replace(MERGE_PATH, (p) => {
   const t = p.trimEnd();
@@ -857,6 +863,35 @@ function shortenFieldCodes(t) {
   }));
 }
 
+// An Excel HYPERLINK formula keeps its address in the formula text, not as
+// a relationship: <f>HYPERLINK("C:\Users\jdoe\Documents\Report.docx",
+// "Report")</f> shows only "Report" in the cell. The same goes for a
+// defined name (<definedName>) whose formula is a HYPERLINK. A string
+// literal doubles its quotes. Only the address, the first argument, counts,
+// when it is a local path as a whole.
+const FORMULA_PARTS = /^xl\/(?:workbook|(?:worksheets|macrosheets|dialogsheets)\/[^/]+)\.xml$/i;
+const formulaRe = () => /<((?:[\w.-]+:)?)(f|definedName)(?=[\s>])((?:[^<>"']|"[^"]*"|'[^']*')*)>([^<]*)<\/\1\2\s*>/g;
+const HYPERLINK_ARG = /((?<![\w.])HYPERLINK\(\s*)"((?:[^"]|"")*)"/gi;
+const formulaPaths = (t) => {
+  if (!/HYPERLINK/i.test(t)) return [];
+  const out = [];
+  for (const m of t.matchAll(formulaRe())) {
+    for (const a of unescapeXml(m[4]).matchAll(HYPERLINK_ARG)) {
+      const v = a[2].replace(/""/g, '"');
+      if (v && !/[\r\n]/.test(v) && isLocalTarget(v)) out.push(v);
+    }
+  }
+  return out;
+};
+const shortenFormulas = (t) => (/HYPERLINK/i.test(t) ? t.replace(formulaRe(), (m, prefix, name, attrs, body) => {
+  const f = unescapeXml(body);
+  const now = f.replace(HYPERLINK_ARG, (s, head, q) => {
+    const v = q.replace(/""/g, '"');
+    return v && !/[\r\n]/.test(v) && isLocalTarget(v) ? `${head}"${shortTarget(v).replace(/"/g, '""')}"` : s;
+  });
+  return now === f ? m : `<${prefix}${name}${attrs}>${escText(now)}</${prefix}${name}>`;
+}) : t);
+
 // A picture can keep the path of the file it was inserted from in its own
 // properties, where no app shows it unless someone opens the alt text: the
 // name, description (alt text) or title of a DrawingML picture (wp:docPr,
@@ -888,9 +923,10 @@ const shortenPicturePaths = (t) => {
 };
 
 // [{ part, target }] for the local external links in the package's rels
-// parts, the mail merge paths in word/settings.xml, the data sources in
-// xl/connections.xml, the DDE links in xl/externalLinks, the link fields in
-// Word's text parts and the paths pictures keep (with picture: true).
+// parts, the mail merge paths and document variables in word/settings.xml,
+// the data sources in xl/connections.xml, the DDE links in xl/externalLinks,
+// Excel HYPERLINK formulas, the link fields in Word's text parts and the
+// paths pictures keep (with picture: true).
 function localLinks(pkg, warnings) {
   const out = [];
   for (const e of pkg.zip.entries) {
@@ -911,6 +947,9 @@ function localLinks(pkg, warnings) {
       // keeps the same path in more than one property: each path counts once.
       for (const target of uniq(picturePaths(t))) out.push({ part: e.name, target, picture: true });
     }
+    if (FORMULA_PARTS.test(e.name)) {
+      for (const target of formulaPaths(safeText(pkg, e, warnings))) out.push({ part: e.name, target });
+    }
     if (CONN_PARTS.test(e.name)) {
       for (const tag of safeText(pkg, e, warnings).match(connTagRe()) ?? []) {
         for (const [k, v] of Object.entries(relAttrs(tag))) {
@@ -928,8 +967,11 @@ function localLinks(pkg, warnings) {
     }
     if (MERGE_PARTS.test(e.name)) {
       const t = safeText(pkg, e, warnings);
-      if (!t.includes('mailMerge')) continue;
-      for (const tag of t.match(mergeTagRe()) ?? []) {
+      const tags = [
+        ...(t.includes('mailMerge') ? t.match(mergeTagRe()) ?? [] : []),
+        ...(t.includes('docVar') ? t.match(docVarRe()) ?? [] : []),
+      ];
+      for (const tag of tags) {
         for (const target of mergePaths(relAttrs(tag).val ?? '')) out.push({ part: e.name, target });
       }
       continue;
@@ -1498,8 +1540,10 @@ function renamePeople(pkg, edit, { commentName, trackName, kind, everyone = fals
       if (k === 'providerId') return 'None';
       return undefined;
     })));
-    // PowerPoint: legacy comment authors and modern authors.
-    edit(/^ppt\/(commentAuthors|authors)\.xml$/i, (t) => t.replace(tagRe('cmAuthor|author'), (tag) => editTagAttrs(tag, (k, v) => {
+    // PowerPoint: legacy comment authors and modern authors. PowerPoint 2013
+    // and later keep a legacy author's account in a p15:presenceInfo inside
+    // the cmAuthor; every author gets the new name, so every account goes.
+    edit(/^ppt\/(commentAuthors|authors)\.xml$/i, (t) => t.replace(tagRe('cmAuthor|author|presenceInfo'), (tag) => editTagAttrs(tag, (k, v) => {
       if (k === 'name') return rename(v, commentName);
       if (k === 'initials') return initials;
       if (k === 'userId') return commentName;
@@ -2195,19 +2239,32 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       });
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
-    // The mail merge data source in word/settings.xml: only the paths change.
+    // The mail merge data source and the document variables in
+    // word/settings.xml: only the paths change.
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!MERGE_PARTS.test(e.name) || removed.has(key)) continue;
       const part = partText(e, replaced.get(key));
       if (!part) continue;
       const { src, text: before } = part;
-      if (!before.includes('mailMerge')) continue;
-      const after = before.replace(mergeTagRe(), (tag) => editTagAttrs(tag, (k, v) => {
+      if (!before.includes('mailMerge') && !before.includes('docVar')) continue;
+      const shortenVal = (tag) => editTagAttrs(tag, (k, v) => {
         if (k !== 'val') return undefined;
         const s = shortenMergePaths(v);
         return s === v ? undefined : s;
-      }));
+      });
+      let after = before.includes('mailMerge') ? before.replace(mergeTagRe(), shortenVal) : before;
+      if (after.includes('docVar')) after = after.replace(docVarRe(), shortenVal);
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+    // Excel HYPERLINK formulas in cells and defined names: only the paths change.
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!FORMULA_PARTS.test(e.name) || removed.has(key)) continue;
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
+      const after = shortenFormulas(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
     // Word link fields (INCLUDEPICTURE, LINK...): only the paths change.

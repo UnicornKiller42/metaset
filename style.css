@@ -124,6 +124,7 @@ code { font-family: var(--mono); font-size: 11px; color: var(--ink-3); font-weig
 .page { flex: 1; padding-bottom: var(--s-9); }
 
 .update-note { margin-top: var(--s-3); font-size: var(--t-13); color: var(--ink-2); }
+.update-note:empty { margin: 0; }
 
 .foot {
   padding-top: var(--s-4);
@@ -607,6 +608,25 @@ mark .empty { color: var(--on-acid); }
 @media (prefers-reduced-motion: reduce) {
   .btn, .tile, .dropzone { transition-property: background-color, color; }
   .btn:active, .tile:active, .dropzone:active { transform: none; }
+}
+
+/* ---------------------------------------------------------------- forced colours */
+
+/* A contrast theme (Windows) replaces backgrounds and box-shadows with its
+   own colours and drops gradients, which would leave the chosen tile looking
+   like the others, buttons and the drop zone without an edge, and drop-down
+   boxes without an arrow. They are drawn again with the theme's colours. */
+@media (forced-colors: active) {
+  .btn, .tile, .tile-none { border: 1px solid ButtonText; }
+  .dropzone { border: 2px solid ButtonText; }
+  .tile[aria-checked="true"], .tile-none.on { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: HighlightText; }
+  .tile[aria-checked="true"] .sym, .tile-none.on .sym { color: inherit; }
+  .tile[aria-checked="true"]::after, .tile-none.on::after { background: HighlightText; }
+  .tile[aria-checked="true"]:focus-visible, .tile-none.on:has(:focus-visible) { outline-color: HighlightText; }
+  select { appearance: auto; background-image: none; padding-right: 10px; }
+  /* The strike on a gone value and the underline on one still in the file. */
+  .gone s { text-decoration: line-through 3px; }
+  .gone .still, .old { text-decoration: underline 3px; }
 }
 
 /* ---------------------------------------------------------------- phone */
