@@ -11,6 +11,7 @@
 
 import { readZip, writeZip, growthHint, DOS_EPOCH, ZipError, ZipLimitError } from './zip.js';
 import { fileMetadata, stripFile, pictureType, isBigTiff, isUnreadableTiff } from './image-meta.js';
+import { LOCAL_TARGET, isLocalTarget, showTarget, shortTarget, unpercent } from './local-paths.js';
 
 export { ZipError };
 export class OfficeError extends Error {}
@@ -653,48 +654,6 @@ function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, kee
     || (w.type === 'printer' && !keepPrinter)
     || (w.type === 'local-file-links' && shorten)
     || (w.type === 'thumbnail' && removeThumbnail));
-}
-
-// An external relationship target that is a path on the author's computer
-// or network: file: URLs, drive letters, \\server\share, /Users/..., ~/...
-const LOCAL_TARGET = /^(?:file:|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var)\/|~[\\/])/i;
-// Office for Mac (2011 and older, and files they saved) writes classic Mac
-// paths with colons: "Macintosh HD:Users:jdoe:Desktop:list.xlsx", sometimes
-// as file:///Macintosh%20HD:... A volume name, then a top folder of the
-// disk and two more names, or a volume name with a space and at least two
-// colons; no slashes. (mailto:jdoe@example.com or urn:Users:x has neither.)
-const HFS_PATH = /^(?:[^:\\/\s]+:(?:Users|Applications|Library|System|Volumes|Shared|private):[^:\\/]+:|[^:\\/\s]+(?:\s+[^:\\/\s]+)+:[^\\/]*:)[^\\/]*$/i;
-const unpercent = (t) => {
-  try {
-    return decodeURIComponent(t);
-  } catch {
-    return t;
-  }
-};
-const isHfsPath = (t) => HFS_PATH.test(unpercent(t).replace(/^file:(?:\/\/localhost)?\/*/i, ''));
-const isLocalTarget = (t) => LOCAL_TARGET.test(t) || isHfsPath(t) || (!/^[a-z][a-z0-9+.-]*:/i.test(t) && /(?:^|[\\/])(?:Users|Documents and Settings)[\\/]/i.test(t));
-
-// For the note: the path as a person would write it.
-function showTarget(t) {
-  let s = t;
-  try {
-    s = decodeURIComponent(s);
-  } catch {
-    // keep as is
-  }
-  if (isHfsPath(s)) return s.replace(/^file:(?:\/\/localhost)?\/*/i, '');
-  return s.replace(/^file:\/\/localhost\//i, 'file:///').replace(/^file:\/\/\/(?=[A-Za-z]:)/i, '').replace(/^file:\/\/\//i, '/').replace(/^file:\/\//i, '\\\\').replace(/^file:/i, '');
-}
-
-// The file name alone (and any #fragment): Word and Excel look for it next to
-// the document, as for any relative link. A picture's path has no fragment
-// (fragment false): a '#' there is part of a folder or file name.
-function shortTarget(t, fragment = true) {
-  const hash = fragment ? t.indexOf('#') : -1;
-  const path = hash >= 0 ? t.slice(0, hash) : t;
-  let base = path.split(/[\\/]/).filter(Boolean).pop() ?? '';
-  if (base.includes(':') && isHfsPath(base)) base = base.split(':').filter(Boolean).pop() ?? '';
-  return `${base && !base.includes(':') ? base : '.'}${hash >= 0 ? t.slice(hash) : ''}`;
 }
 
 const relAttrs = (tag) => {

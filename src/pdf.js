@@ -21,10 +21,11 @@ import { PDFDocument, PDFError, PDFLimitError, isLimitError } from './document.j
 import {
   PDFDict, PDFName, PDFRef, PDFStream, PDFString, binaryToBytes, isName, nameToString, numberToString, serialize,
 } from './objects.js';
-import { DATE_STYLES, decodeText, encodeText, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
+import { DATE_STYLES, decodeText, encodeText, isOddPdfDate, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
 import { markFresh } from './verify.js';
-import { MARKUP, imagePayload, pdfWarnings } from './pdf-warnings.js';
+import { FILESPEC_KEYS, MARKUP, PATH_ACTIONS, imagePayload, isLocalPdfPath, pdfWarnings } from './pdf-warnings.js';
+import { isLocalTarget, shortTarget } from './local-paths.js';
 import { stripImageData } from './image-meta.js';
 
 export { PDFError };
@@ -833,13 +834,16 @@ export function writeMetadata(bytes, changes = {}) {
     if (v === null || v === '') info.delete(key);
     else info.set(key, encodeInfoValue(key, v, dateStyle));
   }
-  // Dates kept from the file are written in the same style as new ones.
-  if (dateStyle !== 'standard') {
-    for (const key of DATE_KEYS) {
-      const v = info.get(key);
-      const parts = v instanceof PDFString ? parsePdfDate(decodeText(v.bytes)) : null;
-      if (parts) info.set(key, new PDFString(binaryToBytes(partsToPdf(parts, dateStyle)), false));
-    }
+  // Dates kept from the file are written in the same style as new ones, and
+  // one in a mistaken form (a fraction of a second, old Acrobat's year 2000
+  // problem) the standard way, as other readers show it wrong.
+  for (const key of DATE_KEYS) {
+    const v = info.get(key);
+    if (!(v instanceof PDFString)) continue;
+    const raw = decodeText(v.bytes);
+    if (dateStyle === 'standard' && !isOddPdfDate(raw)) continue;
+    const parts = parsePdfDate(raw);
+    if (parts) info.set(key, new PDFString(binaryToBytes(partsToPdf(parts, dateStyle)), false));
   }
   if (Array.isArray(infoOrder)) {
     const ordered = new Map();
@@ -957,6 +961,36 @@ export function writeMetadata(bytes, changes = {}) {
   newNum.set(rootKey, next++);
   order.push([rootKey, null]);
 
+  // Remove everything: a link to a file on the author's computer (a file:
+  // URI, or the file specification of a Launch, GoToR or ImportData action)
+  // keeps only the file name, as in Office files. pathSpecs: the file
+  // specifications such actions name, shortened when they are copied.
+  const pathSpecs = new Set();
+  const shortPath = (x, uri) => {
+    const v = doc.resolve(x);
+    if (!(v instanceof PDFString)) return null;
+    const t = decodeText(v.bytes).replace(/\0+$/, '').trim();
+    return t && (uri ? isLocalTarget(t) : isLocalPdfPath(t)) ? encodeText(shortTarget(t, uri)) : null;
+  };
+  const shortPaths = (v) => {
+    const out = new Map();
+    const set = (k, x, uri) => {
+      const n = shortPath(x, uri);
+      if (n) out.set(k, n);
+    };
+    const s = v.nameOf('S');
+    if (s === 'URI') set('URI', v.get('URI'), true);
+    else if (PATH_ACTIONS.has(s)) {
+      const f = doc.resolve(v.get('F'));
+      if (f instanceof PDFString) set('F', f, false);
+      else if (f instanceof PDFDict) pathSpecs.add(f);
+      const win = doc.resolve(v.get('Win'));
+      if (win instanceof PDFDict) pathSpecs.add(win);
+    }
+    if (pathSpecs.has(v)) for (const k of FILESPEC_KEYS) set(k, v.get(k), false);
+    return out;
+  };
+
   // Copy a value, dropping nested /Metadata (and /PieceInfo, /LastModified,
   // a layer's /CreatorInfo, metadata inside images) and noting the
   // references it makes. xobject: v is the dictionary of an image or form
@@ -981,7 +1015,12 @@ export function writeMetadata(bytes, changes = {}) {
     if (v instanceof PDFDict) {
       const out = new PDFDict();
       const markup = annotationAuthors && isMarkup(v);
+      const shortened = removeAll ? shortPaths(v) : null;
       for (const [k, x] of v.map) {
+        if (shortened?.has(k)) {
+          out.set(k, shortened.get(k));
+          continue;
+        }
         if (k === 'Metadata' && !keepNestedXmp) continue;
         // pdfTeX/LuaTeX: an included PDF figure's own Info and file name
         if (k.startsWith('PTEX.') && !keepNestedXmp) continue;

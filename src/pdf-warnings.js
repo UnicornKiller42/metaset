@@ -18,6 +18,7 @@ import { PDFDict, PDFName, PDFRef, PDFStream, PDFString } from './objects.js';
 import { decodeText, parsePdfDate, partsToIso } from './text.js';
 import { imageCodec, imageDataMetadata } from './image-meta.js';
 import { isLimitError } from './document.js';
+import { isLocalTarget, showTarget } from './local-paths.js';
 
 const MAX_DEPTH = 64;
 const MAX_NODES = 100000;
@@ -64,6 +65,82 @@ export function imagePayload(doc, s) {
 }
 
 const uniq = (a) => [...new Set(a.filter((x) => x != null && x !== ''))];
+
+// ---- links to files on the author's computer
+// Word, PowerPoint and other apps that save as PDF turn a link to a file on
+// the computer into a URI action (file:///C:/...) or a Launch or GoToR
+// action with a file specification. PDF writes an absolute path in a file
+// specification as /C/folder/file: a drive letter between slashes.
+export const PATH_ACTIONS = new Set(['Launch', 'GoToR', 'ImportData']);
+export const FILESPEC_KEYS = ['UF', 'F', 'DOS', 'Mac', 'Unix'];
+export const isLocalPdfPath = (t) => isLocalTarget(t) || /^\/[A-Za-z]\//.test(t);
+
+// The local paths an action names, as text: [] when none.
+export function actionPaths(doc, a) {
+  a = doc.resolve(a);
+  if (!(a instanceof PDFDict)) return [];
+  const s = a.nameOf('S');
+  const text = (v) => {
+    v = doc.resolve(v);
+    return v instanceof PDFString ? decodeText(v.bytes).replace(/\0+$/, '').trim() : '';
+  };
+  if (s === 'URI') {
+    const t = text(a.get('URI'));
+    return t && isLocalTarget(t) ? [t] : [];
+  }
+  if (!PATH_ACTIONS.has(s)) return [];
+  const out = [];
+  const spec = (v) => {
+    const d = doc.resolve(v);
+    if (d instanceof PDFString) out.push(text(d));
+    else if (d instanceof PDFDict) for (const k of FILESPEC_KEYS) out.push(text(d.get(k)));
+  };
+  spec(a.get('F'));
+  const win = doc.resolve(a.get('Win'));
+  if (win instanceof PDFDict) out.push(text(win.get('F')));
+  return out.filter((t) => t && isLocalPdfPath(t));
+}
+
+// Local paths in the actions of links and other annotations, and of
+// bookmarks, each action once: { count: the actions, paths }.
+function localFileLinks(doc, catalog, pages) {
+  const paths = [];
+  let count = 0;
+  let budget = MAX_NODES;
+  const seen = new Set();
+  const action = (v) => {
+    if (v == null) return;
+    const key = v instanceof PDFRef ? v.key : doc.resolve(v);
+    if (seen.has(key) || --budget < 0) return;
+    seen.add(key);
+    const found = actionPaths(doc, v);
+    if (found.length) count++;
+    paths.push(...found);
+  };
+  for (const p of pages) {
+    if (budget < 0) break;
+    const annots = doc.resolve(p.get('Annots'));
+    if (!Array.isArray(annots)) continue;
+    for (const r of annots) {
+      const a = doc.resolve(r);
+      if (a instanceof PDFDict) action(a.get('A'));
+    }
+  }
+  const outlines = doc.resolve(catalog.get('Outlines'));
+  const items = outlines instanceof PDFDict ? [outlines.get('First')] : [];
+  const done = new Set();
+  while (items.length && budget >= 0) {
+    const r = items.pop();
+    const key = r instanceof PDFRef ? r.key : doc.resolve(r);
+    if (r == null || done.has(key) || --budget < 0) continue;
+    done.add(key);
+    const item = doc.resolve(r);
+    if (!(item instanceof PDFDict)) continue;
+    action(item.get('A'));
+    items.push(item.get('Next'), item.get('First'));
+  }
+  return { count, paths };
+}
 
 function textOf(doc, v) {
   v = doc.resolve(v);
@@ -279,12 +356,15 @@ function countOtherScripts(doc, catalog, pages) {
 }
 
 // Images (and form drawings' images, and page thumbnails), counted once each:
-// { xmp: with their own XMP packet, camera: with metadata inside the image
+// { xmp: with their own XMP packet, formXmp: form drawings (often a PDF or
+// Illustrator file placed in InDesign) with their own XMP packet, camera:
+// with metadata inside the image
 // data, kinds: what that is ('EXIF', 'XMP', 'Photoshop', 'comment'...),
 // figures: forms with pdfTeX's /PTEX.* keys, figureNames: the authors in
 // their /PTEX.InfoDict, figureFiles: their /PTEX.FileName }.
 function imageFindings(doc, pages) {
   const found = new Set();
+  const forms = new Set();
   const figures = new Set();
   const figureNames = [];
   const figureFiles = [];
@@ -316,6 +396,7 @@ function imageFindings(doc, pages) {
         if (doc.resolve(s.dict.get('Metadata')) instanceof PDFStream) found.add(id ?? `${found.size}#direct`);
         inData(s, id ?? `${camera.size}#direct`);
       } else if (sub === 'Form') {
+        if (doc.resolve(s.dict.get('Metadata')) instanceof PDFStream) forms.add(id ?? `${forms.size}#direct`);
         if (s.dict.keys().some((k) => k.startsWith('PTEX.'))) {
           figures.add(id ?? `${figures.size}#direct`);
           const info = doc.resolve(s.dict.get('PTEX.InfoDict'));
@@ -333,7 +414,7 @@ function imageFindings(doc, pages) {
     if (t instanceof PDFStream) inData(t, thumb instanceof PDFRef ? thumb.key : `${camera.size}#thumb`);
   }
   return {
-    xmp: found.size, camera: camera.size, kinds: [...kinds].sort(), figures: figures.size, figureNames: uniq(figureNames), figureFiles: uniq(figureFiles),
+    xmp: found.size, formXmp: forms.size, camera: camera.size, kinds: [...kinds].sort(), figures: figures.size, figureNames: uniq(figureNames), figureFiles: uniq(figureFiles),
   };
 }
 
@@ -413,6 +494,20 @@ export function pdfWarnings(doc) {
       names: uniq(files.map((f) => f.name)),
       count: files.length,
       files,
+    });
+  }
+
+  // ---- links to files on the author's computer
+  const { count: n, paths } = localFileLinks(doc, catalog, pages);
+  if (n) {
+    const targets = uniq(paths.map(showTarget)).sort();
+    warnings.push({
+      type: 'local-file-links',
+      message: `${n === 1 ? '1 link points' : `${n} links point`} to files on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
+      names: [],
+      count: n,
+      pictures: 0,
+      targets,
     });
   }
 
@@ -515,6 +610,28 @@ export function pdfWarnings(doc) {
       message: `${nImg === 1 ? '1 image has its' : `${nImg} images have their`} own XMP metadata; metaset leaves it out of the new copy.`,
       names: [],
       count: nImg,
+      dropped: true,
+    });
+  }
+
+  // ---- XMP on pages and placed drawings (form XObjects; dropped on save).
+  // A PDF or Illustrator file placed in InDesign keeps its own packet, with
+  // its author, dates, app and document IDs; so can a page.
+  const nPageXmp = pages.filter((p) => doc.resolve(p.get('Metadata')) instanceof PDFStream).length;
+  const nFormXmp = images.formXmp;
+  if (nPageXmp || nFormXmp) {
+    const what = [
+      nFormXmp && (nFormXmp === 1 ? '1 placed drawing' : `${nFormXmp} placed drawings`),
+      nPageXmp && (nPageXmp === 1 ? '1 page' : `${nPageXmp} pages`),
+    ].filter(Boolean).join(' and ');
+    const one = nFormXmp + nPageXmp === 1;
+    warnings.push({
+      type: 'drawing-xmp',
+      message: `${what} ${one ? 'has its' : 'have their'} own XMP metadata; metaset leaves it out of the new copy.`,
+      names: [],
+      count: nFormXmp + nPageXmp,
+      drawings: nFormXmp,
+      pages: nPageXmp,
       dropped: true,
     });
   }

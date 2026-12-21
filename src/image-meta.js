@@ -345,20 +345,29 @@ const pngExif = (t) => t === 'eXIf' || t === 'exIf';
 const pngKind = (d, [a, b, t]) => (pngExif(t) && orientationOnly(pngTiff(d, a, b)) ? null : PNG_DROP[t] ?? null);
 
 // Chunks: { parts: [[start, end, type]], end } or null when it is not a PNG
-// that walks (a broken length, or no IEND).
+// that walks (a broken chunk type, or no IEND before the image data). A file
+// cut short once its image data (IDAT) has started walks, as a JPEG cut
+// short in a scan does: browsers show what came, so a cut image chunk stays
+// as it is, and the chunks before it are cleaned.
 function walkPng(d) {
   if (!(d instanceof Uint8Array) || d.length < 8 || PNG_SIG.some((b, i) => d[i] !== b)) return null;
   const parts = [[0, 8, null]];
   let p = 8;
+  let image = false;
   while (p + 12 <= d.length) {
     const len = ((d[p] << 24) | (d[p + 1] << 16) | (d[p + 2] << 8) | d[p + 3]) >>> 0;
     const type = latin(d, p + 4, 4);
-    if (!/^[A-Za-z]{4}$/.test(type) || p + 12 + len > d.length) return null;
+    if (!/^[A-Za-z]{4}$/.test(type)) return null;
+    image ||= type === 'IDAT';
+    if (p + 12 + len > d.length) break;
     parts.push([p, p + 12 + len, type]);
     p += 12 + len;
     if (type === 'IEND') return { parts, end: p };
   }
-  return null;
+  if (!image) return null;
+  // The chunk that was cut: metadata goes, anything else stays.
+  if (p < d.length) parts.push([p, d.length, p + 8 <= d.length ? latin(d, p + 4, 4) : null]);
+  return { parts, end: d.length };
 }
 
 export function pngMetadata(d) {
@@ -468,7 +477,10 @@ export function stripWebp(d) {
 // picture, and the frames.
 const GIF_APP = { 'XMP DataXMP': 'XMP', MGK8BIM0000: 'Photoshop', MGKIPTC0000: 'IPTC' };
 
-// Blocks: { parts: [[start, end, kind|null]], end } or null when it does not walk.
+// Blocks: { parts: [[start, end, kind|null]], end } or null when it does not
+// walk. A file that ends without its trailer, or is cut short, once a frame
+// has started walks, as a PNG cut short in its image data does: a frame cut
+// short stays as it is.
 function walkGif(d) {
   if (!(d instanceof Uint8Array) || d.length < 13 || !/^GIF8[79]a$/.test(latin(d, 0, 6))) return null;
   const table = (packed) => (packed & 0x80 ? 3 << ((packed & 7) + 1) : 0);
@@ -479,26 +491,34 @@ function walkGif(d) {
   };
   let p = 13 + table(d[10]);
   const parts = [[0, p, null]];
+  let image = false;
   while (p < d.length) {
     const b = d[p];
     if (b === 0x3b) {
       parts.push([p, p + 1, null]);
       return { parts, end: p + 1 };
     }
-    let next;
+    let next = -1;
     let kind = null;
-    if (b === 0x21 && p + 2 < d.length) {
-      next = blocks(p + 2);
+    if (b === 0x21) {
+      if (p + 2 < d.length) next = blocks(p + 2);
       if (d[p + 1] === 0xfe) kind = 'comment';
       else if (d[p + 1] === 0xff && d[p + 2] === 11) kind = GIF_APP[latin(d, p + 3, 11)] ?? null;
-    } else if (b === 0x2c && p + 10 < d.length) {
-      next = blocks(p + 10 + table(d[p + 9]) + 1);
+    } else if (b === 0x2c) {
+      image = true;
+      if (p + 10 < d.length) next = blocks(p + 10 + table(d[p + 9]) + 1);
     } else return null;
-    if (next < 0) return null;
+    if (next < 0) {
+      // Cut short in this block: metadata goes, a frame stays.
+      if (!image) return null;
+      parts.push([p, d.length, kind]);
+      return { parts, end: d.length };
+    }
     parts.push([p, next, kind]);
     p = next;
   }
-  return null;
+  // No trailer after the last block.
+  return image && p === d.length ? { parts, end: p } : null;
 }
 
 export function gifMetadata(d) {

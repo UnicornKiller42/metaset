@@ -72,14 +72,21 @@ const realDate = (p) =>
 
 // D:YYYYMMDDHHmmSSOHH'mm' (every part after the year optional; lenient
 // about the apostrophes and a missing D:). null when it isn't a date.
+// Two forms apps wrote by mistake are read too: seconds with a fraction
+// (D:20240203101112.123+01'00'), and old Acrobat's year 2000 problem, which
+// wrote "19" and the years since 1900, so 2001 became D:19101... (a
+// five-digit year, 1900 plus its last three digits).
 export function parsePdfDate(str) {
   if (typeof str !== 'string') return null;
   // Trimmed first, and no two whitespace runs side by side in the pattern:
   // they made a date followed by 100,000 spaces take seconds to reject.
-  const m = /^(?:D:)?\s*(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?(?:\s*([Zz+-])\s*(?:'\s*)?(?:(\d{1,2})'?\s*(?:(\d{2})'?)?)?)?$/.exec(str.trim());
+  const m = /^(?:D:)?\s*(\d{4}|19[12]\d\d)(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?([.,]\d{1,9})?(?:\s*([Zz+-])\s*(?:'\s*)?(?:(\d{1,2})'?\s*(?:(\d{2})'?)?)?)?$/.exec(str.trim());
   if (!m) return null;
-  const [, y, mo = '01', d = '01', h = '00', mi = '00', s = '00', sign, oh, om] = m;
-  const parts = { y: +y, mo: +mo, d: +d, h: +h, mi: +mi, s: +s, tz: null };
+  const [, y, mo = '01', d = '01', h = '00', mi = '00', s, frac, sign, oh, om] = m;
+  // A fraction only after the seconds.
+  if (frac && s === undefined) return null;
+  const year = y.length === 5 ? 1900 + +y.slice(2) : +y;
+  const parts = { y: year, mo: +mo, d: +d, h: +h, mi: +mi, s: +(s ?? 0), tz: null };
   if (!realDate(parts)) return null;
   if (sign) {
     const zh = +(oh ?? 0);
@@ -90,6 +97,12 @@ export function parsePdfDate(str) {
   }
   return parts;
 }
+
+// Whether a PDF date is in one of the mistaken forms parsePdfDate reads
+// (a fraction of a second, or the five-digit year): other readers show
+// them wrong or not at all, so a saved copy writes them the standard way.
+export const isOddPdfDate = (str) =>
+  parsePdfDate(str) !== null && !/^(?:D:)?\s*(?:\d\d){2,7}(?![\d.,])/.test(str.trim());
 
 // ISO 8601 (also what XMP uses): YYYY[-MM[-DD[THH:MM[:SS[.fff]][zone]]]].
 export function parseIsoDate(str) {

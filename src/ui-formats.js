@@ -328,6 +328,15 @@ const PDF_TEXT = {
     return `${plural(w.count, 'A layer in this PDF names', '# layers in this PDF name')} the app that made ${plural(w.count, 'it', 'them')}${names ? `: ${names}` : ''}. metaset leaves this out of the new copy and keeps the layers.`;
   },
   'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
+  'local-file-links': (w) => OFFICE_TEXT['local-file-links'](w),
+  'drawing-xmp': (w) => {
+    const what = [
+      w.drawings && plural(w.drawings, 'a placed drawing', '# placed drawings'),
+      w.pages && plural(w.pages, 'a page', '# pages'),
+    ].filter(Boolean).join(' and ') || plural(w.count, 'a part', '# parts');
+    const one = w.count === 1;
+    return `${what.replace(/^\w/, (c) => c.toUpperCase())} in this PDF ${one ? 'carries its' : 'carry their'} own XMP metadata, such as that of a file placed into the layout, which can name a person, an editing app and dates. metaset leaves this out of the new copy.`;
+  },
   'image-camera-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or Photoshop data, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
   'thread-info': (w) => {
     const names = namesOf(w);
@@ -347,6 +356,7 @@ const HIDDEN_LABEL = {
   'page-app-data': 'app private data on pages',
   'layer-creator-info': 'app named on layers',
   'image-xmp': 'XMP metadata on images',
+  'drawing-xmp': 'XMP metadata on pages and placed drawings',
   'image-camera-data': 'camera data in images',
   'figure-info': 'details of included figures',
   'thread-info': 'details of article threads',
