@@ -3,7 +3,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { deflateSync, deflateRawSync } from 'node:zlib';
-import { decodeText, encodeText, parsePdfDate, pdfDateToIso, partsToPdf, toDateParts } from '../src/text.js';
+import { decodeText, encodeText, parseIsoDate, parsePdfDate, pdfDateToIso, partsToPdf, toDateParts } from '../src/text.js';
 import { parseXmp, buildXmp } from '../src/xmp.js';
 import { inflate } from '../src/inflate.js';
 import { Lexer, parseValue, serialize, PDFDict, PDFString, PDFName, PDFRef } from '../src/objects.js';
@@ -64,6 +64,23 @@ describe('dates', () => {
 
   test('not dates', () => {
     for (const s of ['', 'yesterday', 'D:20241399000000', 'D:2024010203040']) assert.equal(pdfDateToIso(s), null, s);
+  });
+
+  test('a day the month does not have is not a date', () => {
+    for (const s of ['D:20230229120000Z', "D:20240431101112+01'00'", 'D:20240631', 'D:19000229', '20230230']) assert.equal(parsePdfDate(s), null, s);
+    for (const s of ['2023-02-29T12:00:00Z', '2024-04-31', '2024-06-31T10:00:00+02:00', '1900-02-29']) assert.equal(parseIsoDate(s), null, s);
+    assert.equal(pdfDateToIso('D:20240229120000Z'), '2024-02-29T12:00:00Z');
+    assert.equal(pdfDateToIso('D:20000229'), '2000-02-29T00:00:00');
+    assert.equal(pdfDateToIso('D:00000229'), '0000-02-29T00:00:00');
+    assert.equal(parseIsoDate('2024-02-29T10:00:00Z').d, 29);
+    assert.equal(parseIsoDate('2024-12-31').d, 31);
+  });
+
+  test('an ISO zone past 23 hours or 59 minutes is not a date, as in a PDF date', () => {
+    for (const s of ['2024-01-02T03:04:05+24:00', '2024-01-02T03:04:05-25', '2024-01-02T03:04:05+05:60', '2024-01-02T03:04:05+9999']) assert.equal(parseIsoDate(s), null, s);
+    assert.equal(parseIsoDate('2024-01-02T03:04:05+14:00').tz, '+14:00');
+    assert.equal(parseIsoDate('2024-01-02T03:04:05-1230').tz, '-12:30');
+    assert.equal(toDateParts('2024-01-02T03:04:05+25:00'), null);
   });
 
   test('encoding keeps the offset the caller gave', () => {

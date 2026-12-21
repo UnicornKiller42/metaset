@@ -46,6 +46,15 @@ describe('dates: stored value -> form', () => {
     assert.equal(m.isoToForm('', at(60)).local, '');
     assert.equal(m.isoToForm('yesterday', at(60)).invalid, 'yesterday');
   });
+
+  test('a day the month does not have is unreadable, not the next month', () => {
+    assert.equal(m.isoToForm('2023-02-29T10:00:00Z', at(60)).invalid, '2023-02-29T10:00:00Z');
+    assert.equal(m.isoToForm("D:20240431101112+01'00'", at(60)).invalid, "D:20240431101112+01'00'");
+  });
+
+  test('a zone past 23 hours is unreadable, not taken as UTC', () => {
+    assert.equal(m.isoToForm('2024-01-02T03:04:05+25:00', at(60)).invalid, '2024-01-02T03:04:05+25:00');
+  });
 });
 
 describe('dates: form -> stored value', () => {
@@ -161,6 +170,23 @@ describe('form -> changes', () => {
 
   test('remove all', () => {
     assert.deepEqual(m.buildChanges(fields, initial(), initial(), { removeAll: true }), { removeAll: true, info: {}, invalid: [] });
+  });
+
+  test('a PDF date on a day its month does not have is shown and kept as written', () => {
+    const bytes = FIXTURES.basic.pdf();
+    const s = Buffer.from(bytes).toString('latin1').replace("D:20110203040506+01'00'", "D:20110230040506+01'00'");
+    const pdf = new Uint8Array(Buffer.from(s, 'latin1'));
+    const before = readMetadata(pdf);
+    assert.equal(before.info.CreationDate, "D:20110230040506+01'00'");
+    const fl = m.fieldList('pdf', before.info);
+    const i = m.formFromValues(fl, before.info);
+    assert.equal(i.CreationDate.invalid, "D:20110230040506+01'00'");
+    const c = structuredClone(i);
+    c.Title = 'New title';
+    for (const dateStyle of ['standard', 'word']) {
+      const out = writeMetadata(pdf, { ...m.buildChanges(fl, i, c), dateStyle });
+      assert.equal(readMetadata(out).info.CreationDate, "D:20110230040506+01'00'", dateStyle);
+    }
   });
 
   test('the changes work with the PDF writer', () => {

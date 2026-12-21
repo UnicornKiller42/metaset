@@ -94,6 +94,21 @@ describe('Excel data connections', () => {
     }
   });
 
+  test('the offline cube file of an OLAP connection (olapPr localConnection)', () => {
+    // A PivotTable on an OLAP cube, with an offline cube file for when the
+    // server can't be reached: the server stays, the .cub path is shortened.
+    const cub = 'C:\\Users\\jane.doe\\Documents\\Cubes\\Sales.cub';
+    const olap = (path) => '<connection id="5" keepAlive="1" name="Sales cube" type="5" refreshedVersion="8" background="1">'
+      + '<dbPr connection="Provider=MSOLAP.8;Integrated Security=SSPI;Data Source=olap.example.com;Initial Catalog=Sales" command="Sales" commandType="1"/>'
+      + `<olapPr local="1" localConnection="${esc(`Provider=MSOLAP.8;Data Source=${path};Initial Catalog=Sales`)}" localRefresh="0" rowDrillCount="1000"/></connection>`;
+    const input = xlsx(olap(cub));
+    const links = byType(readOfficeMetadata(input).warnings)['local-file-links'];
+    assert.deepEqual(links?.targets, [cub]);
+    const out = writeOfficeMetadata(input, {}, { removeAll: true });
+    assert.equal(text(out, 'xl/connections.xml'), connections(olap('Sales.cub')), 'only the path changes');
+    assert.ok(!allText(out).includes('jane.doe'));
+  });
+
   test('a web query on the internet is not a local link', () => {
     const input = xlsx(webConn('https://example.com/report.htm'));
     assert.equal(byType(readOfficeMetadata(input).warnings)['local-file-links'], undefined);

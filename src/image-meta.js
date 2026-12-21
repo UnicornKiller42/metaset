@@ -312,7 +312,9 @@ export function stripJpx(d) {
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 // Kept: everything else, colour (iCCP, sRGB, gAMA, cHRM), pHYs, the image.
-const PNG_DROP = { tEXt: 'text', zTXt: 'text', iTXt: 'text', eXIf: 'EXIF', tIME: 'time', caBX: 'Content Credentials' };
+// Before eXIf was registered (2017), ImageMagick and ExifTool wrote EXIF as
+// exIf (the same TIFF block) or zxIf (compressed).
+const PNG_DROP = { tEXt: 'text', zTXt: 'text', iTXt: 'text', eXIf: 'EXIF', exIf: 'EXIF', zxIf: 'EXIF', tIME: 'time', caBX: 'Content Credentials' };
 
 let CRC_TABLE = null;
 function crc32(bytes) {
@@ -336,8 +338,11 @@ const pngChunk = (type, body) => {
   return concat([new Uint8Array([n >>> 24, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]), t, body,
     new Uint8Array([crc >>> 24, (crc >>> 16) & 0xff, (crc >>> 8) & 0xff, crc & 0xff])]);
 };
+// The TIFF block of an eXIf or exIf chunk (some writers start it with "Exif\0\0").
+const pngTiff = (d, a, b) => (latin(d, a + 8, 6) === 'Exif\0\0' ? d.subarray(a + 14, b - 4) : d.subarray(a + 8, b - 4));
+const pngExif = (t) => t === 'eXIf' || t === 'exIf';
 // The kind of a chunk that goes, or null (an eXIf with only Orientation stays).
-const pngKind = (d, [a, b, t]) => (t === 'eXIf' && orientationOnly(d.subarray(a + 8, b - 4)) ? null : PNG_DROP[t] ?? null);
+const pngKind = (d, [a, b, t]) => (pngExif(t) && orientationOnly(pngTiff(d, a, b)) ? null : PNG_DROP[t] ?? null);
 
 // Chunks: { parts: [[start, end, type]], end } or null when it is not a PNG
 // that walks (a broken length, or no IEND).
@@ -372,8 +377,8 @@ export function stripPng(d) {
   for (const x of w.parts) {
     const [a, b, t] = x;
     if (!pngKind(d, x)) pieces.push(d.subarray(a, b));
-    else if (t === 'eXIf') {
-      const v = orientation(d.subarray(a + 8, b - 4));
+    else if (pngExif(t)) {
+      const v = orientation(pngTiff(d, a, b));
       if (v) pieces.push(pngChunk('eXIf', orientationTiff(v)));
     }
   }

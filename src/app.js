@@ -520,7 +520,9 @@ function save(e) {
     showResultError(`metaset couldn't write the new copy. (${err.message})`);
     return;
   }
-  const name = $('out-name').value.trim() || saveName(state.name, state.kind);
+  // A typed name gets the ending of the kind of file too: without it, or
+  // under another kind's, the copy would not open in its app.
+  const name = saveName($('out-name').value.trim() || state.name, state.kind);
   state.saved = { bytes: out, name };
   download(out, name);
   showResult(changes, out);

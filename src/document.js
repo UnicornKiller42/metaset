@@ -187,6 +187,9 @@ export class PDFDocument {
       } else sec = this.readXRefStream(at);
       pending.push(sec);
       const prev = sec.trailer.get('Prev');
+      // A linearized file's first-page table points forward, to the main
+      // table at the end: the two are one revision, not an update.
+      if (typeof prev === 'number' && prev > at) sec.firstPage = true;
       at = typeof prev === 'number' ? prev : null;
       if (pending.length > 1000) throw new PDFError('xref chain too long');
     }
@@ -203,7 +206,7 @@ export class PDFDocument {
       const enc = pending.find((s) => s.trailer.has('Encrypt'));
       if (enc) this.trailer.set('Encrypt', enc.trailer.get('Encrypt'));
     }
-    this.revisions = pending.length;
+    this.revisions = pending.filter((s) => !s.firstPage).length;
     this.sections = pending;
   }
 

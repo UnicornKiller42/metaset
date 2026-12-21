@@ -62,6 +62,14 @@ export function encodeText(str) {
 
 const pad = (n, w = 2) => String(n).padStart(w, '0');
 
+// Whether parts name a real clock time on a day the month has: Date.UTC
+// moves 30 February to 2 March, and every date shown or written goes
+// through it. Years go by their place in the 400-year cycle (Date.UTC reads
+// 0-99 as 1900-1999).
+const realDate = (p) =>
+  p.mo >= 1 && p.mo <= 12 && p.d >= 1 && p.h <= 23 && p.mi <= 59 && p.s <= 59 &&
+  p.d <= new Date(Date.UTC(2000 + (p.y % 400), p.mo, 0)).getUTCDate();
+
 // D:YYYYMMDDHHmmSSOHH'mm' (every part after the year optional; lenient
 // about the apostrophes and a missing D:). null when it isn't a date.
 export function parsePdfDate(str) {
@@ -72,7 +80,7 @@ export function parsePdfDate(str) {
   if (!m) return null;
   const [, y, mo = '01', d = '01', h = '00', mi = '00', s = '00', sign, oh, om] = m;
   const parts = { y: +y, mo: +mo, d: +d, h: +h, mi: +mi, s: +s, tz: null };
-  if (parts.mo < 1 || parts.mo > 12 || parts.d < 1 || parts.d > 31 || parts.h > 23 || parts.mi > 59 || parts.s > 59) return null;
+  if (!realDate(parts)) return null;
   if (sign) {
     const zh = +(oh ?? 0);
     const zm = +(om ?? 0);
@@ -90,11 +98,12 @@ export function parseIsoDate(str) {
   if (!m) return null;
   const [, y, mo = '01', d = '01', h = '00', mi = '00', s = '00', zone] = m;
   const parts = { y: +y, mo: +mo, d: +d, h: +h, mi: +mi, s: +s, tz: null };
-  if (parts.mo < 1 || parts.mo > 12 || parts.d < 1 || parts.d > 31 || parts.h > 23 || parts.mi > 59 || parts.s > 59) return null;
+  if (!realDate(parts)) return null;
   if (zone) {
     if (/^z$/i.test(zone)) parts.tz = 'Z';
     else {
       const z = /^([+-])(\d{2}):?(\d{2})?$/.exec(zone);
+      if (+z[2] > 23 || +(z[3] ?? 0) > 59) return null;
       parts.tz = `${z[1]}${z[2]}:${z[3] ?? '00'}`;
     }
   }

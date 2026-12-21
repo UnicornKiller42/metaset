@@ -600,12 +600,9 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
 
   if (options.removeThumbnail) for (const e of pkg.zip.entries) if (THUMBNAILS.test(e.name)) removed.add(e.name);
   for (const e of pkg.zip.entries) if (SIGNATURES.test(e.name)) removed.add(e.name);
-  if (!options.keepImageMeta) {
-    // cleanPictures keys by lower-case name; ODF names are case-sensitive.
-    const lower = new Map();
-    cleanPictures(pkg, PICTURE_PARTS, new Set([...removed].map((n) => n.toLowerCase())), lower);
-    for (const e of pkg.zip.entries) if (lower.has(e.name.toLowerCase()) && !replaced.has(e.name)) replaced.set(e.name, lower.get(e.name.toLowerCase()));
-  }
+  // ODF names are case-sensitive: Pictures/Photo.png and Pictures/photo.png
+  // are two pictures, each cleaned on its own.
+  if (!options.keepImageMeta) cleanPictures(pkg, PICTURE_PARTS, removed, replaced, (name) => name);
 
   // The manifest lists every part: none for a part left out, one for meta.xml when it is new.
   if (pkg.manifest != null && readable(pkg.get(MANIFEST)) && (removed.size || added.length)) {

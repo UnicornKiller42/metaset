@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readOfficeMetadata, writeOfficeMetadata, packageTexts, OfficeError } from '../src/office.js';
+import { readOfficeMetadata, writeOfficeMetadata, packageTexts, OfficeError, toW3cdtf } from '../src/office.js';
 import { readZip } from '../src/zip.js';
 
 const dec = new TextDecoder();
@@ -477,6 +477,37 @@ describe('writeOfficeMetadata', () => {
     assertAbsent(out, 'oldowner@example.com');
     assertUntouchedIdentical(before, out, ['docProps/custom.xml']);
     assertValidZip(out);
+  });
+
+  test('a date on a day the month does not have is noted and kept as written', () => {
+    for (const created of ['2023-02-29T10:00:00Z', '2024-04-31T10:00:00Z', '2024-01-01T24:00:00Z']) {
+      const before = pkg('docx', { core: coreXml({ ...OLD, created }) });
+      const m = readOfficeMetadata(before);
+      assert.equal(m.core.created, created);
+      assert.ok(m.warnings.some((w) => w.type === 'bad-date' && w.field === 'created'), created);
+      const out = writeOfficeMetadata(before, { core: { title: 'New title' } });
+      assert.equal(readOfficeMetadata(out).core.created, created);
+    }
+    assert.equal(toW3cdtf('2024-02-29T10:00:00Z'), '2024-02-29T10:00:00Z');
+    assert.equal(toW3cdtf('2024-02-29T23:30:00-01:00'), '2024-03-01T00:30:00Z');
+  });
+
+  test('custom: a value that does not fit the type becomes text', () => {
+    const prop = (pid, name, typed) => `<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="${pid}" name="${name}">${typed}</property>`;
+    const custom = DECL
+      + '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
+      + prop(2, 'Count', '<vt:i4>42</vt:i4>') + prop(3, 'Price', '<vt:r8>1.5</vt:r8>') + prop(4, 'Reviewed', '<vt:bool>true</vt:bool>')
+      + prop(5, 'Due', '<vt:filetime>2020-01-01T00:00:00Z</vt:filetime>') + prop(6, 'Kept', '<vt:i4>1</vt:i4>') + prop(7, 'Big', '<vt:i4>1</vt:i4>')
+      + '</Properties>';
+    const out = writeOfficeMetadata(pkg('docx', { custom }), { custom: { Count: 'about 40', Price: 'n/a', Reviewed: 'yes', Due: 'next week', Kept: ' 7 ', Big: '3000000000' } });
+    const text = packageTexts(out).find((p) => p.name === 'docProps/custom.xml').text;
+    assert.match(text, /name="Count"><vt:lpwstr>about 40<\/vt:lpwstr>/);
+    assert.match(text, /name="Price"><vt:lpwstr>n\/a<\/vt:lpwstr>/);
+    assert.match(text, /name="Reviewed"><vt:lpwstr>yes<\/vt:lpwstr>/);
+    assert.match(text, /name="Due"><vt:lpwstr>next week<\/vt:lpwstr>/);
+    assert.match(text, /name="Kept"><vt:i4> 7 <\/vt:i4>/);
+    assert.match(text, /name="Big"><vt:lpwstr>3000000000<\/vt:lpwstr>/);
+    assert.deepEqual(readOfficeMetadata(out).custom, { Count: 'about 40', Price: 'n/a', Reviewed: 'yes', Due: 'next week', Kept: ' 7 ', Big: '3000000000' });
   });
 
   test('custom: removing every property removes the part', () => {

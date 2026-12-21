@@ -244,6 +244,11 @@ export function toW3cdtf(v) {
     else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) d = new Date(`${s}Z`); // no zone: UTC
     else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.test(s)) d = new Date(s);
     else return null;
+    // Date() moves 29 February 2023 to 1 March and 24:00 to the next day;
+    // such a date is not one the file holds.
+    const [, mo = 1, day = 1, h = 0, mi = 0, sec = 0] = (/^\d{4}(?:-(\d{2})(?:-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}))?)?)?)?/.exec(s) ?? []).map((x) => (x === undefined ? undefined : +x));
+    const days = new Date(Date.UTC(2000 + (+s.slice(0, 4) % 400), mo, 0)).getUTCDate();
+    if (mo < 1 || mo > 12 || day < 1 || day > days || h > 23 || mi > 59 || sec > 59) return null;
   }
   if (!d || Number.isNaN(d.getTime())) return null;
   return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -705,14 +710,15 @@ const shortenMergePaths = (v) => v.replace(MERGE_PATH, (p) => {
 // An Excel data import keeps its source in xl/connections.xml as text, not
 // as a relationship: textPr sourceFile (From Text/CSV), the odcFile and
 // sourceFile of a connection (an .odc data source), webPr url (a web query
-// on a file), and the dbPr / olapPr connection string and command ("...;Data
-// Source=C:\Users\jdoe\Documents\Orders.accdb;..."). The first three are a
-// path as a whole, the last two hold paths among other text. A Power Query
-// connection ("Data Source=$Workbook$") names no file.
+// on a file), the dbPr connection string and command ("...;Data
+// Source=C:\Users\jdoe\Documents\Orders.accdb;...") and the olapPr
+// localConnection, the offline cube file (.cub) an OLAP PivotTable falls back
+// on. The first three are a path as a whole, the others hold paths among
+// other text. A Power Query connection ("Data Source=$Workbook$") names no file.
 const CONN_PARTS = /^xl\/connections\.xml$/i;
 const connTagRe = () => tagRe('connection|dbPr|olapPr|textPr|webPr'); // tagRe is defined further down
 const CONN_PATH_ATTRS = new Set(['sourceFile', 'odcFile', 'url']);
-const CONN_TEXT_ATTRS = new Set(['connection', 'command']);
+const CONN_TEXT_ATTRS = new Set(['connection', 'command', 'localConnection']);
 const connPaths = (k, v) => {
   if (CONN_PATH_ATTRS.has(k)) return v && isLocalTarget(v) ? [v] : [];
   return CONN_TEXT_ATTRS.has(k) ? mergePaths(v) : [];
@@ -1117,11 +1123,12 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
 }
 
 // Pictures in parts matching `re` without their camera data, into
-// `replaced` (lower-case name -> bytes); parts already in `removed` or
-// `replaced` are skipped, and so are those that carry none or can't be read.
-export function cleanPictures(pkg, re, removed, replaced) {
+// `replaced` (name as `keyOf` gives it -> bytes: lower-case in Office, whose
+// part names ignore case; OpenDocument passes the name itself); parts already
+// in `removed` or `replaced` are skipped, and so are those that carry none or can't be read.
+export function cleanPictures(pkg, re, removed, replaced, keyOf = (name) => name.toLowerCase()) {
   for (const e of pkg.zip.entries) {
-    const key = e.name.toLowerCase();
+    const key = keyOf(e.name);
     if (!re.test(e.name) || removed.has(key) || replaced.has(key) || !isPicture(e)) continue;
     let out = null;
     try {
@@ -1719,6 +1726,19 @@ function newCustomRoot() {
 
 const FMTID = '{D5CDD505-2E9C-101B-9397-08002B2CF9AE}';
 
+// A typed property keeps its type only while the new value fits it: Word
+// and Excel say a file with "abc" as a number or "yes" as a yes/no is
+// damaged. Anything else is written as text.
+const INT_RANGE = { i4: 2n ** 31n, int: 2n ** 31n, i8: 2n ** 63n };
+function fitsVt(type, v) {
+  const t = v.trim();
+  if (type in INT_RANGE) return /^[+-]?\d+$/.test(t) && BigInt(t) >= -INT_RANGE[type] && BigInt(t) < INT_RANGE[type];
+  if (type === 'r8' || type === 'r4' || type === 'decimal') return t !== '' && Number.isFinite(Number(t));
+  if (type === 'bool') return /^(?:true|false|1|0)$/.test(t);
+  if (type === 'filetime') return toW3cdtf(t) != null;
+  return true;
+}
+
 function editCustom(root, changes) {
   const props = () => elements(root).filter((c) => localName(c.name) === 'property');
   const rootPrefix = prefixOf(root.name);
@@ -1739,7 +1759,7 @@ function editCustom(root, changes) {
       root.children = root.children.filter((c) => !matches.slice(1).includes(c));
       const typed = elements(p)[0];
       const typeName = typed ? localName(typed.name) : 'lpwstr';
-      const keepType = ['lpwstr', 'lpstr', 'bstr', 'i4', 'i8', 'int', 'r8', 'r4', 'bool', 'filetime', 'decimal'].includes(typeName);
+      const keepType = ['lpwstr', 'lpstr', 'bstr', 'i4', 'i8', 'int', 'r8', 'r4', 'bool', 'filetime', 'decimal'].includes(typeName) && fitsVt(typeName, text);
       const t = keepType && typed ? typed.name : `${vtPrefix}:lpwstr`;
       p.children = [el(t, [], [typeName === 'filetime' && keepType ? (toW3cdtf(text) ?? text) : text], p)];
     } else {
