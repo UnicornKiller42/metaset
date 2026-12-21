@@ -40,5 +40,6 @@ test('the comment name fix renames authors in xl/comments/', () => {
   const c = part(out, 'xl/comments/comment1.xml');
   assert.match(c, /<author>Grace Newauthor<\/author>/);
   assert.match(c, /check the total/);
-  assert.ok(!Buffer.from(out).includes('Olivia Pyman'));
+  // The saved file is deflated: look for the old name in every unpacked part.
+  for (const e of readZip(out).entries) assert.ok(!Buffer.from(e.read()).includes('Olivia Pyman'), `the old name in ${e.name}`);
 });

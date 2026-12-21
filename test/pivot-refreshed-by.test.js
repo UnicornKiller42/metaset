@@ -7,7 +7,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { readOfficeMetadata, writeOfficeMetadata } from '../src/office.js';
 import { readZip, writeZip } from '../src/zip.js';
-import { openFile, hiddenGone } from '../src/ui-formats.js';
+import { openFile, hiddenGone, hiddenNotes } from '../src/ui-formats.js';
 
 const T = { time: 0x6000, date: 0x5a21 };
 const XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
@@ -125,5 +125,13 @@ describe('the name on a pivot table refresh (refreshedBy)', () => {
     assert.equal(note.dropped, true);
     const after = await openFile('sales.xlsx', writeOfficeMetadata(xlsx(), {}));
     assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['name on the pivot table refresh']);
+  });
+
+  test('the note names six people at most and counts the rest', () => {
+    const names = ['Ann', 'Ben', 'Cy', 'Di', 'Ed', 'Flo', 'Gus', 'Hal'];
+    const noteFor = (n) => hiddenNotes([{ type: 'refreshed-by', count: 1, names: names.slice(0, n) }])[0].text;
+    assert.match(noteFor(6), /refreshed it, Ann, Ben, Cy, Di, Ed, Flo\. metaset/);
+    assert.match(noteFor(7), /refreshed it, Ann, Ben, Cy, Di, Ed, Flo and 1 more\. metaset/);
+    assert.match(noteFor(8), /refreshed it, Ann, Ben, Cy, Di, Ed, Flo and 2 more\. metaset/);
   });
 });

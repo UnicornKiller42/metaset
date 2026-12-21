@@ -37,3 +37,8 @@ test('more links still point to files', async () => {
   const text = await noteOf(link('/home/jdoe/a.odt') + link('/home/jdoe/b.odt'));
   assert.match(text, /^2 links in this document point to files on the computer it was made on, such as /);
 });
+
+test('three links name the first two in sorted order, not the third', async () => {
+  const text = await noteOf(link('/home/jdoe/c.odt') + link('/home/jdoe/a.odt') + link('/home/jdoe/b.odt'));
+  assert.equal(text, '3 links in this document point to files on the computer it was made on, such as /home/jdoe/a.odt, /home/jdoe/b.odt, which can show a user name and folder names. “Remove everything” shortens them to the file name.');
+});

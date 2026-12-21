@@ -191,6 +191,14 @@ describe('readZip', () => {
     assert.throws(() => readZip(zip).entries[0].read(), /CRC-32/);
   });
 
+  test('the end record is found behind the longest comment, and with a comment length past the end', () => {
+    const long = buildZip([{ name: 'x.txt', data: 'payload' }], { comment: 'c'.repeat(0xffff) });
+    assert.equal(dec.decode(readZip(long).entries[0].read()), 'payload');
+    const cut = buildZip([{ name: 'x.txt', data: 'payload' }]);
+    cut[cut.length - 2] = 10; // claims a 10-byte comment the file does not have
+    assert.equal(dec.decode(readZip(cut).entries[0].read()), 'payload');
+  });
+
   test('not a zip', () => {
     assert.throws(() => readZip(enc.encode('%PDF-1.7 hello')), /not a ZIP/);
   });
