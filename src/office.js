@@ -451,13 +451,19 @@ const CHANGES_REL = /\/relationships\/changesInfo$/i;
 const CUSTOM_XML_ITEM = /^customXml\/item\d*\.xml$/i;
 const DATA_BINDING_RE = /<(?:[\w.-]+:)?dataBinding(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
 const normId = (id) => String(id ?? '').replace(/[{}\s]/g, '').toLowerCase();
+// Word's bibliography: the sources the document's citations point to, in a
+// part whose root is b:Sources. The authors it names are document content.
+const SOURCES_ROOT = /^\uFEFF?\s*(?:(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<(?:[\w.-]+:)?Sources[\s/>]/;
+const isSources = (text) => text != null && SOURCES_ROOT.test(text) && text.includes('schemas.openxmlformats.org/officeDocument/2006/bibliography');
 
-// The custom XML parts, as [{ name, props, rels, bound }]: props and rels
-// are the names of its properties and relationship parts (or null), bound
-// says whether Word content controls show its data (w:dataBinding with its
-// ds:itemID as w:storeItemID). Without them the controls lose their link
-// to the data, so such a part stays. A binding that names no part, or a
-// Word part metaset can't read, keeps every part.
+// The custom XML parts, as [{ name, props, rels, bound, sources }]: props
+// and rels are the names of its properties and relationship parts (or
+// null), bound says whether the part stays with "Remove everything": Word
+// content controls show its data (w:dataBinding with its ds:itemID as
+// w:storeItemID), or it holds the sources of the citations (sources).
+// Without it the controls lose their link to the data and the citations
+// their sources. A binding that names no part, or a Word part metaset can't
+// read, keeps every part.
 function customXmlItems(pkg) {
   const items = pkg.zip.entries.filter((e) => CUSTOM_XML_ITEM.test(e.name)).map((e) => {
     const slash = e.name.lastIndexOf('/');
@@ -474,7 +480,7 @@ function customXmlItems(pkg) {
     props = props ?? e.name.replace(/item(\d*)\.xml$/i, 'itemProps$1.xml');
     const propsEntry = pkg.get(props);
     const id = propsEntry ? /\sds:itemID\s*=\s*["']([^"']*)["']|\s(?:[\w.-]+:)?itemID\s*=\s*["']([^"']*)["']/.exec(partText(propsEntry)?.text ?? '') : null;
-    return { name: e.name, props: propsEntry ? propsEntry.name : null, rels: relsEntry ? relsEntry.name : null, id: id ? normId(id[1] ?? id[2]) : null, bound: false };
+    return { name: e.name, props: propsEntry ? propsEntry.name : null, rels: relsEntry ? relsEntry.name : null, id: id ? normId(id[1] ?? id[2]) : null, bound: false, sources: isSources(partText(e)?.text) };
   });
   if (!items.length) return items;
   let all = false;
@@ -491,7 +497,7 @@ function customXmlItems(pkg) {
       else all = true;
     }
   }
-  for (const it of items) it.bound = all || (it.id != null && ids.has(it.id));
+  for (const it of items) it.bound = all || it.sources || (it.id != null && ids.has(it.id));
   return items;
 }
 
@@ -606,10 +612,11 @@ function findPeople(pkg, kind, depth = 0) {
     const bound = customXml.filter((it) => it.bound).map((it) => it.name);
     warnings.push({
       type: 'custom-xml',
-      message: `customXml parts (SharePoint and other add-ins) can hold more properties; "Remove everything" leaves out those no content control shows${bound.length ? ` (${bound.length} of ${customXml.length} stay)` : ''}.`,
+      message: `customXml parts (SharePoint and other add-ins) can hold more properties; "Remove everything" leaves out those no content control shows, except the bibliography sources${bound.length ? ` (${bound.length} of ${customXml.length} stay)` : ''}.`,
       parts: customXml.map((it) => it.name),
       names: [],
       bound,
+      sources: customXml.filter((it) => it.sources).map((it) => it.name),
     });
   }
   void kind;
@@ -956,6 +963,7 @@ function embeddedWarnings(pkg, depth, warnings) {
   const xmlDocs = [];
   const xmlItems = [];
   const xmlBound = [];
+  const xmlSources = [];
   const links = localLinks(pkg, warnings).map((l) => ({ ...l, shown: showTarget(l.target) }));
   let ole = 0;
   for (const e of pkg.zip.entries) {
@@ -998,6 +1006,7 @@ function embeddedWarnings(pkg, depth, warnings) {
       xmlDocs.push(e.name, ...(x.docs ?? []).map((d) => `${e.name} > ${d}`));
       xmlItems.push(...x.parts.map((p) => `${e.name} > ${p}`));
       xmlBound.push(...(x.bound ?? []).map((p) => `${e.name} > ${p}`));
+      xmlSources.push(...(x.sources ?? []).map((p) => `${e.name} > ${p}`));
     }
     for (const p of w['embedded-files']?.parts ?? []) others.push(`${e.name} > ${p}`);
     ole += w['embedded-files']?.ole ?? 0;
@@ -1024,10 +1033,11 @@ function embeddedWarnings(pkg, depth, warnings) {
     const docsWith = uniq(xmlDocs.filter((d) => xmlItems.some((p) => p.startsWith(`${d} > customXml/`))));
     out.push({
       type: 'embedded-custom-xml',
-      message: `${xmlItems.length === 1 ? '1 customXml part in an embedded document' : `${xmlItems.length} customXml parts in embedded documents`} (SharePoint and other add-ins) can hold more properties; "Remove everything" leaves out those no content control shows${!xmlBound.length ? '' : xmlItems.length === 1 ? ' (it stays)' : xmlBound.length === 1 ? ' (1 stays)' : ` (${xmlBound.length} stay)`}.`,
+      message: `${xmlItems.length === 1 ? '1 customXml part in an embedded document' : `${xmlItems.length} customXml parts in embedded documents`} (SharePoint and other add-ins) can hold more properties; "Remove everything" leaves out those no content control shows, except the bibliography sources${!xmlBound.length ? '' : xmlItems.length === 1 ? ' (it stays)' : xmlBound.length === 1 ? ' (1 stays)' : ` (${xmlBound.length} stay)`}.`,
       parts: xmlItems,
       names: [],
       bound: xmlBound,
+      sources: xmlSources,
       count: xmlItems.length - xmlBound.length,
       docs: docsWith,
     });
@@ -2085,7 +2095,8 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
   if (everything) dropParts(pkg.zip.entries.filter((e) => CHANGES_PARTS.test(e.name)).map((e) => e.name), CHANGES_REL);
 
   // Custom XML parts, with "Remove everything" (also in an embedded
-  // document): each with its properties, except those content controls show.
+  // document): each with its properties, except those content controls show
+  // and the bibliography sources.
   if (everything) {
     dropParts(customXmlItems(pkg).filter((it) => !it.bound).flatMap((it) => [it.name, ...(it.props ? [it.props] : [])]));
   }

@@ -372,15 +372,14 @@ describe('the page and OpenDocument files', () => {
     assert.match(openErrorText(err, 30), /isn't one of those/);
   });
 
-  test('a flat XML drawing is refused without advice to save it as .odt, .ods or .odp', async () => {
+  test('a flat XML drawing is refused with advice to save it as .odg', async () => {
     const draw = new TextEncoder().encode(`<?xml version="1.0" encoding="UTF-8"?>\n<office:document ${NS} office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.graphics"><office:meta><dc:creator>Jim Roe</dc:creator></office:meta><office:body/></office:document>`);
     for (const name of ['Floor plan.fodg', 'PLAN.FODG', 'drawing.xml']) {
       const err = await openFile(name, draw).then(() => null, (e) => e);
       assert.ok(err instanceof UnsupportedError, name);
       const line = openErrorText(err, draw.length);
       assert.match(line, /flat OpenDocument drawing \(\.fodg\)/, name);
-      assert.match(line, /not drawings \(\.odg\)/, name);
-      assert.match(line, /export it as PDF/, name);
+      assert.match(line, /LibreOffice Draw and save it as \.odg first/, name);
       assert.doesNotMatch(line, /\.odt|\.ods|\.odp/, name);
       assert.doesNotMatch(line, /\bsafe/i, name);
     }
@@ -390,7 +389,7 @@ describe('the page and OpenDocument files', () => {
   });
 
   test('the error for other files names OpenDocument', () => {
-    assert.match(openErrorText(new UnsupportedError('unknown'), 10), /OpenDocument \(\.odt, \.ods, \.odp\)/);
+    assert.match(openErrorText(new UnsupportedError('unknown'), 10), /OpenDocument \(\.odt, \.ods, \.odp, \.odg\)/);
   });
 
   test('the notes for signed and password-protected files', () => {

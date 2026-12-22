@@ -48,8 +48,8 @@ export const OFFICE_FIELDS = [
   { key: 'TotalTime', group: 'other', label: 'Minutes spent editing', tech: 'TotalTime' },
 ];
 
-// OpenDocument (odt, ods, odp): meta.xml, under the Office keys where they
-// mean the same.
+// OpenDocument (odt, ods, odp, odg): meta.xml, under the Office keys where
+// they mean the same.
 export const ODF_FIELDS = [
   { key: 'creator', group: 'who', label: 'Author', tech: 'meta:initial-creator' },
   { key: 'lastModifiedBy', group: 'who', label: 'Last saved by', tech: 'dc:creator' },
@@ -78,7 +78,7 @@ export const showControls = (s) => String(s).replace(/[\u202A-\u202E\u2066-\u206
 // with a day and time (an empty date is still an object with its zone).
 export const isFilled = (v) => (v && typeof v === 'object' ? !!v.local : !!v);
 
-export const fieldsFor = (kind) => (kind === 'pdf' ? PDF_FIELDS : ['odt', 'ods', 'odp'].includes(kind) ? ODF_FIELDS : OFFICE_FIELDS);
+export const fieldsFor = (kind) => (kind === 'pdf' ? PDF_FIELDS : ['odt', 'ods', 'odp', 'odg'].includes(kind) ? ODF_FIELDS : OFFICE_FIELDS);
 
 // The known fields plus one "other" text field for each extra key the
 // file carries (custom keys), in file order.

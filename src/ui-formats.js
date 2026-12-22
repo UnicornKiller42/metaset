@@ -24,12 +24,37 @@ const isPdf = (b) => {
 };
 const isZip = (b) => b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b;
 
-// OpenDocument: .odt, .ods, .odp, their templates (.ott, .ots, .otp) and
-// master documents (.odm). Its first zip entry is "mimetype", stored, so
-// the type shows in the first bytes whatever the file is called.
-const ODF_EXT = /\.(odt|ods|odp|ott|ots|otp|odm)$/i;
-const ODF_KINDS = new Set(['odt', 'ods', 'odp']);
-const ODF_KIND = (name) => (/\.o[dt]s$/i.test(name) ? 'ods' : /\.o[dt]p$/i.test(name) ? 'odp' : 'odt');
+// OpenDocument: .odt, .ods, .odp, .odg (drawings), their templates (.ott,
+// .ots, .otp, .otg) and master documents (.odm, .otm). Its first zip entry
+// is "mimetype", stored, so the type shows in the first bytes whatever the
+// file is called.
+const ODF_EXT = /\.(odt|ods|odp|odg|ott|ots|otp|otg|odm|otm)$/i;
+// Other OpenDocument files, which metaset refuses: what each is, by the
+// end of its type and by its ending.
+const OTHER_ODF = [
+  ['database', 'odb', 'database (.odb)'],
+  ['chart', 'odc', 'chart (.odc)'],
+  ['chart-template', 'otc', 'chart template (.otc)'],
+  ['formula', 'odf', 'formula (.odf)'],
+  ['formula-template', 'otf', 'formula template (.otf)'],
+  ['image', 'odi', 'image (.odi)'],
+  ['image-template', 'oti', 'image template (.oti)'],
+  ['text-web', 'oth', 'HTML template (.oth)'],
+];
+const OTHER_ODF_EXT = /\.(odb|odc|otc|odf|otf|odi|oti|oth)$/i;
+const otherOdf = (type, name) => {
+  const sub = /^application\/vnd\.oasis\.opendocument\.(.+)$/.exec(type ?? '')?.[1];
+  const ext = OTHER_ODF_EXT.exec(name)?.[1].toLowerCase();
+  return OTHER_ODF.find(([s, e]) => (sub ? s === sub : e === ext))?.[2] ?? null;
+};
+export class OtherOdfError extends UnsupportedError {
+  constructor(what) {
+    super('other-odf');
+    this.what = what;
+  }
+}
+const ODF_KINDS = new Set(['odt', 'ods', 'odp', 'odg']);
+const ODF_KIND = (name) => (/\.o[dt]s$/i.test(name) ? 'ods' : /\.o[dt]p$/i.test(name) ? 'odp' : /\.o[dt]g$/i.test(name) ? 'odg' : 'odt');
 const isOdf = (b) => isZip(b) && b.length >= 38 + 35
   && String.fromCharCode(...b.subarray(30, 38)) === 'mimetype'
   && String.fromCharCode(...b.subarray(38, 73)) === 'application/vnd.oasis.opendocument.';
@@ -37,8 +62,7 @@ const isOdf = (b) => isZip(b) && b.length >= 38 + 35
 // Flat OpenDocument: the whole document as one XML file (.fodt, .fods,
 // .fodp, .fodg), which LibreOffice saves for version control. metaset
 // doesn't write those, so they are refused with a way out. A drawing
-// (.fodg) gets its own line: metaset isn't made for drawings (.odg) either,
-// so saving it as the zipped kind wouldn't help.
+// (.fodg) gets its own line, which names LibreOffice Draw and .odg.
 const FLAT_ODF_EXT = /\.fod[tspg]$/i;
 const head = (b) => new TextDecoder().decode(b.subarray(0, 4096));
 const isFlatOdf = (b) => /<office:document[\s>]/.test(head(b));
@@ -52,7 +76,7 @@ export function detectKind(name, bytes) {
   }
   if (isOdf(bytes)) return 'odf';
   if (isZip(bytes) && OFFICE_EXT.test(name)) return 'office';
-  if (ODF_EXT.test(name)) return 'odf';
+  if (ODF_EXT.test(name) || (isZip(bytes) && OTHER_ODF_EXT.test(name))) return 'odf';
   if (/\.pdf$/i.test(name)) return 'pdf';
   if (OFFICE_EXT.test(name)) return 'office';
   if (/\.(doc|xls|ppt)$/i.test(name)) throw new UnsupportedError('old-office');
@@ -258,15 +282,22 @@ const OFFICE_TEXT = {
 };
 
 // Custom XML parts, in the file (lead "The file has") or in documents
-// embedded in it. Parts that content controls show (w:dataBinding) stay,
-// also when removing everything.
+// embedded in it. Parts that content controls show (w:dataBinding) and the
+// bibliography sources (w.sources, also listed in w.bound) stay, also when
+// removing everything.
 function customXmlText(w, lead, where) {
   const n = w.parts?.length ?? 0;
   const bound = Math.min(w.bound?.length ?? 0, n);
+  const sources = Math.min(w.sources?.length ?? 0, bound);
+  const shown = bound - sources;
   const head = `${lead} ${plural(n, 'a custom XML part', '# custom XML parts')}, which add-ins such as SharePoint use to store their own data, and ${plural(n, 'it', 'they')} can hold names or other details.`;
   if (!bound) return `${head} “Remove everything” leaves ${plural(n, 'it', 'them')} out; other saves keep ${plural(n, 'it', 'them')} as ${plural(n, 'it is', 'they are')}.`;
-  if (bound === n) return `${head} Content controls in ${where} show ${plural(n, 'its', 'their')} data, so metaset keeps ${plural(n, 'it', 'them')} as ${plural(n, 'it is', 'they are')}, also when you remove everything.`;
-  return `${head} “Remove everything” leaves out ${n - bound} of them; metaset keeps ${bound === 1 ? 'the other' : `the other ${bound}`}, because content controls in ${where} show ${plural(bound, 'its', 'their')} data.`;
+  // Why the kept parts stay.
+  const why = !sources ? `content controls in ${where} show ${plural(bound, 'its', 'their')} data`
+    : !shown ? `${plural(bound, 'it holds', 'they hold')} the sources of the citations in ${where}`
+    : `content controls in ${where} show the data of ${plural(shown, 'one', '#')} and ${plural(sources, 'one holds', '# hold')} the sources of its citations`;
+  if (bound === n) return `${head} ${why[0].toUpperCase()}${why.slice(1)}, so metaset keeps ${plural(n, 'it', 'them')} as ${plural(n, 'it is', 'they are')}, also when you remove everything.`;
+  return `${head} “Remove everything” leaves out ${n - bound} of them; metaset keeps ${bound === 1 ? 'the other' : `the other ${bound}`}, because ${why}.`;
 }
 
 // An unreadable properties part: kept as it is until a property in it
@@ -647,6 +678,12 @@ async function openOdf(name, bytes) {
   const odf = await loadOdf();
   if (!odf) throw new OfficeComingSoon();
   const m = odf.readOdfMetadata(bytes);
+  // Only text documents, spreadsheets, presentations and drawings: another
+  // OpenDocument type, or a file without one under another ending, is
+  // refused rather than opened as a text document.
+  if (!m.kind && (m.type?.startsWith('application/vnd.oasis.opendocument.') || !ODF_EXT.test(name))) {
+    throw new OtherOdfError(otherOdf(m.type, name));
+  }
   const kind = m.kind ?? ODF_KIND(name);
   return {
     kind,
@@ -675,9 +712,12 @@ export function openErrorText(err, size) {
     return 'This is a flat OpenDocument file (.fodt, .fods or .fodp), the whole document saved as one XML file. metaset works with the usual zipped kind. Open it in LibreOffice and save it as .odt, .ods or .odp first.';
   }
   if (err instanceof UnsupportedError && err.message === 'flat-odg') {
-    return "This is a flat OpenDocument drawing (.fodg), the whole drawing saved as one XML file. metaset works with OpenDocument text documents, spreadsheets and presentations, not drawings (.odg). If a PDF of it will do, open it in LibreOffice Draw, export it as PDF and open that PDF here.";
+    return 'This is a flat OpenDocument drawing (.fodg), the whole drawing saved as one XML file. metaset works with the usual zipped kind. Open it in LibreOffice Draw and save it as .odg first.';
   }
-  if (err instanceof UnsupportedError) return "metaset works with PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) and OpenDocument (.odt, .ods, .odp) files. This file isn't one of those.";
+  if (err instanceof OtherOdfError) {
+    return `${err.what ? `This is an OpenDocument ${err.what}.` : "This is a kind of OpenDocument file metaset doesn't work with."} metaset works with OpenDocument text documents, spreadsheets, presentations and drawings (.odt, .ods, .odp and .odg), not with this kind of file.`;
+  }
+  if (err instanceof UnsupportedError) return "metaset works with PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx) and OpenDocument (.odt, .ods, .odp, .odg) files. This file isn't one of those.";
   // A part or stream that unpacks to more than metaset holds in memory: the
   // file is too large for it, not damaged, and the error's own line says
   // which part and how far. Matched by name, so zip.js isn't loaded for it.
@@ -734,11 +774,12 @@ const KIND_EXT = {
   docx: /^(docx|docm|dotx|dotm)$/i,
   xlsx: /^(xlsx|xlsm|xltx|xltm)$/i,
   pptx: /^(pptx|pptm|potx|potm|ppsx|ppsm)$/i,
-  odt: /^(odt|ott|odm)$/i,
+  odt: /^(odt|ott|odm|otm)$/i,
   ods: /^(ods|ots)$/i,
   odp: /^(odp|otp)$/i,
+  odg: /^(odg|otg)$/i,
 };
-const DOC_EXT = /^(pdf|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm|doc|xls|ppt|odt|ods|odp|ott|ots|otp|odm)$/i;
+const DOC_EXT = /^(pdf|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm|doc|xls|ppt|odt|ods|odp|odg|ott|ots|otp|otg|odm|otm)$/i;
 
 export function saveName(name, kind) {
   // Trailing dots and spaces are dropped (Windows drops them anyway), and a

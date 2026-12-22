@@ -25,7 +25,7 @@ function h(tag, attrs = {}, ...children) {
 
 const KIND_NAMES = {
   pdf: 'PDF', docx: 'Word document', xlsx: 'Excel workbook', pptx: 'PowerPoint presentation',
-  odt: 'OpenDocument text', ods: 'OpenDocument spreadsheet', odp: 'OpenDocument presentation',
+  odt: 'OpenDocument text', ods: 'OpenDocument spreadsheet', odp: 'OpenDocument presentation', odg: 'OpenDocument drawing',
 };
 const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 

@@ -1,4 +1,4 @@
-// OpenDocument (ODT, ODS, ODP) metadata: meta.xml, plus what else in the
+// OpenDocument (ODT, ODS, ODP, ODG) metadata: meta.xml, plus what else in the
 // package can name someone: the printer in settings.xml, the thumbnail,
 // camera data in pictures, and the names on comments and tracked changes.
 //
@@ -24,10 +24,13 @@ const NS = {
   dc: 'http://purl.org/dc/elements/1.1/',
   xlink: 'http://www.w3.org/1999/xlink',
 };
+// The types metaset works with. Any other OpenDocument type (a database,
+// a chart, a formula...) has no kind, and the page refuses it.
 const MIME_KIND = [
-  [/^application\/vnd\.oasis\.opendocument\.text(?:-template|-master)?$/, 'odt'],
+  [/^application\/vnd\.oasis\.opendocument\.text(?:-template|-master|-master-template)?$/, 'odt'],
   [/^application\/vnd\.oasis\.opendocument\.spreadsheet(?:-template)?$/, 'ods'],
   [/^application\/vnd\.oasis\.opendocument\.presentation(?:-template)?$/, 'odp'],
+  [/^application\/vnd\.oasis\.opendocument\.graphics(?:-template)?$/, 'odg'],
 ];
 
 // Field key -> [prefix, local name] of its element in office:meta.
@@ -97,12 +100,15 @@ function openOdf(bytes) {
     if (err instanceof ZipLimitError) throw err;
   }
   const manifest = pkg.get(MANIFEST);
-  if (!/^application\/vnd\.oasis\.opendocument\./.test(mimetype ?? '') && !manifest) {
+  if (!ODF_TYPE.test(mimetype ?? '') && !manifest) {
     throw new OfficeError('not an OpenDocument file (no mimetype or manifest)');
   }
   pkg.mimetype = mimetype;
-  pkg.kind = MIME_KIND.find(([re]) => re.test(mimetype ?? ''))?.[1] ?? null;
   pkg.manifest = manifest ? readText(manifest) : null;
+  // The package's type: its mimetype entry, or without one the manifest's
+  // entry for the package itself ("/").
+  pkg.type = ODF_TYPE.test(mimetype ?? '') ? mimetype : rootType(pkg.manifest ?? '') ?? mimetype;
+  pkg.kind = MIME_KIND.find(([re]) => re.test(pkg.type ?? ''))?.[1] ?? null;
   pkg.encrypted = encryptedParts(pkg.manifest ?? '');
   return pkg;
 }
@@ -125,6 +131,21 @@ const startTag = (local) => `<((?:[\\w.-]+:)?)${local}(?=[\\s/>])${ATTRS}`;
 const elementRe = (local) => new RegExp(`${startTag(local)}(?:/>|>([\\s\\S]*?)</\\1${local}\\s*>)`, 'g');
 const FILE_ENTRY = elementRe('file-entry');
 const fullPath = (attrs) => /(?:^|\s)(?:[\w.-]+:)?full-path\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+
+const ODF_TYPE = /^application\/vnd\.oasis\.opendocument\./;
+const mediaType = (attrs) => /(?:^|\s)(?:[\w.-]+:)?media-type\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+
+// The media type the manifest gives the package itself, or null.
+function rootType(manifest) {
+  for (const m of manifest.matchAll(FILE_ENTRY)) {
+    const p = fullPath(m[2]);
+    if (!p || unescapeXml(p[1] ?? p[2]) !== '/') continue;
+    const t = mediaType(m[2]);
+    const v = t ? unescapeXml(t[1] ?? t[2]).trim() : '';
+    return ODF_TYPE.test(v) ? v : null;
+  }
+  return null;
+}
 
 // Parts the manifest lists with encryption data: password-protected.
 function encryptedParts(manifest) {
@@ -549,7 +570,7 @@ export function readOdfMetadata(bytes) {
   const locked = [...pkg.encrypted].filter((n) => n !== 'meta.xml');
   if (locked.length) warnings.push({ type: 'odf-encrypted', message: 'The file is password-protected; its text, comments and tracked changes can\'t be read.', parts: locked, names: [] });
 
-  return { kind: pkg.kind, mimetype: pkg.mimetype, values, extra, hasMeta: !!metaEntry, warnings };
+  return { kind: pkg.kind, mimetype: pkg.mimetype, type: pkg.type, values, extra, hasMeta: !!metaEntry, warnings };
 }
 
 // ---------------------------------------------------------------- write
