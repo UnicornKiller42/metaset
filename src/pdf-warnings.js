@@ -74,6 +74,9 @@ const uniq = (a) => [...new Set(a.filter((x) => x != null && x !== ''))];
 export const PATH_ACTIONS = new Set(['Launch', 'GoToR', 'ImportData']);
 export const FILESPEC_KEYS = ['UF', 'F', 'DOS', 'Mac', 'Unix'];
 export const isLocalPdfPath = (t) => isLocalTarget(t) || /^\/[A-Za-z]\//.test(t);
+// A Launch action's Windows folder or argument without the double quotes a
+// command line puts around a path with a space in it.
+export const unquote = (t) => /^"(.*)"$/s.exec(t)?.[1] ?? t;
 
 // The local paths an action names, as text: [] when none.
 export function actionPaths(doc, a) {
@@ -98,8 +101,8 @@ export function actionPaths(doc, a) {
   spec(a.get('F'));
   const win = doc.resolve(a.get('Win'));
   // Its Windows parameters: the program (/F), the folder to start in (/D)
-  // and the file to open (/P).
-  if (win instanceof PDFDict) out.push(text(win.get('F')), text(win.get('D')), text(win.get('P')));
+  // and the file to open (/P), the last two quoted when they hold a space.
+  if (win instanceof PDFDict) out.push(text(win.get('F')), unquote(text(win.get('D'))), unquote(text(win.get('P'))));
   return out.filter((t) => t && isLocalPdfPath(t));
 }
 
@@ -112,11 +115,12 @@ export function descPath(doc, fs) {
   return t && isLocalPdfPath(t) ? t : '';
 }
 
-// Local paths in the actions of links and other annotations, and of
-// bookmarks, each action once, and in the descriptions of the file
-// specifications of actions, attached files and file attachment
-// annotations, each once: { count: the actions and descriptions,
-// descriptions, paths }.
+// Local paths in the actions of links and other annotations (/A, /AA), of
+// bookmarks, of pages (/AA) and of the document (/OpenAction, /AA), with
+// the /Next actions they chain to, each action once, and in the
+// descriptions of the file specifications of actions, attached files and
+// file attachment annotations, each once: { count: the actions and
+// descriptions, descriptions, paths }.
 function localFileLinks(doc, catalog, pages) {
   const paths = [];
   let count = 0;
@@ -133,8 +137,8 @@ function localFileLinks(doc, catalog, pages) {
     descriptions++;
     paths.push(t);
   };
-  const action = (v) => {
-    if (v == null) return;
+  const action = (v, depth = 0) => {
+    if (v == null || depth > MAX_DEPTH) return;
     const key = v instanceof PDFRef ? v.key : doc.resolve(v);
     if (seen.has(key) || --budget < 0) return;
     seen.add(key);
@@ -142,16 +146,28 @@ function localFileLinks(doc, catalog, pages) {
     if (found.length) count++;
     paths.push(...found);
     const a = doc.resolve(v);
-    if (a instanceof PDFDict && PATH_ACTIONS.has(a.nameOf('S'))) spec(a.get('F'));
+    if (!(a instanceof PDFDict)) return;
+    if (PATH_ACTIONS.has(a.nameOf('S'))) spec(a.get('F'));
+    const next = doc.resolve(a.get('Next'));
+    if (Array.isArray(next)) for (const x of next) action(x, depth + 1);
+    else if (next) action(a.get('Next'), depth + 1);
   };
+  const more = (d) => {
+    const aa = doc.resolve(d.get('AA'));
+    if (aa instanceof PDFDict) for (const k of aa.keys()) action(aa.get(k));
+  };
+  action(catalog.get('OpenAction'));
+  more(catalog);
   for (const p of pages) {
     if (budget < 0) break;
+    more(p);
     const annots = doc.resolve(p.get('Annots'));
     if (!Array.isArray(annots)) continue;
     for (const r of annots) {
       const a = doc.resolve(r);
       if (!(a instanceof PDFDict)) continue;
       action(a.get('A'));
+      more(a);
       if (a.nameOf('Subtype') === 'FileAttachment') spec(a.get('FS'));
     }
   }

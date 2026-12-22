@@ -24,7 +24,7 @@ import {
 import { DATE_STYLES, decodeText, encodeText, isOddPdfDate, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
 import { markFresh } from './verify.js';
-import { FILESPEC_KEYS, MARKUP, PATH_ACTIONS, imagePayload, isLocalPdfPath, pdfWarnings } from './pdf-warnings.js';
+import { FILESPEC_KEYS, MARKUP, PATH_ACTIONS, imagePayload, isLocalPdfPath, pdfWarnings, unquote } from './pdf-warnings.js';
 import { isLocalTarget, shortTarget } from './local-paths.js';
 import { stripImageData } from './image-meta.js';
 
@@ -968,18 +968,22 @@ export function writeMetadata(bytes, changes = {}) {
   // winParams: a Launch action's Windows parameters, whose /P (the file to
   // open) is shortened too and whose /D (the folder to start in) goes: a
   // folder has no file name, and its last part can be the user's name.
+  // Both may be in the double quotes of a command line (quoted), which the
+  // file name keeps.
   const pathSpecs = new Set();
   const winParams = new Set();
-  const shortPath = (x, uri) => {
+  const shortPath = (x, uri, quoted = false) => {
     const v = doc.resolve(x);
     if (!(v instanceof PDFString)) return null;
     const t = decodeText(v.bytes).replace(/\0+$/, '').trim();
-    return t && (uri ? isLocalTarget(t) : isLocalPdfPath(t)) ? encodeText(shortTarget(t, uri)) : null;
+    const p = quoted ? unquote(t) : t;
+    const q = p === t ? '' : '"';
+    return p && (uri ? isLocalTarget(p) : isLocalPdfPath(p)) ? encodeText(`${q}${shortTarget(p, uri)}${q}`) : null;
   };
   const shortPaths = (v) => {
     const out = new Map();
-    const set = (k, x, uri) => {
-      const n = shortPath(x, uri);
+    const set = (k, x, uri, quoted) => {
+      const n = shortPath(x, uri, quoted);
       if (n) out.set(k, n);
     };
     const s = v.nameOf('S');
@@ -996,8 +1000,8 @@ export function writeMetadata(bytes, changes = {}) {
     }
     if (pathSpecs.has(v)) for (const k of FILESPEC_KEYS) set(k, v.get(k), false);
     if (winParams.has(v)) {
-      set('P', v.get('P'), false);
-      if (shortPath(v.get('D'), false)) out.set('D', null);
+      set('P', v.get('P'), false, true);
+      if (shortPath(v.get('D'), false, true)) out.set('D', null);
     }
     // A file specification's description, where some apps put the path.
     if (v.has('Desc') && (pathSpecs.has(v) || isName(v.get('Type'), 'Filespec') || v.has('EF'))) set('Desc', v.get('Desc'), false);

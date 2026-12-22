@@ -394,11 +394,12 @@ const AUTHOR_FIELD = /<((?:[\w.-]+:)?)(author-name|author-initials|sender-[\w-]+
 
 // Links to files on the author's computer or network in content.xml and
 // styles.xml (and those of embedded objects): hyperlinks, linked pictures,
-// objects and plug-ins, linked sections, and the sources of linked sheets
-// and cell ranges. Their xlink:href is reported and "Remove everything"
-// shortens it to the file name, as for Office links. Links inside the
-// package (Pictures/..., ./Object 1) and web links stay.
-const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source|background-image|fill-image)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+// objects and plug-ins, linked sections, the sources of linked sheets
+// and cell ranges, click actions ("Go to document", an event-listener) and
+// the areas of image maps. Their xlink:href is reported and "Remove
+// everything" shortens it to the file name, as for Office links. Links
+// inside the package (Pictures/..., ./Object 1), macros and web links stay.
+const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source|background-image|fill-image|event-listener|area-rectangle|area-circle|area-polygon)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
 // Pictures: draw:image, and in styles a background (style:background-image)
 // or fill bitmap (draw:fill-image) linked instead of embedded. A '#' in
 // their path is part of a file name.
