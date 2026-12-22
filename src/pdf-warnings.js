@@ -97,7 +97,9 @@ export function actionPaths(doc, a) {
   };
   spec(a.get('F'));
   const win = doc.resolve(a.get('Win'));
-  if (win instanceof PDFDict) out.push(text(win.get('F')));
+  // Its Windows parameters: the program (/F), the folder to start in (/D)
+  // and the file to open (/P).
+  if (win instanceof PDFDict) out.push(text(win.get('F')), text(win.get('D')), text(win.get('P')));
   return out.filter((t) => t && isLocalPdfPath(t));
 }
 

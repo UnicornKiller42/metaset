@@ -965,7 +965,11 @@ export function writeMetadata(bytes, changes = {}) {
   // URI, or the file specification of a Launch, GoToR or ImportData action)
   // keeps only the file name, as in Office files. pathSpecs: the file
   // specifications such actions name, shortened when they are copied.
+  // winParams: a Launch action's Windows parameters, whose /P (the file to
+  // open) is shortened too and whose /D (the folder to start in) goes: a
+  // folder has no file name, and its last part can be the user's name.
   const pathSpecs = new Set();
+  const winParams = new Set();
   const shortPath = (x, uri) => {
     const v = doc.resolve(x);
     if (!(v instanceof PDFString)) return null;
@@ -985,9 +989,16 @@ export function writeMetadata(bytes, changes = {}) {
       if (f instanceof PDFString) set('F', f, false);
       else if (f instanceof PDFDict) pathSpecs.add(f);
       const win = doc.resolve(v.get('Win'));
-      if (win instanceof PDFDict) pathSpecs.add(win);
+      if (win instanceof PDFDict) {
+        pathSpecs.add(win);
+        winParams.add(win);
+      }
     }
     if (pathSpecs.has(v)) for (const k of FILESPEC_KEYS) set(k, v.get(k), false);
+    if (winParams.has(v)) {
+      set('P', v.get('P'), false);
+      if (shortPath(v.get('D'), false)) out.set('D', null);
+    }
     // A file specification's description, where some apps put the path.
     if (v.has('Desc') && (pathSpecs.has(v) || isName(v.get('Type'), 'Filespec') || v.has('EF'))) set('Desc', v.get('Desc'), false);
     return out;
@@ -1020,7 +1031,7 @@ export function writeMetadata(bytes, changes = {}) {
       const shortened = removeAll ? shortPaths(v) : null;
       for (const [k, x] of v.map) {
         if (shortened?.has(k)) {
-          out.set(k, shortened.get(k));
+          if (shortened.get(k)) out.set(k, shortened.get(k)); // null: left out
           continue;
         }
         if (k === 'Metadata' && !keepNestedXmp) continue;

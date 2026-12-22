@@ -377,7 +377,11 @@ const AUTHOR_FIELD = /<((?:[\w.-]+:)?)(author-name|author-initials|sender-[\w-]+
 // and cell ranges. Their xlink:href is reported and "Remove everything"
 // shortens it to the file name, as for Office links. Links inside the
 // package (Pictures/..., ./Object 1) and web links stay.
-const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source|background-image|fill-image)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+// Pictures: draw:image, and in styles a background (style:background-image)
+// or fill bitmap (draw:fill-image) linked instead of embedded. A '#' in
+// their path is part of a file name.
+const PICTURE_TAGS = new Set(['image', 'background-image', 'fill-image']);
 const HREF_ATTR = /(\s)((?:[\w.-]+:)?href)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
 const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
 const linkParts = (name) => NAME_PARTS.test(name) || OBJECT_NAME_PARTS.test(name);
@@ -386,14 +390,14 @@ function localHrefs(text) {
   for (const m of text.matchAll(LINK_TAG)) {
     for (const a of m[0].matchAll(HREF_ATTR)) {
       const v = unescapeXml(a[4] ?? a[5]);
-      if (v && isLocalTarget(v)) out.push({ target: v, picture: m[1] === 'image' });
+      if (v && isLocalTarget(v)) out.push({ target: v, picture: PICTURE_TAGS.has(m[1]) });
     }
   }
   return out;
 }
 const shortenHrefs = (text) => text.replace(LINK_TAG, (tag, local) => tag.replace(HREF_ATTR, (whole, sp, qname, eq, dq, sq) => {
   const v = unescapeXml(dq ?? sq);
-  return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, local !== 'image'))}"` : whole;
+  return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, !PICTURE_TAGS.has(local)))}"` : whole;
 }));
 
 const withoutPrinter = (text) => text.replace(CONFIG_ITEM, (whole, _p, attrs, value) => (isPrinterItem(attrs, value) ? '' : whole));

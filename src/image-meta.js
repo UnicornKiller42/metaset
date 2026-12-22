@@ -590,6 +590,12 @@ const TIFF_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8,
 // DocumentName, ImageDescription, Make, Model, PageName, Software, DateTime,
 // Artist, HostComputer, Copyright, and Windows' XPTitle to XPSubject.
 const TIFF_TEXT = new Set([269, 270, 271, 272, 285, 305, 306, 315, 316, 33432, 0x9c9b, 0x9c9c, 0x9c9d, 0x9c9e, 0x9c9f]);
+// DNG tags that name the camera or the raw file the picture was made from:
+// UniqueCameraModel, LocalizedCameraModel, CameraSerialNumber, RawDataUniqueID,
+// DNGPrivateData (a copy of the maker note), OriginalRawFileName and
+// OriginalRawFileData (that file whole, with its own metadata). The DNG
+// version and the colour and calibration tags stay.
+const TIFF_DNG = new Set([50708, 50709, 50735, 50740, 50781, 50827, 50828]);
 const TIFF_BLOB = { 700: 'XMP', 33723: 'IPTC', 34377: 'Photoshop' };
 const TIFF_EXIF = 34665;
 const TIFF_GPS = 34853;
@@ -663,7 +669,7 @@ function walkTiff(d) {
     for (let n = 0; n < count; n++) {
       const x = entry(at, n);
       let label = null;
-      if (kind === 'image') label = TIFF_TEXT.has(x.tag) || x.tag === TIFF_GPS ? 'EXIF' : TIFF_BLOB[x.tag] ?? null;
+      if (kind === 'image') label = TIFF_TEXT.has(x.tag) || TIFF_DNG.has(x.tag) || x.tag === TIFF_GPS ? 'EXIF' : TIFF_BLOB[x.tag] ?? null;
       else if (kind === 'exif') label = EXIF_PLAIN.has(x.tag) ? null : 'EXIF';
       if (label) {
         drop.add(n);
