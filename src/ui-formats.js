@@ -526,6 +526,25 @@ export function fixOptions(kind, fixes, author = '') {
   return out;
 }
 
+// What a save does to names that come with no fix of their own. A Word
+// list of people (word/people.xml) takes the new name of each person whose
+// comments or tracked changes get one, without their account IDs, and an
+// Excel list of people in threaded comments (xl/persons) takes the new
+// comment name for everyone, so the note says so when that fix is offered.
+// Other names (an Excel revision history, personal views) stay.
+const DONT_CHANGE = " metaset doesn't change those, so remove or resolve them in the app before you send the file.";
+function peopleAdvice(w, warnings, kind) {
+  const offered = (...types) => (warnings ?? []).some((x) => types.includes(x.type) && fixFor(x, kind));
+  const parts = w.parts ?? [];
+  if (w.type === 'people' && parts.some((p) => /^word\/(?:glossary\/)?people\.xml$/i.test(p)) && offered('comment-authors', 'tracked-change-authors')) {
+    return " If you change the name on the comments or tracked changes, this list takes the new name in place of theirs and loses their account IDs. metaset doesn't change anyone else on it, so remove or resolve them in the app before you send the file.";
+  }
+  if (w.type === 'people' && parts.some((p) => /^xl\/persons\//i.test(p)) && offered('comment-authors')) {
+    return ' If you change the name on the comments, this list takes the new name in place of every name on it.';
+  }
+  return DONT_CHANGE;
+}
+
 /** [{ type, text, dropped, fix }] for the warnings the UI shows, Office and PDF alike. */
 export function hiddenNotes(warnings, kind = 'office') {
   const out = [];
@@ -545,7 +564,7 @@ export function hiddenNotes(warnings, kind = 'office') {
       const names = (w.names ?? []).slice(0, 6);
       const fix = fixFor(w, kind);
       const advice = ODF_KINDS.has(kind) ? ' “Remove everything” puts “Author” in their place.'
-        : fix ? '' : " metaset doesn't change those, so remove or resolve them in the app before you send the file.";
+        : fix ? '' : peopleAdvice(w, warnings, kind);
       withFix(w, { type: w.type, text: `${PEOPLE_TEXT[w.type]}${names.length ? `: ${names.join(', ')}` : ''}.${advice}` });
     } else if (kind !== 'pdf' && GROUPED.has(w.type)) {
       if (grouped.has(w.type)) continue;

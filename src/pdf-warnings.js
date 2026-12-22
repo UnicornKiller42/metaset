@@ -503,9 +503,16 @@ function imageFindings(doc, pages) {
       }
     }
   };
+  // A page without /Resources takes them from the page tree above it.
+  const resourcesOf = (p) => {
+    for (let d = p, i = 0; d instanceof PDFDict && i < MAX_DEPTH; d = doc.resolve(d.get('Parent')), i++) {
+      if (d.has('Resources')) return d.get('Resources');
+    }
+    return null;
+  };
   let budget = MAX_NODES;
   for (const p of pages) {
-    visitResources(p.get('Resources'), 0);
+    visitResources(resourcesOf(p), 0);
     const thumb = p.get('Thumb');
     const t = doc.resolve(thumb);
     if (t instanceof PDFStream) inData(t, thumb instanceof PDFRef ? thumb.key : `${camera.size}#thumb`);

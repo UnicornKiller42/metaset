@@ -890,7 +890,9 @@ export function writeMetadata(bytes, changes = {}) {
         modifyDate: iso('ModDate'),
         metadataDate: iso('ModDate'),
         ...xmpIdValues,
-        custom,
+        // PDF/A takes XMP properties only from its own schemas or described
+        // extensions: custom keys stay in Info alone, which PDF/A allows.
+        custom: pdfaid ? {} : custom,
         pdfaid,
         pdfuaid,
       })

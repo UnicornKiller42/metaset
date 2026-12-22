@@ -126,9 +126,10 @@ export function textForms(value) {
   if (value.length >= 3 && /[&<>"']/.test(value)) for (const x of xmlEscapes(value)) out.add(utf8(x));
   // Literal-string escapes, for the byte forms a PDF text string takes.
   // As short a value would match any escape. Plain ASCII too: as UTF-16BE
-  // it has a zero byte before each character, written \000.
+  // it has a zero byte before each character, written \000 (after it in
+  // UTF-16LE, which some writers use and metaset copies as it is).
   if (value.length >= 3) {
-    const lits = [utf16be(value)];
+    const lits = [utf16be(value), utf16le(value)];
     if (/^[\x00-\xff]*$/.test(value)) lits.push(value);
     if (doc !== null && doc !== value) lits.push(doc);
     for (const b of lits) for (const x of pdfLiterals(b)) out.add(x);
