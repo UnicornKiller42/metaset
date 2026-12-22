@@ -85,11 +85,11 @@ function mixedPdf(links, descs) {
 
 describe('the report message for links and file descriptions', () => {
   const cases = [
-    [1, 0, /^1 link points to files on the computer this was made on \(/],
+    [1, 0, /^1 link points to a file on the computer this was made on \(/],
     [2, 0, /^2 links point to files on the computer this was made on \(/],
     [0, 1, /^1 file description names a file on the computer this was made on \(/],
     [0, 2, /^2 file descriptions name files on the computer this was made on \(/],
-    [1, 1, /^1 link points to files and 1 file description names a file on the computer this was made on \(/],
+    [1, 1, /^1 link points to a file and 1 file description names a file on the computer this was made on \(/],
     [2, 2, /^2 links point to files and 2 file descriptions name files on the computer this was made on \(/],
   ];
   for (const [links, descs, re] of cases) {

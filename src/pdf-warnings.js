@@ -591,7 +591,7 @@ export function pdfWarnings(doc) {
     const targets = uniq(paths.map(showTarget)).sort();
     const links = n - descriptions;
     const what = [
-      links && (links === 1 ? '1 link points to files' : `${links} links point to files`),
+      links && (links === 1 ? '1 link points to a file' : `${links} links point to files`),
       descriptions && (descriptions === 1 ? '1 file description names a file' : `${descriptions} file descriptions name files`),
     ].filter(Boolean).join(' and ');
     warnings.push({

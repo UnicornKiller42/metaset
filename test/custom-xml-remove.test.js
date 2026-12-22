@@ -183,3 +183,12 @@ test('custom XML parts two levels down are reported and go with Remove everythin
   const out = writeOfficeMetadata(bytes, {}, { removeAll: true });
   assert.equal(readOfficeMetadata(out).warnings.find((x) => x.type === 'embedded-custom-xml'), undefined);
 });
+
+test('the report message counts one part in an embedded document as one', () => {
+  const strip = (bytes) => writeZip(readZip(bytes).entries.filter((e) => !/^customXml\//.test(e.name)).map((e) => ({ name: e.name, data: e.read(), method: 8, ...T })));
+  const bytes = strip(docx('<w:p/>', [['word/embeddings/Inner.docx', docx(bound())]]));
+  const message = (b) => readOfficeMetadata(b).warnings.find((x) => x.type === 'embedded-custom-xml').message;
+  assert.match(message(bytes), /^2 customXml parts in embedded documents .*\(1 stays\)\.$/);
+  const out = writeOfficeMetadata(bytes, {}, { removeAll: true });
+  assert.match(message(out), /^1 customXml part in an embedded document \(SharePoint and other add-ins\) can hold more properties; .*\(it stays\)\.$/);
+});

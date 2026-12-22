@@ -361,6 +361,17 @@ const OFFICE_TEXT = /^(?:word\/(?:document|header\d*|footer\d*|footnotes|endnote
 const OFFICE_FONT = /^(?:word\/fonts\/[^/]+|ppt\/fonts\/[^/]+|.+\.odttf)$/i;
 const zipKind = (name) => (OFFICE_TEXT.test(name) ? 'text' : OFFICE_FONT.test(name) ? 'font' : null);
 
+// A body part as [markup, text]: its tags (with the attribute values in
+// them, such as a tracked change's author or a picture's alt text) and its
+// character data, each tag replaced by '<', which the text itself never
+// holds. Only the text is what the document says. null for a part in
+// UTF-16, where a '<' byte can be half of a character: it stays whole.
+// One pass each, with no list of pieces, as a worksheet can be very large.
+function splitMarkup(s) {
+  if (/^(?:\xff\xfe|\xfe\xff)|\x00/.test(s.slice(0, 64))) return null;
+  return [s.replace(/(^|>)[^<]+/g, '$1'), s.replace(/<[^>]*>?/g, '<')];
+}
+
 export const zipEntries = (bytes, limits) => [...eachZipEntry(bytes, limits)];
 
 const isZip = (b) => b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
@@ -469,8 +480,13 @@ function* eachPart(bytes, limits = {}, report = {}) {
     yield* cut(without(src, tagged.map((e) => [e.start, e.end]).sort((x, y) => x[0] - y[0])));
     // Raw bytes of a tagged entry that its text does not hold (a damaged
     // entry, bytes after its deflate stream) count as anywhere else.
+    // A body part's markup counts as anywhere else, its text as 'text'.
     for (const e of zipParts(bytes, limits, report)) {
-      if (e.text != null) yield* cut([e.text], zipKind(e.name));
+      const split = e.text != null && zipKind(e.name) === 'text' ? splitMarkup(e.text) : null;
+      if (split) {
+        yield* cut([split[0]]);
+        yield* cut([split[1]], 'text');
+      } else if (e.text != null) yield* cut([e.text], zipKind(e.name));
       if (e.rest && zipKind(e.name)) yield* cut([e.rest]);
     }
     return;

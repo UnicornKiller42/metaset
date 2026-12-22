@@ -153,7 +153,7 @@ describe('paths pictures keep from the file they were inserted from', () => {
     ]);
     const links = byType(readOfficeMetadata(input).warnings)['local-file-links'];
     assert.equal(links.count, 2);
-    assert.match(links.message, /^1 link points to files and 1 picture keeps the path of the file it was inserted from/);
+    assert.match(links.message, /^1 link points to a file and 1 picture keeps the path of the file it was inserted from/);
   });
 });
 

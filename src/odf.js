@@ -508,7 +508,7 @@ export function readOdfMetadata(bytes) {
       const n = links.length;
       const pictures = links.filter((l) => l.picture).length;
       const what = [
-        n > pictures && `${n - pictures === 1 ? '1 link points' : `${n - pictures} links point`} to files`,
+        n > pictures && (n - pictures === 1 ? '1 link points to a file' : `${n - pictures} links point to files`),
         pictures && `${pictures === 1 ? '1 picture keeps the path of the file it was' : `${pictures} pictures keep the paths of the files they were`} inserted from`,
       ].filter(Boolean).join(' and ');
       warnings.push({

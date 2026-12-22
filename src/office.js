@@ -1024,7 +1024,7 @@ function embeddedWarnings(pkg, depth, warnings) {
     const docsWith = uniq(xmlDocs.filter((d) => xmlItems.some((p) => p.startsWith(`${d} > customXml/`))));
     out.push({
       type: 'embedded-custom-xml',
-      message: `${xmlItems.length} customXml parts in embedded documents (SharePoint and other add-ins) can hold more properties; "Remove everything" leaves out those no content control shows${xmlBound.length ? ` (${xmlBound.length} stay)` : ''}.`,
+      message: `${xmlItems.length === 1 ? '1 customXml part in an embedded document' : `${xmlItems.length} customXml parts in embedded documents`} (SharePoint and other add-ins) can hold more properties; "Remove everything" leaves out those no content control shows${!xmlBound.length ? '' : xmlItems.length === 1 ? ' (it stays)' : xmlBound.length === 1 ? ' (1 stays)' : ` (${xmlBound.length} stay)`}.`,
       parts: xmlItems,
       names: [],
       bound: xmlBound,
@@ -1048,7 +1048,7 @@ function embeddedWarnings(pkg, depth, warnings) {
     const n = counted.length;
     const pictures = counted.filter((l) => l.picture).length;
     const what = [
-      n > pictures && `${n - pictures === 1 ? '1 link points' : `${n - pictures} links point`} to files`,
+      n > pictures && (n - pictures === 1 ? '1 link points to a file' : `${n - pictures} links point to files`),
       pictures && `${pictures === 1 ? '1 picture keeps the path of the file it was' : `${pictures} pictures keep the paths of the files they were`} inserted from`,
     ].filter(Boolean).join(' and ');
     out.push({

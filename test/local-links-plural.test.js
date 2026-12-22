@@ -42,3 +42,13 @@ test('three links name the first two in sorted order, not the third', async () =
   const text = await noteOf(link('/home/jdoe/c.odt') + link('/home/jdoe/a.odt') + link('/home/jdoe/b.odt'));
   assert.equal(text, '3 links in this document point to files on the computer it was made on, such as /home/jdoe/a.odt, /home/jdoe/b.odt, which can show a user name and folder names. “Remove everything” shortens them to the file name.');
 });
+
+// The report message readOdfMetadata (and readOfficeMetadata and
+// readMetadata for a PDF) gives says the same: one link points to a file.
+test('the report message: one link points to a file, more to files', async () => {
+  const { readOdfMetadata } = await import('../src/odf.js');
+  const message = (body) => readOdfMetadata(odt(body)).warnings.find((w) => w.type === 'local-file-links').message;
+  assert.match(message(link('/home/jdoe/a.odt')), /^1 link points to a file on the computer this was made on \(/);
+  assert.match(message(link('/home/jdoe/a.odt') + picture('/home/jdoe/Pictures/logo.png')), /^1 link points to a file and 1 picture keeps the path/);
+  assert.match(message(link('/home/jdoe/a.odt') + link('/home/jdoe/b.odt')), /^2 links point to files on the computer/);
+});
