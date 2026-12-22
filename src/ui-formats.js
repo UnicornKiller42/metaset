@@ -178,7 +178,7 @@ const OFFICE_TEXT = {
     const names = namesOf(w);
     const kept = namesOf({ names: w.keptNames });
     const keptText = kept
-      ? `Comments, tracked changes or a list of people inside ${w.count ? `${plural(w.keptCount ?? 1, 'an embedded document', '# embedded documents')}` : plural(w.keptCount ?? 1, 'a document embedded in this one', '# documents embedded in this one')} name ${kept}; “Remove everything” puts “Author” in their place, and other saves keep them.`
+      ? `Comments, tracked changes${w.keptHistory ? ', a list of people or a change history' : ' or a list of people'} inside ${w.count ? `${plural(w.keptCount ?? 1, 'an embedded document', '# embedded documents')}` : plural(w.keptCount ?? 1, 'a document embedded in this one', '# documents embedded in this one')} name ${kept}; “Remove everything” puts “Author” in their place${w.keptHistory ? ' and leaves the change history out' : ''}, and other saves keep them.`
       : '';
     if (!w.count) return keptText;
     return `${plural(w.count, 'A document embedded in this one', '# documents embedded in this one')} (such as the spreadsheet behind a chart) ${plural(w.count, 'keeps its', 'keep their')} own metadata, which can include an author, a company and dates${names ? `. ${plural(w.count, 'It names', 'They name')} ${names}` : ''}. metaset leaves this out of the new copy.${keptText ? ` ${keptText}` : ''}`;

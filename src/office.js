@@ -501,6 +501,34 @@ function customXmlItems(pkg) {
   return items;
 }
 
+// Excel's shared-workbook revision history (xl/revisions): who saved each
+// revision (header userName), the list of users (userInfo name) and who
+// changed a comment (rcmt author). Other names there, such as a defined name
+// (rdn name) or an added sheet (ris name), are not people.
+const REVISION_WHO = { header: 'userName', userInfo: 'name', rcmt: 'author' };
+const revisionTagRe = () => tagRe('header|userInfo|rcmt'); // tagRe is defined further down
+const revisionLocal = (tag) => /^<(?:[\w.-]+:)?([\w.-]+)/.exec(tag)[1];
+const revisionName = (tag) => relAttrs(tag)[REVISION_WHO[revisionLocal(tag)]];
+
+// A shared workbook keeps a personal view (window size, filters, print
+// settings) for each person who opened it: <customWorkbookView
+// name="Jane Doe - Personal View" guid=... personalView="1"/> in
+// xl/workbook.xml, with a <customSheetView guid=...> of the same guid in each
+// sheet. Excel puts the person's name before the last " - "; the rest is the
+// words "Personal View" in Excel's language. Other custom views are named by
+// whoever made them ("Print setup"): not people.
+const personalViewRe = () => tagRe('customWorkbookView'); // tagRe is defined further down
+const isPersonalView = (a) => /^(?:1|true)$/i.test(a.personalView ?? '') && filled(a.name);
+const personalViewPerson = (name) => {
+  const i = name.lastIndexOf(' - ');
+  return i > 0 ? name.slice(0, i) : name;
+};
+// The view's name with `who` in place of the person.
+const personalViewRenamed = (name, who) => {
+  const i = name.lastIndexOf(' - ');
+  return i > 0 ? who + name.slice(i) : who;
+};
+
 // A sheet's notes: Excel writes xl/comments1.xml, openpyxl (and so pandas
 // and many Python reports) xl/comments/comment1.xml.
 const XL_COMMENTS = /^xl\/comments(?:[^/]*|\/[^/]+)\.xml$/i;
@@ -575,9 +603,22 @@ function findPeople(pkg, kind, depth = 0) {
     const names = [];
     for (const e of xmlParts(pkg, /^xl\/revisions\//i)) {
       parts.push(e.name);
-      pushAll(names, attrValues(safeText(pkg, e, warnings), /\s(?:userName|name)\s*=\s*"([^"]*)"/g));
+      for (const tag of safeText(pkg, e, warnings).match(revisionTagRe()) ?? []) names.push(revisionName(tag));
     }
     add('tracked-change-authors', 'Shared-workbook revision history names the people who made changes.', parts, names);
+  }
+  {
+    const parts = [];
+    const names = [];
+    for (const e of xmlParts(pkg, WORKBOOK_PARTS)) {
+      const t = safeText(pkg, e, warnings);
+      if (!t.includes('customWorkbookView')) continue;
+      const found = (t.match(personalViewRe()) ?? []).map(relAttrs).filter(isPersonalView).map((a) => personalViewPerson(a.name));
+      if (!found.length) continue;
+      parts.push(e.name);
+      pushAll(names, found);
+    }
+    add('people', 'A shared workbook keeps a personal view for each person who opened it, named after them.', parts, names);
   }
 
   // PowerPoint
@@ -775,9 +816,11 @@ const shortenField = (instr) => {
     return q != null ? `"${short}"` : short;
   });
 };
-const FIELD_RUN_RE = /<(?:[\w.-]+:)?fldChar\b(?:[^<>"']|"[^"]*"|'[^']*')*?fldCharType\s*=\s*["'](begin|separate|end)["'](?:[^<>"']|"[^"]*"|'[^']*')*>|<((?:[\w.-]+:)?)instrText\b((?:[^<>"']|"[^"]*"|'[^']*')*?)(?:\/>|>([^<]*)<\/\2instrText>)/g;
+// A field deleted while tracking changes keeps its code in w:delInstrText.
+const FIELD_RUN_RE = /<(?:[\w.-]+:)?fldChar\b(?:[^<>"']|"[^"]*"|'[^']*')*?fldCharType\s*=\s*["'](begin|separate|end)["'](?:[^<>"']|"[^"]*"|'[^']*')*>|<((?:[\w.-]+:)?)(instrText|delInstrText)\b((?:[^<>"']|"[^"]*"|'[^']*')*?)(?:\/>|>([^<]*)<\/\2\3>)/g;
+const HAS_FIELDS = /instrText|delInstrText|fldSimple/;
 const fldSimpleRe = () => tagRe('fldSimple'); // tagRe is defined further down
-// The complex fields of a part: [{ code, runs: [{ index, length, prefix, attrs }] }].
+// The complex fields of a part: [{ code, runs: [{ index, length, prefix, name, attrs }] }].
 function complexFields(t) {
   const fields = [];
   const open = [];
@@ -793,15 +836,15 @@ function complexFields(t) {
     } else {
       const f = open.at(-1);
       if (!f || f.done) continue;
-      f.code += unescapeXml(m[4] ?? '');
-      f.runs.push({ index: m.index, length: m[0].length, prefix: m[2], attrs: m[3] });
+      f.code += unescapeXml(m[5] ?? '');
+      f.runs.push({ index: m.index, length: m[0].length, prefix: m[2], name: m[3], attrs: m[4] });
     }
   }
   return fields;
 }
 // The field codes of a part, as text.
 function fieldCodes(t) {
-  if (!/instrText|fldSimple/.test(t)) return [];
+  if (!HAS_FIELDS.test(t)) return [];
   const out = complexFields(t).map((f) => f.code);
   for (const tag of t.match(fldSimpleRe()) ?? []) out.push(relAttrs(tag).instr ?? '');
   return out;
@@ -810,14 +853,14 @@ function fieldCodes(t) {
 // name. A changed complex field gets its whole code in its first w:instrText
 // run; the others stay, empty.
 function shortenFieldCodes(t) {
-  if (!/instrText|fldSimple/.test(t)) return t;
+  if (!HAS_FIELDS.test(t)) return t;
   const edits = [];
   for (const f of complexFields(t)) {
     const now = shortenField(f.code);
     if (now === f.code || !f.runs.length) continue;
     f.runs.forEach((r, i) => {
       const attrs = /\sxml:space\s*=/.test(r.attrs) ? r.attrs : `${r.attrs} xml:space="preserve"`;
-      edits.push({ ...r, text: `<${r.prefix}instrText${attrs}>${i === 0 ? escText(now) : ''}</${r.prefix}instrText>` });
+      edits.push({ ...r, text: `<${r.prefix}${r.name}${attrs}>${i === 0 ? escText(now) : ''}</${r.prefix}${r.name}>` });
     });
   }
   let out = t;
@@ -957,6 +1000,7 @@ function embeddedWarnings(pkg, depth, warnings) {
   const names = [];
   const keptDocs = [];
   const keptNames = [];
+  let keptHistory = false; // a change history among them (PowerPoint's)
   const others = [];
   // Custom XML parts inside embedded documents: those content controls
   // show (bound) stay, the others go with "Remove everything".
@@ -995,12 +1039,14 @@ function embeddedWarnings(pkg, depth, warnings) {
     }
     // Names in the embedded document's comments, tracked changes and list of
     // people (and in documents embedded in it): only "Remove everything"
-    // changes them, to "Author".
+    // changes them, to "Author". It leaves a change history out.
     const inner = PEOPLE_KINDS.flatMap((t) => m.warnings.filter((x) => x.type === t).flatMap((x) => realNames(x.names)));
+    inner.push(...realNames(w['change-history']?.names));
     inner.push(...(w['embedded-documents']?.keptNames ?? []));
-    if (inner.length || w['embedded-documents']?.keptCount) {
+    if (inner.length || w['change-history'] || w['embedded-documents']?.keptCount) {
       keptDocs.push(e.name);
       keptNames.push(...inner);
+      if (w['change-history'] || w['embedded-documents']?.keptHistory) keptHistory = true;
     }
     for (const x of [w['custom-xml'], w['embedded-custom-xml']].filter(Boolean)) {
       xmlDocs.push(e.name, ...(x.docs ?? []).map((d) => `${e.name} > ${d}`));
@@ -1015,7 +1061,7 @@ function embeddedWarnings(pkg, depth, warnings) {
   const kept = uniq(keptNames);
   if (docs.length || keptDocs.length) {
     const keptText = keptDocs.length
-      ? `comments, tracked changes or a list of people in ${keptDocs.length === 1 ? '1 embedded document' : `${keptDocs.length} embedded documents`}${kept.length ? ` name ${kept.join(', ')}` : ''}; "Remove everything" puts "${NO_NAME}" in their place, and other saves keep them.`
+      ? `comments, tracked changes${keptHistory ? ', a list of people or a change history' : ' or a list of people'} in ${keptDocs.length === 1 ? '1 embedded document' : `${keptDocs.length} embedded documents`}${kept.length ? ` name ${kept.join(', ')}` : ''}; "Remove everything" puts "${NO_NAME}" in their place${keptHistory ? ' and leaves the change history out' : ''}, and other saves keep them.`
       : '';
     out.push({
       type: 'embedded-documents',
@@ -1025,7 +1071,7 @@ function embeddedWarnings(pkg, depth, warnings) {
       parts: uniq([...docs, ...keptDocs]),
       names: uniq(names),
       count: docs.length,
-      ...(keptDocs.length ? { keptNames: kept, keptCount: keptDocs.length } : {}),
+      ...(keptDocs.length ? { keptNames: kept, keptCount: keptDocs.length, ...(keptHistory ? { keptHistory: true } : {}) } : {}),
       ...(docs.length ? { dropped: true } : {}),
     });
   }
@@ -1544,11 +1590,12 @@ function renamePeople(pkg, edit, { commentName, trackName, kind, everyone = fals
     // Excel's shared-workbook revision history: who saved each revision
     // (header userName), the list of users (userInfo name) and who changed
     // a comment (rcmt author). Other names there (a defined name) stay.
-    const who = { header: 'userName', userInfo: 'name', rcmt: 'author' };
-    edit(/^xl\/revisions\/[^/]+\.xml$/i, (t) => t.replace(tagRe('header|userInfo|rcmt'), (tag) => {
-      const local = /^<(?:[\w.-]+:)?([\w.-]+)/.exec(tag)[1];
-      return editTagAttrs(tag, (k) => (k === who[local] ? trackName : undefined));
-    }));
+    edit(/^xl\/revisions\/[^/]+\.xml$/i, (t) => t.replace(revisionTagRe(), (tag) => editTagAttrs(tag, (k) => (k === REVISION_WHO[revisionLocal(tag)] ? trackName : undefined))));
+    // Its personal views: the person's part of each name. The views and
+    // their guids stay, so every sheet's customSheetView still matches.
+    edit(WORKBOOK_PARTS, (t) => (t.includes('customWorkbookView') ? t.replace(personalViewRe(), (tag) => (isPersonalView(relAttrs(tag))
+      ? editTagAttrs(tag, (k, v) => (k === 'name' ? personalViewRenamed(v, trackName) : undefined))
+      : tag)) : t));
   }
   // word/people.xml: the renamed people get the new name and lose their
   // account details (presenceInfo); two entries with the same name become one.
