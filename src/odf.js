@@ -57,10 +57,19 @@ const PICTURE_PARTS = /(?:^|\/)Pictures\/[^/]+$/i;
 const THUMBNAILS = /^Thumbnails\/[^/]+$/i;
 const NAME_PARTS = /^(?:content|styles)\.xml$/i;
 const SIGNATURES = /^META-INF\/documentsignatures\.xml$/i;
-// Objects embedded one level deep (a chart, a formula, another document),
-// each a folder such as "Object 1/" with its own meta.xml and content.
-const OBJECT_META = /^((?!META-INF\/)[^/]+\/)meta\.xml$/i;
-const OBJECT_NAME_PARTS = /^((?!META-INF\/)[^/]+\/)(?:content|styles)\.xml$/i;
+// Embedded objects (a chart, a formula, another document), each a folder
+// such as "Object 1/" with its own meta.xml and content, also one inside
+// another (Object 1/Object 1/). Macros, dialogs, the UI configuration,
+// pictures and thumbnails are not objects, at any depth: a Basic module named
+// Meta is Basic/Standard/Meta.xml. With a readable manifest, a folder it
+// lists with an OpenDocument media type is an object and one it lists with
+// another type is not; these patterns decide the rest (see objectFolder).
+const OBJECT_DIR = /(?:(?!(?:META-INF|Basic|Scripts|Dialogs|Configurations2|Pictures|Thumbnails)\/)[^/]+\/)+/.source;
+const OBJECT_META = new RegExp(`^(${OBJECT_DIR})meta\\.xml$`, 'i');
+const OBJECT_NAME_PARTS = new RegExp(`^(${OBJECT_DIR})(?:content|styles)\\.xml$`, 'i');
+// settings.xml, and that of each embedded object, also one inside another
+// (Object 1/Object 1/): each can name the printer.
+const SETTINGS_PARTS = /^(?:(?!META-INF\/)[^/]+\/)*settings\.xml$/;
 const MACRO_PARTS = /^(?:Basic|Scripts)\//;
 const MANIFEST = 'META-INF/manifest.xml';
 
@@ -110,6 +119,7 @@ function openOdf(bytes) {
   pkg.type = ODF_TYPE.test(mimetype ?? '') ? mimetype : rootType(pkg.manifest ?? '') ?? mimetype;
   pkg.kind = MIME_KIND.find(([re]) => re.test(pkg.type ?? ''))?.[1] ?? null;
   pkg.encrypted = encryptedParts(pkg.manifest ?? '');
+  pkg.objectDirs = objectDirs(pkg.manifest);
   return pkg;
 }
 
@@ -146,6 +156,58 @@ function rootType(manifest) {
   }
   return null;
 }
+
+// The folders the manifest lists, at any depth: a full-path ending in "/"
+// with an OpenDocument media type (in any case) is an embedded object, one
+// with another media type, or an empty one as OpenDocument gives a folder
+// that holds no document, is not. Backslashes count as "/", and a
+// percent-escaped path also counts in its unescaped form (a malformed escape
+// leaves it as written). Null without a manifest, or with one that can't be
+// read or lists no parts at all.
+function objectDirs(manifest) {
+  if (manifest == null) return null;
+  const objects = new Set();
+  const others = new Set();
+  let entries = 0;
+  for (const m of manifest.matchAll(FILE_ENTRY)) {
+    entries++;
+    const p = fullPath(m[2]);
+    const t = mediaType(m[2]);
+    if (!p || !t) continue;
+    const path = unescapeXml(p[1] ?? p[2]).replace(/\\/g, '/').replace(/^\.\//, '');
+    if (path === '/' || !path.endsWith('/')) continue;
+    const type = unescapeXml(t[1] ?? t[2]).trim();
+    const set = ODF_TYPE.test(type.toLowerCase()) ? objects : others;
+    set.add(path);
+    if (path.includes('%')) {
+      try {
+        set.add(decodeURIComponent(path));
+      } catch {
+        // A malformed escape: only the form as written counts.
+      }
+    }
+  }
+  return entries ? { objects, others } : null;
+}
+
+// The object folder a meta.xml, content.xml or styles.xml belongs to, or null.
+// A folder the manifest lists with an OpenDocument media type counts, one it
+// lists with another or an empty type doesn't. Any other folder counts, as in
+// a file without a readable manifest, unless it is META-INF or holds macros,
+// dialogs, the UI configuration or pictures: a manifest may list an object's
+// files but not its folder, or write the folder in another form.
+function objectFolder(pkg, name, fallback, file) {
+  const dirs = pkg.objectDirs;
+  if (dirs) {
+    const m = /^(.+\/)([^/]+)$/.exec(name);
+    if (!m || !file.test(m[2])) return null;
+    if (dirs.objects.has(m[1])) return m[1];
+    if (dirs.others.has(m[1])) return null;
+  }
+  return fallback.exec(name)?.[1] ?? null;
+}
+const objectMetaDir = (pkg, name) => objectFolder(pkg, name, OBJECT_META, /^meta\.xml$/i);
+const objectNameDir = (pkg, name) => objectFolder(pkg, name, OBJECT_NAME_PARTS, /^(?:content|styles)\.xml$/i);
 
 // Parts the manifest lists with encryption data: password-protected.
 function encryptedParts(manifest) {
@@ -229,28 +291,38 @@ function odfDate(key, v) {
 
 const DURATION = /^-?P(?!$)(?:\d+Y)?(?:\d+M)?(?:\d+D)?(?:T(?=\d)(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)?$/;
 
+// The digits as typed, without leading zeros: Number would round a long
+// one and write one of 22 digits or more as 1.2e+23, which no schema takes.
+const wholeNumber = (s) => s.trim().replace(/^0+(?=\d)/, '');
+
 function fieldValue(key, v) {
   const s = cleanText(v);
   if (DATES.has(key)) return odfDate(key, s);
   if (key === 'revision') {
     if (!/^\s*\d+\s*$/.test(s)) throw new OfficeError(`revision: not a whole number: ${v}`);
-    return String(Number(s));
+    return wholeNumber(s);
   }
   if (key === 'editingDuration') {
     const t = s.trim();
-    if (/^\d+$/.test(t)) return `PT${Number(t)}M`; // minutes, as Office counts them
+    if (/^\d+$/.test(t)) return `PT${wholeNumber(t)}M`; // minutes, as Office counts them
     if (!DURATION.test(t)) throw new OfficeError(`editingDuration: not a duration such as PT1H30M: ${v}`);
     return t;
   }
   return s;
 }
 
+// A float and a date as XML Schema writes them (xsd:double, xsd:date or
+// xsd:dateTime): JavaScript also reads 0x1F as a number and a date with a
+// space or without seconds as a date, which LibreOffice can't read.
+const XSD_DOUBLE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const XSD_DATE = /^-?\d{4,}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?$/;
+
 // A user-defined field keeps its type while the new value fits it.
 function fitsType(type, v) {
   if (!type || type === 'string') return true;
-  if (type === 'float' || type === 'percentage' || type === 'currency') return v.trim() !== '' && Number.isFinite(Number(v));
+  if (type === 'float' || type === 'percentage' || type === 'currency') return XSD_DOUBLE.test(v.trim());
   if (type === 'boolean') return v === 'true' || v === 'false';
-  if (type === 'date') return !!parseIsoDate(v.trim());
+  if (type === 'date') return XSD_DATE.test(v.trim()) && !!parseIsoDate(v.trim());
   if (type === 'time') return DURATION.test(v.trim());
   return false;
 }
@@ -353,8 +425,9 @@ function renameBlocks(text, block, name) {
 }
 
 // The printer's name and the driver's setup data LibreOffice keeps, and
-// the fax printer Writer keeps (PrintFaxName, empty in most files: an empty
-// one names nothing, so it stays and is not reported).
+// the fax printer Writer keeps (PrintFaxName). LibreOffice writes each of
+// them empty when no printer was set up: an empty one names nothing, so it
+// stays and is not reported.
 const PRINTER_ITEMS = new Set(['PrinterName', 'PrinterSetup']);
 const FAX_ITEM = 'PrintFaxName';
 const CONFIG_ITEM = elementRe('config-item');
@@ -363,7 +436,7 @@ const configName = (attrs) => /(?:^|\s)(?:[\w.-]+:)?name\s*=\s*(?:"([^"]*)"|'([^
 const isPrinterItem = (attrs, value) => {
   const n = configName(attrs);
   const name = n && (n[1] ?? n[2]);
-  return PRINTER_ITEMS.has(name) || (name === FAX_ITEM && !!value?.trim());
+  return (PRINTER_ITEMS.has(name) || name === FAX_ITEM) && !!value?.trim();
 };
 
 function printerItems(text) {
@@ -406,7 +479,7 @@ const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame
 const PICTURE_TAGS = new Set(['image', 'background-image', 'fill-image']);
 const HREF_ATTR = /(\s)((?:[\w.-]+:)?href)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
 const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
-const linkParts = (name) => NAME_PARTS.test(name) || OBJECT_NAME_PARTS.test(name);
+const linkParts = (pkg, name) => NAME_PARTS.test(name) || objectNameDir(pkg, name) != null;
 function localHrefs(text) {
   const out = [];
   for (const m of text.matchAll(LINK_TAG)) {
@@ -491,7 +564,7 @@ export function readOdfMetadata(bytes) {
     const dirs = new Map(); // folder -> { meta, names }
     const dir = (d) => dirs.get(d) ?? dirs.set(d, { meta: false, names: [] }).get(d);
     for (const e of pkg.zip.entries) {
-      const m = OBJECT_META.exec(e.name);
+      const m = objectMetaDir(pkg, e.name);
       if (m && readable(e)) {
         let root = null;
         try {
@@ -500,14 +573,14 @@ export function readOdfMetadata(bytes) {
           if (err instanceof ZipLimitError) throw err;
         }
         const r = readMeta(root);
-        const d = dir(m[1]);
+        const d = dir(m);
         d.meta = !root || Object.keys(r.values).length > 0 || r.extra.length > 0;
         d.names.push(...['creator', 'lastModifiedBy', 'printedBy'].map((k) => r.values[k]));
       }
-      const c = OBJECT_NAME_PARTS.exec(e.name);
+      const c = objectNameDir(pkg, e.name);
       if (c && readable(e)) {
         const text = readText(e) ?? '';
-        dir(c[1]).names.push(...blockNames(text, ANNOTATION), ...blockNames(text, CHANGE_INFO));
+        dir(c).names.push(...blockNames(text, ANNOTATION), ...blockNames(text, CHANGE_INFO));
       }
     }
     const named = [...dirs].map(([d, v]) => [d, v.meta, uniq(v.names).filter((n) => n !== NO_NAME)]).filter(([, meta, names]) => meta || names.length);
@@ -526,7 +599,7 @@ export function readOdfMetadata(bytes) {
   {
     const links = [];
     for (const e of pkg.zip.entries) {
-      if (!linkParts(e.name) || !readable(e)) continue;
+      if (!linkParts(pkg, e.name) || !readable(e)) continue;
       for (const l of localHrefs(readText(e) ?? '')) links.push({ part: e.name, ...l, shown: showTarget(l.target) });
     }
     if (links.length) {
@@ -553,11 +626,22 @@ export function readOdfMetadata(bytes) {
   const macros = pkg.zip.entries.filter((e) => MACRO_PARTS.test(e.name) && !e.name.endsWith('/')).map((e) => e.name);
   if (macros.length) warnings.push({ type: 'odf-macros', message: 'The file has macros (Basic or scripts); metaset keeps them.', parts: macros, names: [], count: macros.length });
 
+  {
+    const parts = [];
+    const printers = [];
+    for (const e of pkg.zip.entries) {
+      if (!SETTINGS_PARTS.test(e.name) || !readable(e)) continue;
+      const text = readText(e);
+      const p = text == null ? { found: false } : printerItems(text);
+      if (!p.found) continue;
+      parts.push(e.name);
+      printers.push(...p.printers);
+    }
+    if (parts.length) warnings.push({ type: 'printer', message: 'settings.xml names the printer and keeps its driver setup.', parts: uniq(parts), printers: uniq(printers), names: [] });
+  }
   const settings = pkg.get('settings.xml');
   if (readable(settings)) {
     const text = readText(settings);
-    const p = text == null ? { found: false } : printerItems(text);
-    if (p.found) warnings.push({ type: 'printer', message: 'settings.xml names the printer and keeps its driver setup.', parts: ['settings.xml'], printers: p.printers, names: [] });
     const sources = text == null ? [] : mergeSources(text);
     if (sources.length) warnings.push({ type: 'odf-mail-merge', message: 'settings.xml names the data source of a mail merge; metaset keeps it.', parts: ['settings.xml'], sources, names: [] });
   }
@@ -590,7 +674,8 @@ export function readOdfMetadata(bytes) {
  *     shortenLocalLinks,     // links to local files keep only the file name
  *                            // (default: removeAll)
  *   }
- * Every save leaves out the printer in settings.xml and the digital
+ * Every save leaves out the printer in settings.xml (also in that of an
+ * embedded object) and the digital
  * signature, which the new copy would break anyway.
  */
 export function writeOdfMetadata(bytes, changes = {}, options = {}) {
@@ -652,12 +737,12 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
-  // Embedded objects: only with "Remove everything", one level deep. Their
+  // Embedded objects: only with "Remove everything", at any depth. Their
   // meta.xml keeps its statistics, their comments and tracked changes say "Author".
   if (removeAll) {
     for (const e of pkg.zip.entries) {
       if (!readable(e) || replaced.has(e.name)) continue;
-      if (OBJECT_META.test(e.name)) {
+      if (objectMetaDir(pkg, e.name)) {
         let root = null;
         try {
           root = parseXml(decodeXmlBytes(e.read()));
@@ -667,7 +752,7 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
         const tree = root ?? newMetaRoot('1.2');
         editMeta(tree, {}, true);
         replaced.set(e.name, utf8.encode(XML_DECL + serializeXml(tree)));
-      } else if (OBJECT_NAME_PARTS.test(e.name)) {
+      } else if (objectNameDir(pkg, e.name)) {
         const text = readText(e);
         if (text == null) continue;
         const next = renameBlocks(renameBlocks(text, ANNOTATION, NO_NAME), CHANGE_INFO, NO_NAME);
@@ -679,7 +764,7 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
   // Links to local files: only their xlink:href changes.
   if (shorten) {
     for (const e of pkg.zip.entries) {
-      if (!linkParts(e.name) || !readable(e)) continue;
+      if (!linkParts(pkg, e.name) || !readable(e)) continue;
       const text = replaced.has(e.name) ? new TextDecoder().decode(replaced.get(e.name)) : readText(e);
       if (text == null) continue;
       const next = shortenHrefs(text);
@@ -687,14 +772,13 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
-  // The printer.
-  const settings = pkg.get('settings.xml');
-  if (readable(settings)) {
-    const text = readText(settings);
-    if (text != null) {
-      const next = withoutPrinter(text);
-      if (next !== text) replaced.set('settings.xml', utf8.encode(next));
-    }
+  // The printer, in settings.xml and in that of each embedded object.
+  for (const e of pkg.zip.entries) {
+    if (!SETTINGS_PARTS.test(e.name) || !readable(e) || replaced.has(e.name)) continue;
+    const text = readText(e);
+    if (text == null) continue;
+    const next = withoutPrinter(text);
+    if (next !== text) replaced.set(e.name, utf8.encode(next));
   }
 
   if (options.removeThumbnail) for (const e of pkg.zip.entries) if (THUMBNAILS.test(e.name)) removed.add(e.name);

@@ -38,7 +38,7 @@ describe('gone and still old values', () => {
   });
 
   test('a screen reader hears that a gone value was not found', () => {
-    const item = app.match(/:\s*h\('li', \{\}, h\('s', \{ text: shownOld\(i\) \}\),([^\n]+)/);
+    const item = app.match(/:\s*h\('li', \{\}, h\('s', \{ (?:dir: 'auto', )?text: shownOld\(i\) \}\),([^\n]+)/);
     assert.ok(item, 'gone item not found in app.js');
     assert.match(item[1], /class: 'visually-hidden', text: ', not found'/);
   });

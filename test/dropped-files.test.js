@@ -19,8 +19,10 @@ function load(opens = true) {
   const opened = [];
   const messages = [];
   const openBlob = async (f) => { opened.push(f.name); messages.push(['', false]); return opens; };
-  const openDropped = new Function('openBlob', 'showMessage', `${fn('async function openDropped(')}\nreturn openDropped;`)(
-    openBlob, (text, soft = false) => messages.push([text, soft]),
+  // The file name comes as its own element (a bdi); joined back as text here.
+  const h = (tag, { text }) => ({ tag, text });
+  const openDropped = new Function('openBlob', 'showMessage', 'h', `${fn('async function openDropped(')}\nreturn openDropped;`)(
+    openBlob, (text, soft = false) => messages.push([[text].flat().map((c) => c.text ?? c).join(''), soft]), h,
   );
   return { openDropped, opened, messages };
 }

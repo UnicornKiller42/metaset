@@ -26,7 +26,7 @@
 <main class="page" id="main">
   <p class="update-note" id="update-note" role="status"></p>
 
-  <p class="message" id="message" role="alert" hidden></p>
+  <p class="message" id="message" role="alert"></p>
 
   <section class="intro" id="intro" aria-labelledby="intro-title">
     <div class="intro-copy">
@@ -62,7 +62,7 @@
   <section class="file" id="file" hidden aria-labelledby="file-name">
     <div class="filebar">
       <div class="filebar-text">
-        <h1 class="file-name" id="file-name"></h1>
+        <h1 class="file-name" id="file-name" dir="auto"></h1>
         <p class="file-facts" id="file-facts"></p>
       </div>
       <button type="button" class="btn btn-line" id="open-another">Open another file</button>
@@ -105,7 +105,7 @@
 
       <div class="savebar">
         <label class="save-name" for="out-name"><span>Save the new copy as</span>
-          <input type="text" id="out-name" autocomplete="off" spellcheck="false" aria-describedby="out-name-hint">
+          <input type="text" id="out-name" dir="auto" autocomplete="off" spellcheck="false" aria-describedby="out-name-hint">
         </label>
         <div class="save-actions">
           <p class="save-count"><strong id="save-count">No changes yet.</strong> <span id="out-name-hint">Your original file is not changed.</span></p>

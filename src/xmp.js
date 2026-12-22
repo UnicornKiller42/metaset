@@ -18,6 +18,10 @@ export const NS = {
   pdfuaid: 'http://www.aiim.org/pdfua/ns/id/',
 };
 const PREFIX_OF = Object.fromEntries(Object.entries(NS).map(([p, u]) => [u, p]));
+// Bound to xml by definition; needs no declaration.
+const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+const EVT_NS = 'http://ns.adobe.com/xap/1.0/sType/ResourceEvent#';
+const REF_NS = 'http://ns.adobe.com/xap/1.0/sType/ResourceRef#';
 
 // ---------------------------------------------------------------- tiny XML reader
 
@@ -86,8 +90,12 @@ function* walk(el) {
 // ---------------------------------------------------------------- reading
 
 // Struct fields that hold a word from a fixed list ("saved", "ReferenceStream"),
-// not something about the author or the file.
-const STRUCT_SKIP = new Set(['stEvt:action', 'stEvt:changed', 'stRef:linkForm', 'stRef:renditionClass']);
+// not something about the author or the file. Names as qualify gives them
+// (namespace URI and local name), so any prefix for these schemas matches.
+const STRUCT_SKIP = new Set([`${EVT_NS}action`, `${EVT_NS}changed`, `${REF_NS}linkForm`, `${REF_NS}renditionClass`]);
+// The same fields as written, for a prefix declared nowhere in the packet.
+const STRUCT_SKIP_AS_WRITTEN = new Set(['stEvt:action', 'stEvt:changed', 'stRef:linkForm', 'stRef:renditionClass']);
+const XML_LANG = `${XML_NS}lang`;
 
 // The fields of an XMP packet, keyed by standard prefix (dc:title,
 // xmp:CreateDate, ...). Language alternatives give the x-default (or first)
@@ -98,65 +106,106 @@ export function parseXmp(text) {
   if (!text) return out;
   const root = parseXml(text);
   // Prefix -> namespace, from every declaration in the packet.
-  const ns = new Map([['xml', 'http://www.w3.org/XML/1998/namespace']]);
+  const ns = new Map([['xml', XML_NS]]);
   for (const el of walk(root)) {
     for (const [k, v] of el.attrs) if (k.startsWith('xmlns:')) ns.set(k.slice(6), v);
   }
-  const qualify = (qname) => {
+  // Element -> the declarations in scope there: a chain of the maps of the
+  // elements that declare something, '' for the default namespace
+  // (xmlns="..."), which an unprefixed element name takes and an attribute
+  // name never does. A chain, not a copy per element, so a packet of many
+  // declarations stays linear.
+  const scopes = new Map();
+  const scope = (el, up) => {
+    let decl = null;
+    for (const [k, v] of el.attrs) {
+      if (k === 'xmlns') (decl ??= new Map()).set('', v || null);
+      else if (k.startsWith('xmlns:')) (decl ??= new Map()).set(k.slice(6), v);
+    }
+    const here = decl ? { decl, up } : up;
+    scopes.set(el, here);
+    for (const c of elements(el)) scope(c, here);
+  };
+  scope(root, null);
+  const lookup = (el, prefix) => {
+    for (let s = el && scopes.get(el); s; s = s.up) if (s.decl.has(prefix)) return s.decl.get(prefix);
+    return undefined;
+  };
+  // A name on el (an attribute's when attr is set) as prefix:local. A prefix
+  // used outside any declaration of it takes the packet's.
+  const qualify = (qname, el, attr = false) => {
     const i = qname.indexOf(':');
-    if (i < 0) return null;
-    const uri = ns.get(qname.slice(0, i));
+    const uri = i < 0 ? (attr ? null : lookup(el, '')) : (lookup(el, qname.slice(0, i)) ?? ns.get(qname.slice(0, i)));
     if (!uri) return null;
     const p = PREFIX_OF[uri];
     return p ? `${p}:${qname.slice(i + 1)}` : `${uri}${qname.slice(i + 1)}`;
   };
+  // Declarations, and names in the RDF or XML namespace (rdf:about,
+  // rdf:parseType, rdf:resource, xml:lang), under whatever prefix: syntax,
+  // not fields.
+  const isDecl = (k) => k === 'xmlns' || k.startsWith('xmlns:');
+  const isSyntax = (k, el) => {
+    if (isDecl(k)) return true;
+    const q = qualify(k, el, true);
+    return q != null && (q.startsWith('rdf:') || q.startsWith(XML_NS));
+  };
+  // The value of el's attribute whose resolved name is want, if any.
+  const attrOf = (el, want) => {
+    for (const [k, v] of el.attrs) if (!isDecl(k) && qualify(k, el, true) === want) return v;
+    return undefined;
+  };
+  // Whether a name on el is one of the fixed-word struct fields.
+  const isFixedWord = (qname, el, attr = false) => {
+    const q = qualify(qname, el, attr);
+    return q == null ? STRUCT_SKIP_AS_WRITTEN.has(qname) : STRUCT_SKIP.has(q);
+  };
   // A struct (xmpMM:DerivedFrom, a History event, an Ingredients entry) as the
   // values of its fields, from attributes or child elements, at any depth;
   // null when el is a plain value.
-  const fieldAttrs = (el) => [...el.attrs].filter(([k]) => !k.startsWith('xmlns') && !k.startsWith('rdf:') && !k.startsWith('xml:'));
+  const fieldAttrs = (el) => [...el.attrs].filter(([k]) => !isSyntax(k, el));
   const structValues = (el) => {
     if (!elements(el).length && !fieldAttrs(el).length) return null;
     const vals = [];
-    const visit = (e, name, depth) => {
-      if (depth > XMP_MAX_DEPTH || STRUCT_SKIP.has(name)) return;
+    const visit = (e, depth) => {
+      if (depth > XMP_MAX_DEPTH || isFixedWord(e.name, e)) return;
       // A value with qualifiers (a role, a language): rdf:value is the value.
-      const value = e.attrs.get('rdf:value') ?? elements(e).find((k) => qualify(k.name) === 'rdf:value');
+      const value = attrOf(e, 'rdf:value') ?? elements(e).find((k) => qualify(k.name, k) === 'rdf:value');
       if (value !== undefined) {
         const t = typeof value === 'string' ? value : textOf(value);
         if (t.trim()) vals.push(t);
         return;
       }
-      for (const [k, v] of fieldAttrs(e)) if (!STRUCT_SKIP.has(k) && v.trim()) vals.push(v);
+      for (const [k, v] of fieldAttrs(e)) if (!isFixedWord(k, e, true) && v.trim()) vals.push(v);
       const kids = elements(e);
       if (!kids.length) {
-        const t = e.attrs.get('rdf:resource') ?? (e === el ? '' : textOf(e));
+        const t = attrOf(e, 'rdf:resource') ?? (e === el ? '' : textOf(e));
         if (t.trim()) vals.push(t);
       }
-      for (const k of kids) visit(k, k.name, depth + 1);
+      for (const k of kids) visit(k, depth + 1);
     };
-    visit(el, el.name, 0);
+    visit(el, 0);
     return vals;
   };
   for (const el of walk(root)) {
-    if (qualify(el.name) !== 'rdf:Description') continue;
+    if (qualify(el.name, el) !== 'rdf:Description') continue;
     for (const [k, v] of el.attrs) {
-      if (k.startsWith('xmlns') || k.startsWith('rdf:') || k.startsWith('xml:')) continue;
-      const q = qualify(k);
+      if (isSyntax(k, el)) continue;
+      const q = qualify(k, el, true);
       if (q && !(q in out)) out[q] = v;
     }
     for (const prop of elements(el)) {
-      const q = qualify(prop.name);
+      const q = qualify(prop.name, prop);
       if (!q || q in out) continue;
       const kids = elements(prop);
-      const container = kids.find((k) => ['rdf:Alt', 'rdf:Seq', 'rdf:Bag'].includes(qualify(k.name)));
+      const container = kids.find((k) => ['rdf:Alt', 'rdf:Seq', 'rdf:Bag'].includes(qualify(k.name, k)));
       if (container) {
-        const items = elements(container).filter((k) => qualify(k.name) === 'rdf:li');
-        if (qualify(container.name) === 'rdf:Alt') {
-          const def = items.find((li) => li.attrs.get('xml:lang') === 'x-default') ?? items[0];
+        const items = elements(container).filter((k) => qualify(k.name, k) === 'rdf:li');
+        if (qualify(container.name, container) === 'rdf:Alt') {
+          const def = items.find((li) => attrOf(li, XML_LANG) === 'x-default') ?? items[0];
           out[q] = def ? textOf(def) : '';
         } else out[q] = items.flatMap((li) => structValues(li) ?? [textOf(li)]);
       } else if (!kids.length && !fieldAttrs(prop).length) {
-        out[q] = prop.attrs.get('rdf:resource') ?? textOf(prop);
+        out[q] = attrOf(prop, 'rdf:resource') ?? textOf(prop);
       } else out[q] = structValues(prop);
     }
   }

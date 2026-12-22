@@ -5,7 +5,7 @@
 import * as model from './ui-model.js';
 import { presetsFor, presetLabel, resolvePreset, choicesFor, defaultChoices, presetById } from './presets.js';
 import { checkGone } from './verify.js';
-import { openFile, openErrorText, saveErrorText, rereadErrorText, searchErrorText, saveName, hiddenGone, olderNote, fixHint, whereStill, OfficeComingSoon } from './ui-formats.js';
+import { openFile, openErrorText, saveErrorText, rereadErrorText, searchErrorText, saveName, hiddenGone, olderNote, olderNoteParts, fixHint, whereStill, OfficeComingSoon } from './ui-formats.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -38,11 +38,14 @@ let opening = 0;
 
 // ---------------------------------------------------------------- opening
 
+// The region stays on the page, empty when there is nothing to say: a
+// screen reader reads out an alert whose text changes, not a hidden one shown.
+// text: a string, or a list of strings and elements (a file name in a bdi).
 function showMessage(text, soft = false) {
   const m = $('message');
-  m.textContent = model.showControls(text);
+  if (Array.isArray(text)) m.replaceChildren(...text.map((c) => (typeof c === 'string' ? model.showControls(c) : c)));
+  else m.textContent = model.showControls(text);
   m.classList.toggle('soft', soft);
-  m.hidden = !text;
 }
 
 async function openBlob(file, run = ++opening) {
@@ -90,7 +93,7 @@ async function openDropped(files) {
   const opened = await openBlob(f);
   const rest = files.length - 1;
   if (opened && rest > 0) {
-    showMessage(`metaset opens one file at a time, so it opened “${f.name}” and not the other ${rest === 1 ? 'one' : rest}. Drop or choose each of them on its own when you are done with this one.`, true);
+    showMessage(['metaset opens one file at a time, so it opened “', h('bdi', { text: f.name }), `” and not the other ${rest === 1 ? 'one' : rest}. Drop or choose each of them on its own when you are done with this one.`], true);
   }
   return opened;
 }
@@ -121,11 +124,12 @@ function dateView(stored) {
 }
 
 // One stored value as the sheets show it: the text, a date with its
-// "stored as" line, or "Not set".
+// "stored as" line, or "Not set". The text takes its direction from itself,
+// so a Hebrew or Arabic value reads right to left and keeps its order.
 function valueView(f, v) {
   if (v == null || v === '') return [h('span', { class: 'empty', text: 'Not set' })];
   if (f.type === 'date') return dateView(String(v));
-  return [h('span', { text: String(v) })];
+  return [h('span', { dir: 'auto', text: String(v) })];
 }
 
 // Which rows a sheet shows. Known fields always, so "Not set" is visible;
@@ -166,10 +170,24 @@ function markOptional(fields) {
   return fields.map((f) => ({ ...f, optional: !common.has(f.key) }));
 }
 
+// A note on what the file holds, with each name or path it quotes in its
+// own bdi, so two right-to-left names in a row keep their order.
+function noteText(n) {
+  return h('p', {}, (n.parts ?? [n.text]).map((x) => (typeof x === 'string' ? x : h('bdi', { text: x.value }))));
+}
+
 // The earlier-version note with its old values marked as still in the file.
-function noteWithOldValues(text) {
+// The marks come from the list of values, so a value with a quote mark in it
+// is marked whole. The mark shows where each value starts and ends, so its
+// quotes are hidden from sight; a screen reader, which reads the text and not
+// the mark, still gets them and hears each value apart.
+function noteWithOldValues(older) {
   const p = h('p');
-  for (const [i, part] of text.split(/“([^”]*)”/).entries()) p.append(i % 2 ? h('span', { class: 'old', text: part }) : model.showControls(part));
+  for (const part of olderNoteParts(older)) {
+    if (typeof part !== 'string') p.append(h('span', { class: 'old', dir: 'auto', text: part.old }));
+    else if (part === '“' || part === '”') p.append(h('span', { class: 'visually-hidden', text: part }));
+    else p.append(model.showControls(part));
+  }
   return p;
 }
 
@@ -192,11 +210,11 @@ function renderFlags() {
     if (hidden.some((x) => x.text === n)) continue;
     if (n === older) {
       box.append(h('div', { class: 'finding leak', role: 'note' },
-        h('p', { class: 'finding-title', text: 'An earlier version is still inside' }), noteWithOldValues(n)));
+        h('p', { class: 'finding-title', text: 'An earlier version is still inside' }), noteWithOldValues(state.doc.older)));
     } else box.append(h('div', { class: 'finding', role: 'note' }, h('p', { text: n })));
   }
   for (const n of hidden) {
-    box.append(h('div', { class: 'finding', role: 'note' }, h('p', { text: n.text }), n.fix && !flags.encrypted ? fixControl(n.fix) : null));
+    box.append(h('div', { class: 'finding', role: 'note' }, noteText(n), n.fix && !flags.encrypted ? fixControl(n.fix) : null));
   }
   $('verdict').classList.toggle('many', box.childElementCount > 3);
   $('verdict').classList.toggle('alone', box.childElementCount === 0);
@@ -232,14 +250,17 @@ function fixControl(fix) {
 
 // ---------------------------------------------------------------- editing view
 
+// Each character other than a letter or digit as its code, so two keys
+// never share an id (名前 and שם, p q and p_q), and no key's id ends in the
+// "-help" or "-zone" of another's.
 function inputId(key) {
-  return `f-${key.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+  return `f-${key.replace(/[^A-Za-z0-9]/g, (c) => `_${c.charCodeAt(0).toString(16)}_`)}`;
 }
 
 function textInput(f) {
   const id = inputId(f.key);
   const input = h('input', {
-    type: 'text', id, autocomplete: 'off', spellcheck: 'false', placeholder: 'Not set',
+    type: 'text', id, dir: 'auto', autocomplete: 'off', spellcheck: 'false', placeholder: 'Not set',
     'aria-describedby': f.help ? `${id}-help` : null,
     oninput: (e) => { state.form[f.key] = e.target.value; update(); },
   });
@@ -598,7 +619,7 @@ function showResult(changes, out) {
   const summary = changes.removeAll ? 'All metadata was removed.'
     : nChanged === 0 ? 'No details changed.'
       : nChanged === 1 ? 'One detail changed.' : `${nChanged} details changed.`;
-  $('result-sub').textContent = model.showControls(`Saved as “${state.saved.name}” to your downloads. ${summary}`);
+  $('result-sub').replaceChildren('Saved as “', h('bdi', { text: state.saved.name }), `” to your downloads. ${summary}`);
   $('after-card').replaceChildren(metaCard(allFields, after.values, { changed }));
   renderAfterHidden(after);
   $('mac-note').hidden = !isMac();
@@ -626,7 +647,7 @@ function renderAfterHidden(after) {
   }
   if (still.length) {
     box.append(h('p', { text: still.length === 1 ? 'One thing in the saved copy is still worth a look:' : 'A few things in the saved copy are still worth a look:' }));
-    for (const n of still) box.append(h('div', { class: 'finding', role: 'note' }, h('p', { text: n.text })));
+    for (const n of still) box.append(h('div', { class: 'finding', role: 'note' }, noteText(n)));
   }
 }
 
@@ -678,21 +699,22 @@ function verify(out, after) {
   const skippedLine = skipped.length
     ? skipped.map((x) => ` ${x.label} is a long list, so only its first ${model.MAX_LIST_VALUES} values were looked for; ${x.count === 1 ? 'one more was' : `${x.count} more were`} not.`).join('')
     : '';
+  // Each value in its own bdi, so two right-to-left values in a row keep their order.
   const earlierLine = earlier.length
-    ? ` That includes ${earlier.map((i) => `“${i.shown}”`).join(', ')} from the earlier version that was still inside your file.`
-    : '';
+    ? [' That includes ', ...earlier.flatMap((i, k) => [k ? ', ' : null, '“', h('bdi', { text: i.shown }), '”']), ' from the earlier version that was still inside your file.']
+    : [];
   // Found values first, then the gone ones, the earlier version's first.
   const ordered = [...found, ...items.filter((i) => !isFound(i) && i.older), ...items.filter((i) => !isFound(i) && !i.older)];
   const list = h('ul', { class: 'gone', 'aria-label': found.length ? 'Old values, and whether they are still in the saved file' : 'Old values that are gone' },
     ordered.map((i) => (isFound(i)
-      ? h('li', { class: 'found' }, h('span', { class: 'still', text: shownOld(i) }), h('span', { class: 'what', text: `${oldLabel(i)}, ${where(i)}` }))
-      : h('li', {}, h('s', { text: shownOld(i) }), h('span', { class: 'what' }, oldLabel(i), h('span', { class: 'visually-hidden', text: ', not found' }))))));
+      ? h('li', { class: 'found' }, h('span', { class: 'still', dir: 'auto', text: shownOld(i) }), h('span', { class: 'what', text: `${oldLabel(i)}, ${where(i)}` }))
+      : h('li', {}, h('s', { dir: 'auto', text: shownOld(i) }), h('span', { class: 'what' }, oldLabel(i), h('span', { class: 'visually-hidden', text: ', not found' }))))));
   const n = items.length === 1 ? 'one old value' : `${items.length} old values`;
   if (!found.length) {
     v.className = 'verify';
     v.replaceChildren(
       h('p', { class: 'verdict-line', text: model.verifyVerdict(items.length, 0) }),
-      h('p', { class: 'verify-detail', text: `${searched} for ${n}.${partialLine}${skippedLine}${earlierLine}` }),
+      h('p', { class: 'verify-detail' }, `${searched} for ${n}.${partialLine}${skippedLine}`, earlierLine),
       list,
     );
     strike(list);
@@ -773,6 +795,7 @@ async function openSample(id = 'pdf') {
   const s = SAMPLES[id];
   if (!s) return false;
   const run = ++opening;
+  showMessage('');
   let file;
   try {
     const res = await fetch(s.url);

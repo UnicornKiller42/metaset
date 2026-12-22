@@ -1,7 +1,7 @@
 // metaset PDF core: read a PDF's metadata, and write a fresh copy of the
 // file with new metadata.
 //
-//   readMetadata(bytes)            -> { info, raw, xmp, xmpFields, xmpOnly, encrypted, signed, pdfVersion, pageCount, revisions, older, warnings }
+//   readMetadata(bytes)            -> { info, raw, xmp, xmpFields, xmpOnly, encrypted, signed, pdfVersion, pageCount, revisions, older, repaired, cutOff, warnings }
 //
 // info holds the Info dictionary's values, and the standard ones only the
 // XMP packet holds (their keys in xmpOnly); a save keeps those in both.
@@ -19,12 +19,12 @@
 
 import { PDFDocument, PDFError, PDFLimitError, isLimitError } from './document.js';
 import {
-  PDFDict, PDFName, PDFRef, PDFStream, PDFString, binaryToBytes, isName, nameToString, numberToString, serialize,
+  PDFDict, PDFName, PDFRef, PDFStream, PDFString, binaryToBytes, bytesToBinary, isName, nameToString, numberToString, serialize,
 } from './objects.js';
 import { DATE_STYLES, decodeText, encodeText, isOddPdfDate, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
 import { markFresh } from './verify.js';
-import { FILESPEC_KEYS, MARKUP, PATH_ACTIONS, imagePayload, isLocalPdfPath, pdfWarnings, unquote } from './pdf-warnings.js';
+import { FILESPEC_KEYS, MARKUP, PATH_ACTIONS, imagePayload, isLocalPdfPath, pdfWarnings, shortWinArgs, unquote } from './pdf-warnings.js';
 import { isLocalTarget, shortTarget } from './local-paths.js';
 import { stripImageData } from './image-meta.js';
 
@@ -53,6 +53,21 @@ const toBytes = (b) => (b instanceof Uint8Array ? b : new Uint8Array(b));
 function infoDict(doc) {
   const info = doc.resolve(doc.trailer.get('Info'));
   return info instanceof PDFDict ? info : null;
+}
+
+// An Info key as readMetadata shows it. A PDF name is a run of bytes (one
+// char per byte here), which PDF 1.7 says to read as UTF-8: LibreOffice
+// writes a property named Prüfer as /Pr#C3#BCfer. A name that isn't UTF-8
+// is shown byte for byte. A byte order mark stays: without it, a key
+// /#EF#BB#BFTitle would show as Title.
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+function keyText(name) {
+  if (!/[\x80-\xff]/.test(name)) return name;
+  try {
+    return UTF8.decode(binaryToBytes(name));
+  } catch {
+    return name;
+  }
 }
 
 // An Info value as a string: text strings decoded, names without the
@@ -320,7 +335,7 @@ function olderInfo(doc, current) {
         if (infoValuesLeft-- <= 0) break;
         const v = dict.get(key);
         if (v instanceof PDFRef) direct = false;
-        add(key, infoValueText(doc, valueAsOf(i, v)), i);
+        add(keyText(key), infoValueText(doc, valueAsOf(i, v)), i);
       }
       if (direct) directDictsRead.add(dict);
     }
@@ -437,7 +452,8 @@ function pageCountOf(doc) {
   const cat = doc.catalog;
   const pages = cat instanceof PDFDict ? doc.resolve(cat.get('Pages')) : null;
   const n = pages instanceof PDFDict ? doc.resolve(pages.get('Count')) : null;
-  return typeof n === 'number' ? n : null;
+  // A count that is no whole number of pages (1e+21, -3, 2.5) is not shown.
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 // A file cut off before its end, as after a download that did not finish:
@@ -482,9 +498,10 @@ function readFromDocument(doc) {
     for (const key of dict ? dict.keys() : []) {
       const text = infoValueText(doc, dict.get(key));
       if (text == null) continue;
-      raw[key] = text;
+      const shown = keyText(key);
+      raw[shown] = text;
       const parts = DATE_KEYS.has(key) ? parsePdfDate(text) : null;
-      info[key] = parts ? partsToIso(parts) : text;
+      info[shown] = parts ? partsToIso(parts) : text;
     }
   }
   const xmp = encrypted ? null : readXmpText(doc);
@@ -829,10 +846,15 @@ export function writeMetadata(bytes, changes = {}) {
   // A value only the old XMP held is kept unless changed, as readMetadata shows it.
   const oldXmp = removeAll ? {} : parseXmp(readXmpText(doc));
   for (const [key, v] of Object.entries(xmpOnlyValues(oldXmp, (k) => info.has(k)))) info.set(key, encodeInfoValue(key, v, dateStyle));
+  // A key as readMetadata shows it: the file's keys that show as it (a name
+  // in Latin-1 and the same name in UTF-8 both do), or else a new one in UTF-8.
+  const infoKeys = (key) => [...info.keys()].filter((k) => k === key || keyText(k) === key);
   for (const [key, v] of Object.entries(set)) {
     if (v === undefined) continue;
-    if (v === null || v === '') info.delete(key);
-    else info.set(key, encodeInfoValue(key, v, dateStyle));
+    const keys = infoKeys(key);
+    // A changed value is kept once, under the first of them.
+    for (const k of v === null || v === '' ? keys : keys.slice(1)) info.delete(k);
+    if (v !== null && v !== '') info.set(keys[0] ?? bytesToBinary(new TextEncoder().encode(key)), encodeInfoValue(key, v, dateStyle));
   }
   // Dates kept from the file are written in the same style as new ones, and
   // one in a mistaken form (a fraction of a second, old Acrobat's year 2000
@@ -971,7 +993,8 @@ export function writeMetadata(bytes, changes = {}) {
   // open) is shortened too and whose /D (the folder to start in) goes: a
   // folder has no file name, and its last part can be the user's name.
   // Both may be in the double quotes of a command line (quoted), which the
-  // file name keeps.
+  // file name keeps; /P may also hold arguments with paths among them,
+  // quoted or not, each shortened (in its quotes), the arguments kept.
   const pathSpecs = new Set();
   const winParams = new Set();
   const shortPath = (x, uri, quoted = false) => {
@@ -1002,7 +1025,10 @@ export function writeMetadata(bytes, changes = {}) {
     }
     if (pathSpecs.has(v)) for (const k of FILESPEC_KEYS) set(k, v.get(k), false);
     if (winParams.has(v)) {
-      set('P', v.get('P'), false, true);
+      const p = doc.resolve(v.get('P'));
+      const t = p instanceof PDFString ? decodeText(p.bytes).replace(/\0+$/, '').trim() : '';
+      const n = shortWinArgs(t, (x) => shortTarget(x, false));
+      if (n !== t) out.set('P', encodeText(n));
       if (shortPath(v.get('D'), false, true)) out.set('D', null);
     }
     // A file specification's description, where some apps put the path.

@@ -1,6 +1,6 @@
 // Writes the files behind the sample buttons, with no dependencies:
-//   examples/jane-doe-cv.pdf             "Try a sample" (a tiny hand-written PDF writer)
-//   examples/jane-doe-cover-letter.docx  "Try a Word sample" (hand-written XML, zipped by src/zip.js)
+//   examples/jane-doe-cv.pdf             "Try the sample CV" (a tiny hand-written PDF writer)
+//   examples/jane-doe-cover-letter.docx  "Try the sample cover letter" (hand-written XML, zipped by src/zip.js)
 // Every name, address and date in them is made up.
 //
 //   node scripts/make-sample.mjs

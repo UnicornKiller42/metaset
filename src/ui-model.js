@@ -3,7 +3,7 @@
 // writers take, the plain warnings, and the old values to look for after
 // saving. Everything here is pure, so node:test can cover it.
 
-import { parseIsoDate, parsePdfDate } from './text.js';
+import { parseIsoDate, parsePdfDate, utcMs } from './text.js';
 
 // ---------------------------------------------------------------- fields
 
@@ -140,7 +140,7 @@ function wallToUtcMs(local) {
   if (!m) return null;
   const [, y, mo, d, h, mi, s = '0'] = m;
   if (+mo < 1 || +mo > 12 || +d < 1 || +d > 31 || +h > 23 || +mi > 59 || +s > 59) return null;
-  return Date.UTC(+y, +mo - 1, +d, +h, +mi, +s);
+  return utcMs(+y, +mo, +d, +h, +mi, +s);
 }
 
 // The offset this device uses at a wall-clock time (daylight saving included).
@@ -160,15 +160,23 @@ export function isoToForm(stored, offsetAt = deviceOffsetAt) {
   if (stored == null || stored === '') return { local: '', offset: offsetString(offsetAt(Date.now())) };
   const p = (/^\s*D:/.test(stored) ? parsePdfDate(stored) : parseIsoDate(stored)) ?? parsePdfDate(stored);
   if (!p) return { local: '', offset: offsetString(offsetAt(Date.now())), invalid: stored };
-  const wallMs = Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s);
+  // A date field takes no year below 1, so a date in the year 0 is left
+  // as stored, and one that is there in this device's zone (0001-01-01 UTC
+  // west of UTC) is shown in the zone it was stored in.
+  if (p.y < 1) return { local: '', offset: offsetString(offsetAt(Date.now())), invalid: stored };
+  const wallMs = utcMs(p.y, p.mo, p.d, p.h, p.mi, p.s);
   if (!p.tz) {
     const local = wallFromMs(wallMs);
     return { local, offset: deviceOffsetForWall(local, offsetAt), noZone: true };
   }
   const instant = wallMs - parseOffset(p.tz) * 60000;
   const off = offsetAt(instant);
-  return { local: wallFromMs(instant + off * 60000), offset: offsetString(off) };
+  const local = wallFromMs(instant + off * 60000);
+  if (beforeYear1(local)) return { local: wallFromMs(wallMs), offset: p.tz };
+  return { local, offset: offsetString(off) };
 }
+
+const beforeYear1 = (local) => !/^\d{4}/.test(local) || local.startsWith('0000');
 
 // The form's date -> ISO 8601 with offset; null when empty; undefined when
 // it can't be read.
@@ -183,7 +191,7 @@ export function formToIso(d) {
 export function instantOf(iso) {
   const p = parseIsoDate(iso ?? '');
   if (!p) return null;
-  return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - (p.tz ? parseOffset(p.tz) : 0) * 60000;
+  return utcMs(p.y, p.mo, p.d, p.h, p.mi, p.s) - (p.tz ? parseOffset(p.tz) : 0) * 60000;
 }
 
 // The same moment shown in another time zone.
@@ -191,7 +199,10 @@ export function reZone(d, offset) {
   const iso = formToIso(d);
   if (!iso) return { ...d, offset };
   const ms = instantOf(iso) + parseOffset(offset) * 60000;
-  return { local: wallFromMs(ms), offset };
+  const local = wallFromMs(ms);
+  // Not into the year 0, which a date field can't show.
+  if (beforeYear1(local)) return { ...d };
+  return { local, offset };
 }
 
 // A date form value for a moment, in this device's time zone.
@@ -615,7 +626,7 @@ function momentOf(stored) {
   const p = /^\s*D:/.test(s) ? parsePdfDate(s) : parseIsoDate(s) ?? parsePdfDate(s);
   if (!p) return s;
   const off = p.tz ? parseOffset(p.tz) : null;
-  return `${Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - (off ?? 0) * 60000}|${off}`;
+  return `${utcMs(p.y, p.mo, p.d, p.h, p.mi, p.s) - (off ?? 0) * 60000}|${off}`;
 }
 
 // Whether two stored dates say the same: the same moment in the same zone.
@@ -641,7 +652,9 @@ export function changedKeys(fields, initial, form) {
 
 const clip = (s, n = 40) => {
   const t = String(s).replace(/\s+/g, ' ').trim();
-  return t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t;
+  if (t.length <= n) return t;
+  // Not between the two halves of an emoji or other astral character.
+  return `${t.slice(0, n - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`;
 };
 
 const PLATFORM = [

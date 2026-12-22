@@ -1,7 +1,7 @@
 {
   "name": "metaset",
   "short_name": "metaset",
-  "description": "See and change who, when and which app a PDF or Office file says made it. Runs on your device; nothing is uploaded.",
+  "description": "See and change who, when and which app a PDF, Office or OpenDocument file says made it. Runs on your device; nothing is uploaded.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

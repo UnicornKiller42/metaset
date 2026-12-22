@@ -1,4 +1,4 @@
-// The "Try a sample" file, values that only an earlier revision holds, and
+// The "Try the sample CV" file, values that only an earlier revision holds, and
 // the service worker's precache list.
 
 import { test, describe } from 'node:test';

@@ -198,10 +198,12 @@ input:disabled, select:disabled { opacity: 0.45; }
 
 .message {
   margin-top: var(--s-5);
+  overflow-wrap: anywhere;
   border-left: 6px solid var(--leak);
   padding: var(--s-1) 0 var(--s-1) var(--s-4);
 }
 .message.soft { border-left-color: var(--ink); }
+.message:empty { margin: 0; padding: 0; border: 0; }
 
 /* ---------------------------------------------------------------- intro */
 
@@ -500,7 +502,7 @@ h2 { font-size: var(--t-18); font-weight: 700; letter-spacing: -0.01em; }
 .date > :first-child { border-radius: var(--r-control) 0 0 var(--r-control); }
 .date > :last-child { border-radius: 0 var(--r-control) var(--r-control) 0; margin-left: -1px; max-width: 12em; }
 .date > :focus { position: relative; z-index: 1; }
-.field-actions { display: inline-flex; flex-wrap: wrap; gap: var(--s-3); font-size: var(--t-13); }
+.field-actions { display: inline-flex; flex-wrap: wrap; gap: var(--s-3); font-size: var(--t-13); overflow-wrap: anywhere; }
 
 .warning {
   grid-column: 2 / 4;
@@ -550,7 +552,7 @@ h2 { font-size: var(--t-18); font-weight: 700; letter-spacing: -0.01em; }
 
 .result { margin-top: var(--s-5); scroll-margin-top: var(--s-4); }
 .result:focus { outline: none; }
-.result-sub { border-top: 2px solid var(--rule); padding-top: var(--s-5); font-size: var(--t-13); color: var(--ink-2); margin-bottom: var(--s-3); }
+.result-sub { border-top: 2px solid var(--rule); padding-top: var(--s-5); font-size: var(--t-13); color: var(--ink-2); margin-bottom: var(--s-3); overflow-wrap: anywhere; }
 .result-sub:empty { padding-top: var(--s-4); margin: 0; }
 .verify {
   display: grid;
@@ -561,7 +563,7 @@ h2 { font-size: var(--t-18); font-weight: 700; letter-spacing: -0.01em; }
 }
 .verify .verdict-line { grid-column: 1; }
 .verify.busy .verdict-line { color: var(--ink-3); }
-.verify-detail { grid-column: 1; margin-top: var(--s-4); max-width: 40em; color: var(--ink-2); }
+.verify-detail { grid-column: 1; margin-top: var(--s-4); max-width: 40em; color: var(--ink-2); overflow-wrap: anywhere; }
 .gone { grid-column: 2; grid-row: 1 / span 3; display: grid; gap: var(--s-3); align-content: start; padding-top: 6px; }
 .gone li { padding-bottom: var(--s-3); border-bottom: 1px solid var(--hair); overflow-wrap: anywhere; }
 .gone s, .gone .still {
@@ -586,7 +588,7 @@ h2 { font-size: var(--t-18); font-weight: 700; letter-spacing: -0.01em; }
 .readback .rb + .rb { border-top: 1px solid var(--hair); }
 .readback dl { grid-column: 2; }
 .readback .group h3 { padding-top: 12px; }
-.readback dt { font-weight: 600; display: flex; flex-direction: column; gap: 2px; }
+.readback dt { font-weight: 600; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 .readback dd { overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--s-2); }
 .readback .sub { flex-basis: 100%; font-size: var(--t-12); color: var(--ink-3); }
 mark {

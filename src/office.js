@@ -204,6 +204,38 @@ export function serializeXml(el) {
   return `<${el.name}${attrs}>${inner}</${el.name}>`;
 }
 
+// Where each element right under the root starts and ends in an XML text as
+// it is: [{ name, start, end }], or null if the text cannot be followed.
+function rootChildSpans(text) {
+  const spans = [];
+  const tagRe = /<([^\s/>]+)(?:\s*[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*\s*(\/?)>/y;
+  let depth = 0;
+  let open = null;
+  let i = 0;
+  for (;;) {
+    const lt = text.indexOf('<', i);
+    if (lt < 0) return depth === 0 ? spans : null;
+    let end;
+    if (text.startsWith('<!--', lt)) end = text.indexOf('-->', lt + 4) + 3;
+    else if (text.startsWith('<![CDATA[', lt)) end = text.indexOf(']]>', lt + 9) + 3;
+    else if (text.startsWith('<?', lt)) end = text.indexOf('?>', lt + 2) + 2;
+    else if (text[lt + 1] === '/') {
+      end = text.indexOf('>', lt) + 1;
+      if (end > 0 && --depth === 1) spans.push({ ...open, end });
+    } else {
+      tagRe.lastIndex = lt;
+      const m = tagRe.exec(text);
+      if (!m) return null;
+      end = tagRe.lastIndex;
+      if (depth === 1) open = { name: m[1], start: lt };
+      if (m[2] && depth === 1) spans.push({ ...open, end });
+      else if (!m[2]) depth++;
+    }
+    if (end <= lt) return null;
+    i = end;
+  }
+}
+
 const XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
 const toXmlBytes = (root) => utf8.encode(XML_DECL + serializeXml(root));
 
@@ -353,10 +385,13 @@ function readCore(root) {
   const core = Object.fromEntries(CORE_KEYS.map((k) => [k, null]));
   const raw = {};
   const warnings = [];
-  if (!root) return { core, raw, warnings };
+  // twins: a field written twice; only the last copy is shown.
+  let twins = false;
+  if (!root) return { core, raw, warnings, twins };
   for (const child of elements(root)) {
     const key = localName(child.name);
     if (!(key in CORE_PREFIX)) continue;
+    if (key in raw) twins = true;
     const value = textOf(child).trim();
     raw[key] = value;
     if (CORE_DATES.has(key)) {
@@ -365,7 +400,7 @@ function readCore(root) {
       core[key] = iso ?? (value || null);
     } else core[key] = value;
   }
-  return { core, raw, warnings };
+  return { core, raw, warnings, twins };
 }
 
 function readApp(root) {
@@ -427,14 +462,18 @@ function partText(e, src) {
   }
 }
 
-const attrValues = (text, re) => [...text.matchAll(re)].map((m) => unescapeXml(m[1]));
+// re captures a double-quoted value in group 1 or a single-quoted one in 2.
+const attrValues = (text, re) => [...text.matchAll(re)].map((m) => unescapeXml(m[1] ?? m[2]));
+// An attribute's value in either quotes, for attrValues.
+const QUOTED = `(?:"([^"]*)"|'([^']*)')`;
 
 const TRACK_TAGS = 'ins|del|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|tblPrExChange|trPrChange|tcPrChange|tblGridChange|numberingChange|cellIns|cellDel|cellMerge|customXmlInsRangeStart|customXmlDelRangeStart|customXmlMoveFromRangeStart|customXmlMoveToRangeStart|moveFromRangeStart|moveToRangeStart';
-const TRACK_RE = new RegExp(`<\\w+:(?:${TRACK_TAGS})\\b[^<>]*?\\s\\w+:author\\s*=\\s*"([^"]*)"`, 'g');
+// Any prefix or none: a part can make the main namespace its default.
+const TRACK_RE = new RegExp(`<(?:[\\w.-]+:)?(?:${TRACK_TAGS})\\b[^<>]*?\\s(?:[\\w.-]+:)?author\\s*=\\s*${QUOTED}`, 'g');
 // Word's XML parts at any depth (word/glossary/document.xml too), but not
 // the relationship parts.
 const WORD_TEXT_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$/i;
-const COMMENT_AUTHOR_RE = /<\w+:comment\b[^<>]*?\s\w+:author\s*=\s*"([^"]*)"/g;
+const COMMENT_AUTHOR_RE = new RegExp(`<(?:[\\w.-]+:)?comment\\b[^<>]*?\\s(?:[\\w.-]+:)?author\\s*=\\s*${QUOTED}`, 'g');
 // Word's comments and list of people, the main document's and the
 // glossary's (word/glossary/comments.xml, people.xml): the building blocks
 // of a template or cover page are a document of their own.
@@ -569,7 +608,7 @@ function findPeople(pkg, kind, depth = 0) {
     const names = [];
     for (const e of xmlParts(pkg, WORD_PEOPLE)) {
       parts.push(e.name);
-      pushAll(names, attrValues(safeText(pkg, e, warnings), /\s\w+:author\s*=\s*"([^"]*)"/g));
+      pushAll(names, attrValues(safeText(pkg, e, warnings), new RegExp(`\\s(?:[\\w.-]+:)?author\\s*=\\s*${QUOTED}`, 'g')));
     }
     add('people', 'word/people.xml lists the people who commented or edited, with their account IDs.', parts, names);
   }
@@ -582,7 +621,7 @@ function findPeople(pkg, kind, depth = 0) {
       const t = safeText(pkg, e, warnings);
       // "tc={GUID}" is not a name: it links a note to its threaded comment,
       // whose author is in xl/persons (listed below).
-      const found = [...t.matchAll(/<(?:\w+:)?author>([^<]*)<\/(?:\w+:)?author>/g)].map((m) => unescapeXml(m[1])).filter((n) => !/^tc=/.test(n));
+      const found = [...t.matchAll(/<(?:[\w.-]+:)?author>([^<]*)<\/(?:[\w.-]+:)?author>/g)].map((m) => unescapeXml(m[1])).filter((n) => !/^tc=/.test(n));
       parts.push(e.name);
       pushAll(names, found);
     }
@@ -593,7 +632,7 @@ function findPeople(pkg, kind, depth = 0) {
     const names = [];
     for (const e of xmlParts(pkg, /^xl\/persons\/[^/]+\.xml$/i)) {
       parts.push(e.name);
-      pushAll(names, attrValues(safeText(pkg, e, warnings), /\sdisplayName\s*=\s*"([^"]*)"/g));
+      pushAll(names, attrValues(safeText(pkg, e, warnings), new RegExp(`\\sdisplayName\\s*=\\s*${QUOTED}`, 'g')));
     }
     const threaded = xmlParts(pkg, /^xl\/threadedComments\//i).map((e) => e.name);
     add('people', 'The workbook lists the people in threaded comments (xl/persons).', [...parts, ...threaded], names);
@@ -627,7 +666,7 @@ function findPeople(pkg, kind, depth = 0) {
     const names = [];
     for (const e of xmlParts(pkg, /^ppt\/(commentAuthors|authors)\.xml$/i)) {
       parts.push(e.name);
-      pushAll(names, attrValues(safeText(pkg, e, warnings), /<\w+:(?:cmAuthor|author)\b[^<>]*?\sname\s*=\s*"([^"]*)"/g));
+      pushAll(names, attrValues(safeText(pkg, e, warnings), new RegExp(`<(?:[\\w.-]+:)?(?:cmAuthor|author)\\b[^<>]*?\\sname\\s*=\\s*${QUOTED}`, 'g')));
     }
     const comments = xmlParts(pkg, /^ppt\/comments\//i).map((e) => e.name);
     add('comment-authors', 'Slide comments name their authors; metaset changes them only when asked to.', [...parts, ...comments], names);
@@ -639,7 +678,7 @@ function findPeople(pkg, kind, depth = 0) {
     const names = [];
     for (const e of xmlParts(pkg, CHANGES_PARTS)) {
       parts.push(e.name);
-      pushAll(names, attrValues(safeText(pkg, e, warnings), /<(?:[\w.-]+:)?chgData\b[^<>]*?\sname\s*=\s*"([^"]*)"/g).filter(filled));
+      pushAll(names, attrValues(safeText(pkg, e, warnings), new RegExp(`<(?:[\\w.-]+:)?chgData\\b[^<>]*?\\sname\\s*=\\s*${QUOTED}`, 'g')).filter(filled));
     }
     add('change-history', 'PowerPoint keeps a history of who changed which slides, with their account IDs; Remove everything leaves it out.', parts, names);
   }
@@ -820,13 +859,45 @@ const shortenField = (instr) => {
 const FIELD_RUN_RE = /<(?:[\w.-]+:)?fldChar\b(?:[^<>"']|"[^"]*"|'[^']*')*?fldCharType\s*=\s*["'](begin|separate|end)["'](?:[^<>"']|"[^"]*"|'[^']*')*>|<((?:[\w.-]+:)?)(instrText|delInstrText)\b((?:[^<>"']|"[^"]*"|'[^']*')*?)(?:\/>|>([^<]*)<\/\2\3>)/g;
 const HAS_FIELDS = /instrText|delInstrText|fldSimple/;
 const fldSimpleRe = () => tagRe('fldSimple'); // tagRe is defined further down
-// The complex fields of a part: [{ code, runs: [{ index, length, prefix, name, attrs }] }].
+// The complex fields of a part, as [{ code, runs }] for the code in
+// w:instrText and [{ code, runs }] for the code in w:delInstrText, each run
+// { index, length, prefix, name, attrs }. A field edited while tracking
+// changes holds both: its code (w:instrText) and the parts taken out of it
+// (w:delInstrText), which are no part of that code. Such a field's
+// w:delInstrText entry also has `old`, the code before the edit (the
+// w:instrText runs outside w:ins and the w:delInstrText runs, in order), as
+// { code, live, spans }: live, the code after it; spans, run -> [start, end]
+// of its text in old.code.
 function complexFields(t) {
+  return complexFieldRuns(t).flatMap((f) => {
+    const out = ['instrText', 'delInstrText'].map((name) => {
+      const runs = f.runs.filter((r) => r.name === name);
+      return { code: runs.map((r) => r.code).join(''), runs };
+    });
+    const [live, deleted] = out;
+    if (live.runs.length && deleted.runs.length) {
+      const spans = new Map();
+      let code = '';
+      for (const r of f.runs) {
+        if (r.name === 'instrText' && r.inserted) continue;
+        spans.set(r, [code.length, code.length + r.code.length]);
+        code += r.code;
+      }
+      deleted.old = { code, live: live.code, spans };
+    }
+    return out.filter((x) => x.runs.length);
+  });
+}
+// [start, end] of each tracked insertion (w:ins) in a part.
+const INS_RE = /<((?:[\w.-]+:)?)ins\b(?:[^<>"'/]|"[^"]*"|'[^']*'|\/(?!>))*>[\s\S]*?<\/\1ins\s*>/g;
+const insertions = (t) => (t.includes('ins') ? [...t.matchAll(INS_RE)].map((m) => [m.index, m.index + m[0].length]) : []);
+function complexFieldRuns(t) {
   const fields = [];
   const open = [];
+  const ins = insertions(t);
   for (const m of t.matchAll(FIELD_RUN_RE)) {
     if (m[1] === 'begin') {
-      const f = { code: '', runs: [], done: false };
+      const f = { runs: [], done: false };
       fields.push(f);
       open.push(f);
     } else if (m[1]) {
@@ -836,32 +907,67 @@ function complexFields(t) {
     } else {
       const f = open.at(-1);
       if (!f || f.done) continue;
-      f.code += unescapeXml(m[5] ?? '');
-      f.runs.push({ index: m.index, length: m[0].length, prefix: m[2], name: m[3], attrs: m[4] });
+      f.runs.push({ index: m.index, length: m[0].length, prefix: m[2], name: m[3], attrs: m[4], code: unescapeXml(m[5] ?? ''), inserted: ins.some(([a, b]) => m.index > a && m.index < b) });
     }
   }
   return fields;
 }
+// The folder part of each local path in a field code, as [start, end] in
+// the code: the path up to its last \\, / or colon. A file name keeps no
+// folder.
+function fieldFolders(code) {
+  const m = LINK_FIELD.exec(code);
+  if (!m) return [];
+  const out = [];
+  for (const a of m[2].matchAll(FIELD_ARG)) {
+    if (!fieldArgPath(a[1], a[2])) continue;
+    const v = (a[1] ?? a[2]).split('#')[0];
+    const start = m[1].length + a.index + (a[1] != null ? 1 : 0);
+    const end = Math.max(v.lastIndexOf('\\'), v.lastIndexOf('/'), v.lastIndexOf(':')) + 1;
+    if (end > 0) out.push([start, start + end]);
+  }
+  return out;
+}
+const folderOf = (p) => p.slice(0, Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'), p.lastIndexOf(':')) + 1).toLowerCase();
+// The code an edited field had before, when one of its paths was in a
+// folder the code it has now does not name.
+const oldFolders = (old) => {
+  const now = new Set(fieldPaths(old.live).map(folderOf));
+  return fieldPaths(old.code).some((p) => !now.has(folderOf(p)));
+};
 // The field codes of a part, as text.
 function fieldCodes(t) {
   if (!HAS_FIELDS.test(t)) return [];
-  const out = complexFields(t).map((f) => f.code);
+  const out = complexFields(t).flatMap((f) => (f.old && oldFolders(f.old) ? [f.code, f.old.code] : [f.code]));
   for (const tag of t.match(fldSimpleRe()) ?? []) out.push(relAttrs(tag).instr ?? '');
   return out;
 }
 // The part with the local paths in its link fields shortened to the file
 // name. A changed complex field gets its whole code in its first w:instrText
-// run; the others stay, empty.
+// run (w:delInstrText for a deleted one); the others stay, empty. The
+// w:delInstrText runs of an edited field lose what was a folder in the
+// code before the edit and keep the rest.
 function shortenFieldCodes(t) {
   if (!HAS_FIELDS.test(t)) return t;
   const edits = [];
+  const runText = (r, s) => {
+    const attrs = /\sxml:space\s*=/.test(r.attrs) ? r.attrs : `${r.attrs} xml:space="preserve"`;
+    return `<${r.prefix}${r.name}${attrs}>${escText(s)}</${r.prefix}${r.name}>`;
+  };
   for (const f of complexFields(t)) {
+    if (f.old) {
+      const folders = fieldFolders(f.old.code);
+      if (!folders.length) continue;
+      for (const r of f.runs) {
+        const [start] = f.old.spans.get(r);
+        const kept = r.code.split('').filter((c, i) => !folders.some(([a, b]) => start + i >= a && start + i < b)).join('');
+        if (kept !== r.code) edits.push({ ...r, text: runText(r, kept) });
+      }
+      continue;
+    }
     const now = shortenField(f.code);
     if (now === f.code || !f.runs.length) continue;
-    f.runs.forEach((r, i) => {
-      const attrs = /\sxml:space\s*=/.test(r.attrs) ? r.attrs : `${r.attrs} xml:space="preserve"`;
-      edits.push({ ...r, text: `<${r.prefix}${r.name}${attrs}>${i === 0 ? escText(now) : ''}</${r.prefix}${r.name}>` });
-    });
+    f.runs.forEach((r, i) => edits.push({ ...r, text: runText(r, i === 0 ? now : '') }));
   }
   let out = t;
   for (const e of edits.sort((a, b) => b.index - a.index)) out = out.slice(0, e.index) + e.text + out.slice(e.index + e.length);
@@ -1683,7 +1789,8 @@ function newAppRoot() {
 function editApp(root, changes, removeAll, order = null) {
   const prefix = prefixOf(root.name);
   const q = (n) => (prefix ? `${prefix}:${n}` : n);
-  const find = (key) => elements(root).filter((c) => localName(c.name) === key && [NS.ep, NS.epStrict].includes(nsOf(c)));
+  // A plain field in any namespace too: the reader shows it by its name.
+  const find = (key) => elements(root).filter((c) => localName(c.name) === key && ([NS.ep, NS.epStrict].includes(nsOf(c)) || !elements(c).length));
   const drop = (key) => {
     root.children = root.children.filter((c) => !(typeof c === 'object' && find(key).includes(c)));
   };
@@ -1695,6 +1802,8 @@ function editApp(root, changes, removeAll, order = null) {
       drop(key);
       continue;
     }
+    // A whole number in Office's schema: Word calls the file damaged otherwise.
+    if (key === 'TotalTime' && !fitsVt('int', String(v))) throw new OfficeError(`TotalTime: not a whole number: ${v}`);
     const existing = find(key);
     if (existing.some((c) => elements(c).length)) throw new OfficeError(`app.${key} is a structured field and cannot be set as text`);
     // An existing field keeps its place (so the file keeps its app's order);
@@ -1819,7 +1928,9 @@ const INT_RANGE = { i4: 2n ** 31n, int: 2n ** 31n, i8: 2n ** 63n };
 function fitsVt(type, v) {
   const t = v.trim();
   if (type in INT_RANGE) return /^[+-]?\d+$/.test(t) && BigInt(t) >= -INT_RANGE[type] && BigInt(t) < INT_RANGE[type];
-  if (type === 'r8' || type === 'r4' || type === 'decimal') return t !== '' && Number.isFinite(Number(t));
+  // As XML Schema writes a number: no 0x1F, 0b101 or 0o17; decimal takes no exponent.
+  if (type === 'r8' || type === 'r4') return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(t) && Number.isFinite(Number(t));
+  if (type === 'decimal') return /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(t);
   if (type === 'bool') return /^(?:true|false|1|0)$/.test(t);
   if (type === 'filetime') return toW3cdtf(t) != null;
   return true;
@@ -2008,23 +2119,39 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   };
 
-  // core.xml
+  // core.xml. One that holds a field twice loses the earlier copies even when
+  // nothing in it changes: the page showed only the last copy, and the copy
+  // keeps only that one. Everything else in the part stays as it was.
   const dates = removeAll ? undefined : options.dates;
-  if (removeAll || touches(changes.core) || dates === 'minute') {
-    let current = {};
-    if (parts.core.name) {
-      try {
-        current = readCore(pkg.xml(parts.core.name)).core;
-      } catch {
-        current = {}; // unreadable: start over
-      }
+  let readCurrent = null;
+  if (parts.core.name) {
+    try {
+      readCurrent = readCore(pkg.xml(parts.core.name));
+    } catch {
+      readCurrent = null; // unreadable: kept as it is, or started over below
     }
+  }
+  if (removeAll || touches(changes.core) || dates === 'minute') {
+    const current = readCurrent?.core ?? {};
     const root = buildCore(current, changes.core, removeAll, dates);
     const name = parts.core.name ?? DEFAULT_PART.core;
     if (parts.core.name || root.children.length) {
       replaced.set(name.toLowerCase(), toXmlBytes(root));
       if (!parts.core.name) added.push(name);
       linkPart('core', name);
+    }
+  } else if (readCurrent?.twins) {
+    const src = pkg.get(parts.core.name).read();
+    const text = decodeXmlBytes(src);
+    const spans = rootChildSpans(text);
+    if (spans) {
+      const last = new Map();
+      for (const s of spans) if (localName(s.name) in CORE_PREFIX) last.set(localName(s.name), s);
+      let after = text;
+      for (const s of [...spans].reverse()) {
+        if (localName(s.name) in CORE_PREFIX && last.get(localName(s.name)) !== s) after = after.slice(0, s.start) + after.slice(s.end);
+      }
+      replaced.set(parts.core.name.toLowerCase(), encodeLike(src, after));
     }
   }
 
@@ -2074,16 +2201,25 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
-  // custom.xml
+  // custom.xml. With no relationship to a custom properties part the reader
+  // falls back to docProps/custom.xml, so a leftover one there goes with the
+  // part the relationship named, or the copy would show its properties.
+  const unlinkCustom = () => {
+    unlinkPart('custom', parts.custom.name);
+    const leftover = pkg.get(DEFAULT_PART.custom);
+    if (leftover && leftover.name.toLowerCase() !== parts.custom.name?.toLowerCase()) unlinkPart('custom', leftover.name);
+  };
   if (removeAll) {
-    if (parts.custom.name || parts.custom.rel) unlinkPart('custom', parts.custom.name);
+    if (parts.custom.name || parts.custom.rel) unlinkCustom();
     if (touches(changes.custom)) {
       const root = editCustom(newCustomRoot(), Object.fromEntries(Object.entries(changes.custom).filter(([, v]) => !isRemove(v))));
       if (elements(root).length) {
         const name = DEFAULT_PART.custom;
         removed.delete(name.toLowerCase());
         replaced.set(name.toLowerCase(), toXmlBytes(root));
-        if (!parts.custom.name) added.push(name);
+        // Always docProps/custom.xml, whatever the old part was called: added
+        // unless the package has one (then rewritten in place).
+        if (!pkg.get(name)) added.push(name);
         linkPart('custom', name);
       }
     }
@@ -2102,7 +2238,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       replaced.set(name.toLowerCase(), toXmlBytes(root));
       if (!parts.custom.name) added.push(name);
       linkPart('custom', name);
-    } else if (parts.custom.name || parts.custom.rel) unlinkPart('custom', parts.custom.name);
+    } else if (parts.custom.name || parts.custom.rel) unlinkCustom();
   }
 
   // Parts that go whole, with their own relationship parts, their content
@@ -2204,8 +2340,10 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       const fns = partFixes.filter(([re]) => re.test(e.name));
-      if (!fns.length || removed.has(key) || replaced.has(key)) continue;
-      const part = partText(e);
+      if (!fns.length || removed.has(key)) continue;
+      // Go on from a text changed above (an embedded workbook's personal
+      // views are renamed in xl/workbook.xml, which also holds the folder).
+      const part = partText(e, replaced.get(key));
       if (!part) continue;
       const { src } = part;
       let { text } = part;

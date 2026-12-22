@@ -18,7 +18,7 @@ import { PDFDict, PDFName, PDFRef, PDFStream, PDFString } from './objects.js';
 import { decodeText, parsePdfDate, partsToIso } from './text.js';
 import { imageCodec, imageDataMetadata } from './image-meta.js';
 import { isLimitError } from './document.js';
-import { isLocalTarget, showTarget } from './local-paths.js';
+import { isHfsPath, isLocalTarget, showTarget } from './local-paths.js';
 
 const MAX_DEPTH = 64;
 const MAX_NODES = 100000;
@@ -77,6 +77,43 @@ export const isLocalPdfPath = (t) => isLocalTarget(t) || /^\/[A-Za-z]\//.test(t)
 // A Launch action's Windows folder or argument without the double quotes a
 // command line puts around a path with a space in it.
 export const unquote = (t) => /^"(.*)"$/s.exec(t)?.[1] ?? t;
+// A Launch action's Windows file to open (/P) is a command line too: one
+// path, or arguments with paths among them, in double quotes
+// (/s "C:\Users\jdoe\run.txt") or not (/s C:\Users\jdoe\run.txt).
+// QUOTED_ARG finds each quoted part. Inside quotes a backslash escapes a
+// quote (-m "say \"hi\""), except one that ends the argument, as after a
+// folder ("C:\Temp\" -q).
+export const QUOTED_ARG = /"((?:[^"\\]|\\"(?!\s|$)|\\)*)"/g;
+// A quoted part, or a word outside quotes.
+const WIN_ARG = new RegExp(`${QUOTED_ARG.source}|([^\\s"]+)`, 'g');
+// The local paths in /P, each with where it is (index, length of the text
+// it takes) and whether it is quoted. The whole text is one path when
+// nothing in it is quoted and it is a local path starting with one (or a
+// classic Mac path, whose volume name can have a space), as
+// C:\Users\jdoe\My Notes\todo.txt; else each quoted part that is a local
+// path, and each word outside quotes that is one: a path with a space needs
+// quotes on a Windows command line.
+export function winArgParts(t) {
+  const args = [...t.matchAll(WIN_ARG)];
+  const words = args.filter((m) => m[2] != null).map((m) => m[2]);
+  const local = (p) => p && isLocalPdfPath(p);
+  if (words.length === args.length && local(t) && (local(words[0]) || isHfsPath(t) || !words.some(local))) {
+    return [{ index: 0, length: t.length, path: t, quoted: false }];
+  }
+  return args.filter((m) => local(m[1] ?? m[2]))
+    .map((m) => ({ index: m.index, length: m[0].length, path: m[1] ?? m[2], quoted: m[1] != null }));
+}
+export const winArgPaths = (t) => winArgParts(t).map((a) => a.path);
+// /P with each local path in it put through short, in its quotes if any.
+export function shortWinArgs(t, short) {
+  let out = '';
+  let at = 0;
+  for (const a of winArgParts(t)) {
+    out += t.slice(at, a.index) + (a.quoted ? `"${short(a.path)}"` : short(a.path));
+    at = a.index + a.length;
+  }
+  return out + t.slice(at);
+}
 
 // The local paths an action names, as text: [] when none.
 export function actionPaths(doc, a) {
@@ -101,8 +138,9 @@ export function actionPaths(doc, a) {
   spec(a.get('F'));
   const win = doc.resolve(a.get('Win'));
   // Its Windows parameters: the program (/F), the folder to start in (/D)
-  // and the file to open (/P), the last two quoted when they hold a space.
-  if (win instanceof PDFDict) out.push(text(win.get('F')), unquote(text(win.get('D'))), unquote(text(win.get('P'))));
+  // and the file to open (/P), the last two quoted when they hold a space,
+  // /P maybe with arguments.
+  if (win instanceof PDFDict) out.push(text(win.get('F')), unquote(text(win.get('D'))), ...winArgPaths(text(win.get('P'))));
   return out.filter((t) => t && isLocalPdfPath(t));
 }
 

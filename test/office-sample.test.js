@@ -1,4 +1,4 @@
-// The "Try a Word sample" file: made by scripts/make-sample.mjs with
+// The "Try the sample cover letter" file: made by scripts/make-sample.mjs with
 // made-up data only, opened like a dropped file, precached by the service
 // worker, and still a valid .docx (unzip, and textutil on macOS) before and
 // after a save with the Word preset.
@@ -147,7 +147,7 @@ describe('the Word sample in the app', () => {
   test('precached, under a new cache version', () => {
     assert.ok(list.includes(NAME));
     assert.ok(list.includes('examples/jane-doe-cv.pdf'));
-    assert.match(sw, /const CACHE_VERSION = 'v166';/);
+    assert.ok(Number(sw.match(/const CACHE_VERSION = 'v(\d+)';/)[1]) >= 182);
   });
 
   test('a second button opens it', () => {

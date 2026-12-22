@@ -62,6 +62,16 @@ export function encodeText(str) {
 
 const pad = (n, w = 2) => String(n).padStart(w, '0');
 
+// Milliseconds since 1970 for a UTC clock time, month 1 to 12. Date.UTC
+// reads a year from 0 to 99 as 1900 to 1999, so 0001-01-01 (.NET's empty
+// date) would become 1901; setUTCFullYear takes the year as written.
+export function utcMs(y, mo, d, h = 0, mi = 0, s = 0) {
+  const t = new Date(0);
+  t.setUTCFullYear(y, mo - 1, d);
+  t.setUTCHours(h, mi, s, 0);
+  return t.getTime();
+}
+
 // Whether parts name a real clock time on a day the month has: Date.UTC
 // moves 30 February to 2 March, and every date shown or written goes
 // through it. Years go by their place in the 400-year cycle (Date.UTC reads
@@ -162,7 +172,7 @@ const offsetMinutes = (tz) => (tz === 'Z' ? 0 : (tz[0] === '-' ? -1 : 1) * (+tz.
 // The same moment as UTC parts (a date without a zone keeps its clock time).
 export function partsToUtc(p) {
   if (!p.tz) return { ...p, tz: 'Z' };
-  const ms = Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - offsetMinutes(p.tz) * 60000;
+  const ms = utcMs(p.y, p.mo, p.d, p.h, p.mi, p.s) - offsetMinutes(p.tz) * 60000;
   const d = new Date(ms);
   return {
     y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(),
@@ -171,7 +181,13 @@ export function partsToUtc(p) {
 }
 
 export function partsToPdf(p, style = 'standard') {
-  if (style === 'quartz' || style === 'skia') p = partsToUtc(p);
+  if (style === 'quartz' || style === 'skia') {
+    // A PDF date has four digits for the year, so a moment that falls
+    // before the year 0 or after 9999 in UTC is written in its own zone.
+    const u = partsToUtc(p);
+    if (u.y >= 0 && u.y <= 9999) p = u;
+    else style = 'standard';
+  }
   const base = `D:${pad(p.y, 4)}${pad(p.mo)}${pad(p.d)}${pad(p.h)}${pad(p.mi)}${pad(p.s)}`;
   if (!p.tz) return base;
   const zero = p.tz === 'Z' || offsetMinutes(p.tz) === 0;

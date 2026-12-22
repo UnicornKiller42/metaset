@@ -87,17 +87,26 @@ export function detectKind(name, bytes) {
 
 const PDF_LABELS = { CreationDate: 'Created', ModDate: 'Last changed', Creator: 'Made with', Producer: 'PDF made by' };
 
-// A note for values that only an earlier saved version inside the file holds.
-export function olderNote(older) {
+// A note for values that only an earlier saved version inside the file holds,
+// in parts: text, and { old } for each old value, which the note quotes. The
+// page marks the values from these parts, so a value holding a quote mark is
+// still marked whole.
+export function olderNoteParts(older) {
   if (!older?.length) return null;
   const isDate = (o) => /Date$/.test(o.key);
   const named = older.filter((o) => !isDate(o));
-  const parts = named.slice(0, 3).map((o) => `${PDF_LABELS[o.key] ?? o.key} “${o.value}”`);
-  if (named.length > 3) parts.push(`${named.length - 3} more`);
+  const items = named.slice(0, 3).map((o) => [`${PDF_LABELS[o.key] ?? o.key} `, '“', { old: String(o.value) }, '”']);
+  if (named.length > 3) items.push([`${named.length - 3} more`]);
   const dates = older.length - named.length;
-  if (dates) parts.push(dates === 1 ? 'an older date' : 'older dates');
-  const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
-  return `This file was changed after it was first saved, and the earlier version is still inside it. Any PDF tool can read its old details: ${list}. A new copy from metaset leaves the earlier versions out.`;
+  if (dates) items.push([dates === 1 ? 'an older date' : 'older dates']);
+  const list = items.flatMap((item, i) => [i === 0 ? '' : i === items.length - 1 ? ' and ' : ', ', ...item]);
+  return ['This file was changed after it was first saved, and the earlier version is still inside it. Any PDF tool can read its old details: ',
+    ...list, '. A new copy from metaset leaves the earlier versions out.'];
+}
+
+// The same note as plain text.
+export function olderNote(older) {
+  return olderNoteParts(older)?.map((x) => (typeof x === 'string' ? x : x.old)).join('') ?? null;
 }
 
 function pdfView(meta) {
@@ -160,6 +169,10 @@ const PEOPLE_TEXT = {
   'tracked-change-authors': 'Tracked changes in this file name the people who made them',
   people: 'This file keeps a list of the people who commented or edited',
 };
+// A shared workbook's personal views (in xl/workbook.xml) come as a list of
+// people too, but name whoever opened the workbook.
+const PERSONAL_VIEWS = 'This shared workbook keeps a personal view for each person who opened it, named after them';
+const peopleLead = (w) => (w.type === 'people' && (w.parts ?? []).length && w.parts.every((p) => /^xl\/[^/]+\.xml$/i.test(p)) ? PERSONAL_VIEWS : PEOPLE_TEXT[w.type]);
 // Kinds that come once per field or part but get one note between them.
 const GROUPED = new Set(['bad-date', 'unreadable-part']);
 const OFFICE_TEXT = {
@@ -184,7 +197,7 @@ const OFFICE_TEXT = {
     return `${plural(w.count, 'A document embedded in this one', '# documents embedded in this one')} (such as the spreadsheet behind a chart) ${plural(w.count, 'keeps its', 'keep their')} own metadata, which can include an author, a company and dates${names ? `. ${plural(w.count, 'It names', 'They name')} ${names}` : ''}. metaset leaves this out of the new copy.${keptText ? ` ${keptText}` : ''}`;
   },
   'local-file-links': (w) => {
-    const shown = (w.targets ?? []).slice(0, 2).join(', ');
+    const shown = qList((w.targets ?? []).slice(0, 2));
     const pictures = w.pictures ?? 0;
     const descriptions = w.descriptions ?? 0;
     const links = w.count - pictures - descriptions;
@@ -198,7 +211,7 @@ const OFFICE_TEXT = {
     return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
   },
   'saved-folder': (w) => {
-    const shown = (w.folders ?? []).slice(0, 2).join(', ');
+    const shown = qList((w.folders ?? []).slice(0, 2));
     return `The workbook remembers the folder it was last saved in${shown ? `, ${shown},` : ''} which can show a user name and folder names. metaset leaves this out of the new copy.`;
   },
   'reserved-by': (w) => {
@@ -210,11 +223,13 @@ const OFFICE_TEXT = {
     return `${plural(w.count, 'A pivot table in this workbook names', '# pivot tables in this workbook name')} the person who last refreshed ${plural(w.count, 'it', 'them')}${names ? `, ${names}` : ''}. metaset leaves the name out of the new copy; the data and the refresh date stay.`;
   },
   printer: (w) => {
-    const shown = (w.printers ?? []).slice(0, 2).join(', ');
-    return `The print setup names the printer it was last set up for${shown ? `, ${shown},` : ''} which can name a company, an office or a computer, and the printer driver can add its own data, sometimes with a user name. metaset leaves both out of the new copy; paper size and the rest of the print setup stay.`;
+    const shown = qList((w.printers ?? []).slice(0, 2));
+    // A driver setup with data and no printer name: don't claim a name.
+    if (!shown) return 'The print setup keeps the printer driver’s data from when it was last set up, which can name the printer, a company, an office or a computer, sometimes with a user name. metaset leaves it out of the new copy; paper size and the rest of the print setup stay.';
+    return `The print setup names the printer it was last set up for, ${shown}, which can name a company, an office or a computer, and the printer driver can add its own data, sometimes with a user name. metaset leaves both out of the new copy; paper size and the rest of the print setup stay.`;
   },
   'app-generator': (w) => {
-    const shown = (w.generators ?? []).slice(0, 2).join(', ');
+    const shown = qList((w.generators ?? []).slice(0, 2));
     return `The file names the macOS text system that wrote it${shown ? `, ${shown}` : ''}, as files from TextEdit and other Mac apps do, and its version can tell the macOS release. “Remove everything” leaves it out, as does changing “Made with”.`;
   },
   'change-history': (w) => {
@@ -232,7 +247,7 @@ const OFFICE_TEXT = {
     return `${plural(w.count, 'A field in the text shows', '# fields in the text show')} the author or sender${names ? `, such as ${names}` : ''}, as the app filled ${plural(w.count, 'it', 'them')} in. ${plural(w.count, 'It is', 'They are')} part of the text, so metaset keeps ${plural(w.count, 'it', 'them')}; change or remove ${plural(w.count, 'it', 'them')} in the app before you send the file.`;
   },
   'odf-macros': () => 'This file has macros (Basic or scripts), which can name the person who wrote them in their code or comments. metaset keeps them as they are; remove them in the app if you don’t need them.',
-  'odf-mail-merge': (w) => `The file remembers the data source of a mail merge${w.sources?.length ? `, ${listText(w.sources.slice(0, 2))},` : ''} which can name a database or an address list on the computer it was made on. metaset keeps it; remove the mail merge in the app if you don’t need it.`,
+  'odf-mail-merge': (w) => `The file remembers the data source of a mail merge${w.sources?.length ? `, ${listText(w.sources.slice(0, 2).map(q))},` : ''} which can name a database or an address list on the computer it was made on. metaset keeps it; remove the mail merge in the app if you don’t need it.`,
   'odf-encrypted': () => "This file is password-protected, so metaset can't read its text, comments or tracked changes and can't tell whether they name anyone. They stay as they are; the document properties can still be changed.",
   'embedded-custom-xml': (w) => {
     const docs = w.docs?.length ?? 1;
@@ -325,10 +340,26 @@ const PART_WORDS = [
 const partWords = (p) => PART_WORDS.find(([re]) => re.test(p))?.[1] ?? `the part ${p}`;
 const plural = (n, one, many) => (n === 1 ? one : many.replace('#', String(n)));
 const day = (iso) => String(iso).slice(0, 10);
+// A name or path a note quotes from the file: a numbered mark in the note's
+// text, which noted() turns into a part of its own, so the page can show it
+// in a bdi and two right-to-left names in a row keep their order.
+// The mark holds a key made when the page loads: a note also quotes text
+// from the file outside these marks (a date, a part name), and text there
+// that looks like a mark must stay text, not become a part.
+const MARK_KEY = Array.from(globalThis.crypto.getRandomValues(new Uint32Array(2)), (n) => n.toString(36)).join('');
+const MARK = new RegExp(`\uFDD0${MARK_KEY}\\.(\\d+)\uFDD1`);
+let quoted = [];
+const q = (v) => `\uFDD0${MARK_KEY}.${quoted.push(String(v)) - 1}\uFDD1`;
+const qList = (a) => a.map(q).join(', ');
+const noted = (note) => {
+  const parts = String(note.text).split(MARK).map((x, i) => (i % 2 ? { value: quoted[x] } : x)).filter((x) => x !== '');
+  quoted = [];
+  return { ...note, text: parts.map((x) => x.value ?? x).join(''), parts };
+};
 const namesOf = (w, max = 6) => {
   const names = (w.names ?? []).slice(0, max);
   const more = (w.names?.length ?? 0) - names.length;
-  return names.length ? `${names.join(', ')}${more > 0 ? ` and ${more} more` : ''}` : '';
+  return names.length ? `${qList(names)}${more > 0 ? ` and ${more} more` : ''}` : '';
 };
 // " dated 2024-05-03" or " dated between 2023-01-02 and 2024-05-03", or ''.
 const datedText = (dates) => {
@@ -407,7 +438,7 @@ const PDF_TEXT = {
   },
   'figure-info': (w) => {
     const names = namesOf(w);
-    const files = (w.files ?? []).slice(0, 2).join(', ');
+    const files = qList((w.files ?? []).slice(0, 2));
     return `${plural(w.count, 'A figure in this PDF keeps', '# figures in this PDF keep')} details of the PDF ${plural(w.count, 'it was', 'they were')} made from, such as its author, dates and file name${names || files ? ` (${[names && `by ${names}`, files && `from ${files}`].filter(Boolean).join(', ')})` : ''}, because pdfTeX and LuaTeX copy them in. metaset leaves this out of the new copy.`;
   },
 };
@@ -557,7 +588,7 @@ export function hiddenNotes(warnings, kind = 'office') {
       offered.add(fix.id);
       note.fix = fix;
     }
-    out.push(note);
+    out.push(noted(note));
   };
   for (const w of warnings ?? []) {
     if (PEOPLE_TEXT[w.type]) {
@@ -565,11 +596,11 @@ export function hiddenNotes(warnings, kind = 'office') {
       const fix = fixFor(w, kind);
       const advice = ODF_KINDS.has(kind) ? ' “Remove everything” puts “Author” in their place.'
         : fix ? '' : peopleAdvice(w, warnings, kind);
-      withFix(w, { type: w.type, text: `${PEOPLE_TEXT[w.type]}${names.length ? `: ${names.join(', ')}` : ''}.${advice}` });
+      withFix(w, { type: w.type, text: `${peopleLead(w)}${names.length ? `: ${qList(names)}` : ''}.${advice}` });
     } else if (kind !== 'pdf' && GROUPED.has(w.type)) {
       if (grouped.has(w.type)) continue;
       grouped.add(w.type);
-      out.push({ type: w.type, text: OFFICE_TEXT[w.type]({ ...w, all: warnings.filter((x) => x.type === w.type) }) });
+      out.push(noted({ type: w.type, text: OFFICE_TEXT[w.type]({ ...w, all: warnings.filter((x) => x.type === w.type) }) }));
     } else if (kind !== 'pdf' && OFFICE_TEXT[w.type]) {
       withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w), ...(w.dropped ? { dropped: true } : {}), ...(w.type === 'embedded-documents' && !w.count ? { keptOnly: true } : {}), ...goneLabels(w) });
     } else if (kind === 'pdf' && PDF_TEXT[w.type]) {
@@ -750,7 +781,8 @@ export function openErrorText(err, size) {
 
 // The one line the reader sees when the new copy can't be written. An
 // OpenDocument file takes only a whole number as its revision number and
-// only a duration (or minutes) as its editing time, so a box with something
+// only a duration (or minutes) as its editing time, and an Office file only
+// a whole number as its minutes spent editing, so a box with something
 // else in it is named, with what it takes. A file too large to handle keeps
 // the error's own line, which says so; other errors are the writer's own
 // words, which tell the reader nothing they can act on.
@@ -758,6 +790,9 @@ export function saveErrorText(err) {
   const msg = err?.message ?? '';
   if (/^revision: not a whole number/.test(msg)) {
     return "metaset couldn't write the new copy: Revision number takes only a whole number, such as 3. Change it or empty the box, and save again.";
+  }
+  if (/^TotalTime: not a whole number/.test(msg)) {
+    return "metaset couldn't write the new copy: Minutes spent editing takes only a whole number, such as 90. Change it or empty the box, and save again.";
   }
   if (/^editingDuration: not a duration/.test(msg)) {
     return "metaset couldn't write the new copy: Time spent editing takes a duration as the file stores it, such as PT1H30M, or a number of minutes, such as 90. Change it or empty the box, and save again.";

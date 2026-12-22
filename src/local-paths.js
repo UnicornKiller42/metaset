@@ -31,7 +31,8 @@ export function showTarget(t) {
     // keep as is
   }
   if (isHfsPath(s)) return s.replace(/^file:(?:\/\/localhost)?\/*/i, '');
-  return s.replace(/^file:\/\/localhost\//i, 'file:///').replace(/^file:\/\/\/(?=[A-Za-z]:)/i, '').replace(/^file:\/\/\//i, '/').replace(/^file:\/\//i, '\\\\').replace(/^file:/i, '');
+  // Office writes a network share as file:///\\server\share\...
+  return s.replace(/^file:\/\/localhost\//i, 'file:///').replace(/^file:\/\/\/(?=[A-Za-z]:|\\\\)/i, '').replace(/^file:\/\/\//i, '/').replace(/^file:\/\//i, '\\\\').replace(/^file:/i, '');
 }
 
 // The file name alone (and any #fragment): Word and Excel look for it next to
@@ -40,7 +41,18 @@ export function showTarget(t) {
 export function shortTarget(t, fragment = true) {
   const hash = fragment ? t.indexOf('#') : -1;
   const path = hash >= 0 ? t.slice(0, hash) : t;
-  let base = path.split(/[\\/]/).filter(Boolean).pop() ?? '';
-  if (base.includes(':') && isHfsPath(base)) base = base.split(':').filter(Boolean).pop() ?? '';
-  return `${base && !base.includes(':') ? base : '.'}${hash >= 0 ? t.slice(hash) : ''}`;
+  // Separators can be percent-escaped (file:///%5C%5Csrv%5Cshare%5Cx.xlsx,
+  // C%3A%2FUsers%2F...): cut as if decoded, but keep the name's own escaping
+  // (My%20File.xlsx) so the link still resolves. Only a file: URL escapes:
+  // in a plain path (C:\..., \\server\...) a '%' is part of the name.
+  const url = /^file:/i.test(path);
+  let base = path.split(url ? /[\\/]|%2F|%5C/i : /[\\/]/).filter(Boolean).pop() ?? '';
+  if (/:|%3A/i.test(base) && isHfsPath(base)) base = base.split(url ? /:|%3A/i : /:/).filter(Boolean).pop() ?? '';
+  // A linked object's source names its cells after a '!', as in
+  // Book1.xlsx!Sheet1!R1C1:R4C4: a colon there is part of the range, the
+  // last of them, and only as one colon between two cells.
+  const names = (url ? unpercent(base) : base).split('!');
+  const range = names.length > 1 ? names.pop() : '';
+  const ok = names[0] && !names.some((n) => n.includes(':')) && /^(?:[^:]*|[^:]+:[^:]+)$/.test(range);
+  return `${ok ? base : '.'}${hash >= 0 ? t.slice(hash) : ''}`;
 }
