@@ -16,6 +16,9 @@
 // A third pass, after patches 1-55, found the API section naming only two
 // of writeMetadata's options, and the summary at the top of src/pdf.js
 // leaving out readMetadata's repaired and cutOff.
+// A fourth pass found the README and the picture notes saying that a JPEG
+// 2000 picture loses its XML, UUID and IPR boxes, while one with a fragment
+// table, or with those boxes inside another box, keeps them.
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,8 +27,10 @@ import { openErrorText, hiddenNotes } from '../src/ui-formats.js';
 import { resolvePreset } from '../src/presets.js';
 import { longLists, MAX_LIST_VALUES } from '../src/ui-model.js';
 import { readMetadata, writeMetadata } from '../src/pdf.js';
+import { readOfficeMetadata, writeOfficeMetadata } from '../src/office.js';
+import { readZip, writeZip } from '../src/zip.js';
 import { encryptedPdf } from './fixtures.js';
-import { makePdf } from './helpers.js';
+import { makePdf, stream, findValue } from './helpers.js';
 
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
 const step1 = readme.slice(readme.indexOf('## How to use'), readme.indexOf('\n2. ', readme.indexOf('## How to use')));
@@ -139,5 +144,84 @@ describe('the README after patches 1-55', () => {
       'annotationAuthors', 'annotationAuthorName', 'removeEmbeddedFiles', 'removeJavaScript', 'keepNestedXmp', 'keepPieceInfo']) {
       assert.match(api, new RegExp(`\`${o}\``), o);
     }
+  });
+});
+
+describe('JPEG 2000 data a save keeps', () => {
+  const box = (type, body) => {
+    const b = Buffer.from(body, 'latin1');
+    const n = 8 + b.length;
+    return Buffer.concat([Buffer.from([n >>> 24, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]), Buffer.from(type, 'latin1'), b]);
+  };
+  const sig = box('jP  ', '\r\n\x87\n');
+  const ftyp = box('ftyp', 'jp2 \0\0\0\0jp2 ');
+  const jp2h = box('jp2h', 'ihdr-and-colr');
+  const code = Buffer.concat([Buffer.from([0, 0, 0, 0]), Buffer.from('jp2c\xff\x4f\xff\x51codestream', 'latin1')]);
+  const top = Buffer.concat([sig, ftyp, box('xml ', '<x>Jane Top</x>'), jp2h, code]);
+  const ftbl = Buffer.concat([sig, ftyp, box('xml ', '<x>Jane Ftbl</x>'), jp2h, box('ftbl', 'flst'), code]);
+  const deep = Buffer.concat([sig, ftyp, jp2h, box('jpch', Buffer.concat([box('jp2h', 'x'), box('xml ', '<x>Jane Deep</x>')]).toString('latin1')), code]);
+  const CT = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+    + '<Default Extension="jp2" ContentType="image/jp2"/>'
+    + '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>';
+  const RELS = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>';
+  const DOC = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>';
+  const docx = (media) => writeZip([
+    { name: '[Content_Types].xml', data: CT },
+    { name: '_rels/.rels', data: RELS },
+    { name: 'word/document.xml', data: DOC },
+    ...media.map(([name, data]) => ({ name, data: new Uint8Array(data), method: 8 })),
+  ]);
+  const part = (bytes, name) => Buffer.from(readZip(bytes).entries.find((x) => x.name === name).read());
+
+  test('the README says which JPEG 2000 boxes stay', () => {
+    assert.match(readme, /A JPEG 2000 picture is the exception: the XML, UUID and IPR boxes go only when they sit at its top level or in an association box \(`asoc`\), and nothing goes when it has a fragment table \(`ftbl`\)/);
+    assert.match(readme, /Such a picture is reported in a note of its own and copied with that data\./);
+    assert.match(readme, /Content Credentials of JPEG 2000 images \(except, as in Office files, those inside another box and all of them in an image with a fragment table, which a note names\)/);
+  });
+
+  test('in an Office file, only the picture whose boxes go is said to lose them', () => {
+    const input = docx([['word/media/image1.jp2', top], ['word/media/image2.jp2', ftbl], ['word/media/image3.jp2', deep]]);
+    const { warnings } = readOfficeMetadata(input);
+    assert.deepEqual(warnings.find((w) => w.type === 'image-camera-data').parts, ['word/media/image1.jp2']);
+    const kept = warnings.find((w) => w.type === 'image-kept-data');
+    assert.deepEqual(kept.parts, ['word/media/image2.jp2', 'word/media/image3.jp2']);
+    assert.deepEqual(kept.kinds, ['XML']);
+    assert.equal(kept.dropped, undefined);
+    const note = hiddenNotes(warnings, 'docx').find((n) => n.type === 'image-kept-data');
+    assert.equal(note.text, "2 pictures in this document keep camera or editing data, such as XML inside another box of a JPEG 2000 picture, that metaset can't take out without rewriting the picture, so it stays in the new copy. Check them in an image editor before you send the file.");
+    assert.ok(!note.dropped);
+
+    const out = writeOfficeMetadata(input, {}, { removeAll: true });
+    assert.ok(!part(out, 'word/media/image1.jp2').includes('Jane Top'));
+    assert.deepEqual(part(out, 'word/media/image2.jp2'), ftbl);
+    assert.deepEqual(part(out, 'word/media/image3.jp2'), deep);
+    const again = readOfficeMetadata(out).warnings;
+    assert.equal(again.find((w) => w.type === 'image-camera-data'), undefined);
+    assert.deepEqual(again.find((w) => w.type === 'image-kept-data').parts, ['word/media/image2.jp2', 'word/media/image3.jp2']);
+  });
+
+  test('in a PDF, a JPEG 2000 image with a fragment table is named as kept, not as cleaned', () => {
+    const pdf = (jpx) => {
+      const f = makePdf([{
+        objects: [[1, '<< /Type /Catalog /Pages 2 0 R >>'], [2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>'],
+          [3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 50 0 R >> >> /Contents 4 0 R >>'],
+          [4, stream('', 'q 100 0 0 100 72 600 cm /Im0 Do Q')],
+          [50, stream('/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode', jpx)]],
+        trailer: '/Root 1 0 R',
+      }]);
+      return new Uint8Array(f);
+    };
+    const kept = readMetadata(pdf(ftbl)).warnings;
+    assert.equal(kept.find((w) => w.type === 'image-camera-data'), undefined);
+    assert.equal(kept.find((w) => w.type === 'image-kept-data').count, 1);
+    assert.match(hiddenNotes(kept, 'pdf').find((n) => n.type === 'image-kept-data').text, /^An image in this PDF keeps camera or editing data, such as XML inside another box of a JPEG 2000 image, that metaset can't take out/);
+    assert.ok(findValue(writeMetadata(pdf(ftbl), { removeAll: true }), 'Jane Ftbl').length);
+
+    const gone = readMetadata(pdf(top)).warnings;
+    assert.equal(gone.find((w) => w.type === 'image-camera-data').count, 1);
+    assert.equal(gone.find((w) => w.type === 'image-kept-data'), undefined);
+    assert.deepEqual(findValue(writeMetadata(pdf(top), { removeAll: true }), 'Jane Top'), []);
   });
 });

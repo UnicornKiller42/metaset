@@ -213,5 +213,5 @@ test('an earlier packet\'s Manifest paths are its old values too, and its IDs an
 
 test('under a new cache version', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.ok(Number(sw.match(/const CACHE_VERSION = 'v(\d+)';/)[1]) >= 212);
+  assert.ok(Number(sw.match(/const CACHE_VERSION = 'v(\d+)';/)[1]) >= 217);
 });

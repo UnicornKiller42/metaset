@@ -218,6 +218,17 @@ const OFFICE_TEXT = {
     ].filter(Boolean).join(' and ');
     return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
   },
+  'connection-logins': (w) => {
+    const what = [
+      w.computers?.length && `the name of the computer it was set up on, ${qList(w.computers.slice(0, 2))}`,
+      w.users?.length && `the user name it signs in with, ${qList(w.users.slice(0, 2))}`,
+      w.passwords && 'a saved password',
+    ].filter(Boolean);
+    const list = what.length > 1 ? `${what.slice(0, -1).join(', ')} and ${what.at(-1)}` : what[0] ?? 'who signs in';
+    const where = !w.embedded ? 'in this workbook' : w.embedded < w.count ? 'in this file and the documents embedded in it' : plural(w.count, 'in a document embedded in this one', 'in documents embedded in this one');
+    const lead = w.mailMerge ? 'The mail merge data source of this document keeps' : `${plural(w.count, 'A data connection', '# data connections')} ${where} ${plural(w.count, 'keeps', 'keep')}`;
+    return `${lead} ${list}. “Remove everything” takes ${what.length > 1 || w.count > 1 ? 'them' : 'it'} out of the connection; the server and the rest of the connection stay.`;
+  },
   'saved-folder': (w) => {
     const shown = qList((w.folders ?? []).slice(0, 2));
     return `The workbook remembers the folder it was last saved in${shown ? `, ${shown},` : ''} which can show a user name and folder names. metaset leaves this out of the new copy.`;
@@ -285,6 +296,9 @@ const OFFICE_TEXT = {
   },
   'image-bigtiff': (w) => `${plural(w.count, 'A picture in this document is a BigTIFF', '# pictures in this document are BigTIFFs')}, which metaset can't clean, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
   'image-unreadable-tiff': (w) => `metaset couldn't read ${plural(w.count, 'a TIFF picture', '# TIFF pictures')} in this document, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
+  // A JPEG 2000 picture keeps metadata inside another box, or all of it
+  // with a fragment table: taking it out would mean rewriting the picture.
+  'image-kept-data': (w) => `${plural(w.count, 'A picture in this document keeps', '# pictures in this document keep')} camera or editing data, such as XML inside another box of a JPEG 2000 picture, that metaset can't take out without rewriting the picture, so it stays in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
   // An SVG's link to a file on the computer is no camera data: every save
   // shortens it to the file name. w.linked pictures have one, w.linkOnly
   // of them nothing else.
@@ -446,6 +460,7 @@ const PDF_TEXT = {
     const one = w.count === 1;
     return `${what.replace(/^\w/, (c) => c.toUpperCase())} in this PDF ${one ? 'carries its' : 'carry their'} own XMP metadata${w.drawings || w.pages ? ', such as that of a file placed into the layout,' : ','} which can name a person, an editing app and dates. metaset leaves this out of the new copy.`;
   },
+  'image-kept-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'keeps', 'keep')} camera or editing data, such as XML inside another box of a JPEG 2000 image, that metaset can't take out without rewriting the image, so it stays in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
   'image-camera-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or Photoshop data, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
   'thread-info': (w) => {
     const names = namesOf(w);
@@ -483,6 +498,7 @@ const HIDDEN_LABEL = {
   'unreadable-part': 'unreadable parts',
   'local-file-links': 'folder paths of linked files',
   'saved-folder': 'folder it was saved in',
+  'connection-logins': 'sign-in details in data connections',
   'reserved-by': 'name on the password to modify',
   'refreshed-by': 'name on the pivot table refresh',
   printer: 'name of the printer',

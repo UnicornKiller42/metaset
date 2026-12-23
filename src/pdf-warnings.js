@@ -17,7 +17,7 @@
 
 import { PDFDict, PDFName, PDFRef, PDFStream, PDFString } from './objects.js';
 import { decodeText, parsePdfDate, partsToIso } from './text.js';
-import { imageCodec, imageDataMetadata } from './image-meta.js';
+import { imageCodec, imageDataMetadata, stripImageData } from './image-meta.js';
 import { isLimitError } from './document.js';
 import { isHfsPath, isLocalTarget, showTarget } from './local-paths.js';
 
@@ -480,6 +480,7 @@ function countOtherScripts(doc, catalog, pages) {
 // Illustrator file placed in InDesign) with their own XMP packet, camera:
 // with metadata inside the image
 // data, kinds: what that is ('EXIF', 'XMP', 'Photoshop', 'comment'...),
+// kept and keptKinds: the same for images whose metadata a save can't take out,
 // figures: forms with pdfTeX's /PTEX.* keys, figureNames: the authors in
 // their /PTEX.InfoDict, figureFiles: their /PTEX.FileName, fontXmp: fonts
 // with an XMP packet on the font, its descriptor or its font file,
@@ -495,11 +496,23 @@ function imageFindings(doc, pages) {
   const figureFiles = [];
   const camera = new Set();
   const kinds = new Set();
+  const kept = new Set();
+  const keptKinds = new Set();
   const seen = new Set();
   const inData = (s, id) => {
     const p = imagePayload(doc, s);
     const k = p ? imageDataMetadata(p.codec, p.data) : [];
-    if (k.length) camera.add(id);
+    if (!k.length) return;
+    // What cleaning leaves: a JPEG 2000 image keeps metadata that sits
+    // inside another box, and all of it when it has a fragment table.
+    const out = stripImageData(p.codec, p.data);
+    const left = out ? imageDataMetadata(p.codec, out) : k;
+    if (left.length) {
+      kept.add(id);
+      for (const x of left) keptKinds.add(x);
+      return;
+    }
+    camera.add(id);
     for (const x of k) kinds.add(x);
   };
   const hasXmp = (d) => {
@@ -598,7 +611,7 @@ function imageFindings(doc, pages) {
     }
   }
   return {
-    xmp: found.size, formXmp: forms.size, camera: camera.size, kinds: [...kinds].sort(), figures: figures.size, figureNames: uniq(figureNames), figureFiles: uniq(figureFiles),
+    xmp: found.size, formXmp: forms.size, camera: camera.size, kinds: [...kinds].sort(), kept: kept.size, keptKinds: [...keptKinds].sort(), figures: figures.size, figureNames: uniq(figureNames), figureFiles: uniq(figureFiles),
     fontXmp: fonts.size, appearanceXmp: appearances.size,
   };
 }
@@ -861,6 +874,18 @@ export function pdfWarnings(doc) {
       count: nCam,
       kinds: images.kinds,
       dropped: true,
+    });
+  }
+
+  // ---- metadata a save can't take out of an image (kept)
+  const nKept = images.kept;
+  if (nKept) {
+    warnings.push({
+      type: 'image-kept-data',
+      message: `${nKept === 1 ? '1 image keeps' : `${nKept} images keep`} camera or editing data (${images.keptKinds.join(', ')}) that metaset can't take out without rewriting the picture; ${nKept === 1 ? 'it is' : 'they are'} copied with it.`,
+      names: [],
+      count: nKept,
+      kinds: images.keptKinds,
     });
   }
 

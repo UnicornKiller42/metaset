@@ -759,7 +759,7 @@ function embeddedNeedsCleaning(m, { keepImageMeta, shorten, removeThumbnail, kee
     || (w.type === 'reserved-by' && !keepReservedBy)
     || (w.type === 'refreshed-by' && !keepRefreshedBy)
     || (w.type === 'printer' && !keepPrinter)
-    || (w.type === 'local-file-links' && shorten)
+    || ((w.type === 'local-file-links' || w.type === 'connection-logins') && shorten)
     || (w.type === 'thumbnail' && removeThumbnail));
 }
 
@@ -776,6 +776,9 @@ const relAttrs = (tag) => {
 // quote, or to the end of the value.
 const MERGE_PARTS = /^word\/settings\.xml$/i;
 const mergeTagRe = () => tagRe('connectString|query|udl'); // tagRe is defined further down
+// The connection string and its ODSO copy can also keep who signed in, as
+// an Excel data connection does (see connLogins); the query is SQL.
+const MERGE_CONN_RE = /^<(?:[\w.-]+:)?(?:connectString|udl)[\s/>]/;
 const MERGE_PATH = /(?<![\w.])(?:file:\/*)?(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var)\/)[^;`"'<>|\r\n]*/g;
 // Document variables (<w:docVars><w:docVar w:name w:val>, also in
 // settings.xml) are shown by no dialog, only to macros and DOCVARIABLE
@@ -797,8 +800,10 @@ const shortenMergePaths = (v) => v.replace(MERGE_PATH, (p) => {
 // localConnection, the offline cube file (.cub) an OLAP PivotTable falls back
 // on. The first three are a path as a whole, the others hold paths among
 // other text. A Power Query connection ("Data Source=$Workbook$") names no file.
+// A table imported in the Power Pivot window keeps its connection string in
+// the x15 extension alone: x15:oledbPr or x15:dataFeedPr connection.
 const CONN_PARTS = /^xl\/connections\.xml$/i;
-const connTagRe = () => tagRe('connection|dbPr|olapPr|textPr|webPr'); // tagRe is defined further down
+const connTagRe = () => tagRe('connection|dbPr|olapPr|textPr|webPr|oledbPr|dataFeedPr'); // tagRe is defined further down
 const CONN_PATH_ATTRS = new Set(['sourceFile', 'odcFile', 'url']);
 const CONN_TEXT_ATTRS = new Set(['connection', 'command', 'localConnection']);
 const connPaths = (k, v) => {
@@ -808,6 +813,83 @@ const connPaths = (k, v) => {
 const shortenConnPaths = (k, v) => {
   if (CONN_PATH_ATTRS.has(k)) return v && isLocalTarget(v) ? shortTarget(v) : v;
   return CONN_TEXT_ATTRS.has(k) ? shortenMergePaths(v) : v;
+};
+
+// A connection string can also keep who connected and from where: the
+// computer's name (Workstation ID=, WSID=), the user name (User ID=, UID=,
+// User Name=) and, when "Save password" was ticked, the password itself
+// (Password=, PWD=, an Access database's Jet OLEDB:Database Password=). An
+// ODBC source reached through OLE DB has its own string inside Extended
+// Properties="...". Keys are case-insensitive, with spaces around '=';
+// values can be in single or double quotes (a doubled quote stands for one)
+// or, for ODBC, in braces, and a ';' in them is part of the value. Access
+// writes User ID=Admin into every connection: its built-in user, no one's name.
+const CONN_LOGIN_ATTRS = new Set(['connection', 'localConnection']);
+const LOGIN_KEYS = {
+  'workstation id': 'computer', wsid: 'computer',
+  'user id': 'user', uid: 'user', 'user name': 'user', user: 'user', username: 'user',
+  password: 'password', pwd: 'password', 'jet oledb:database password': 'password',
+};
+// The key=value pairs of a connection string, in order, as { raw, key,
+// value, inner }; joined with ';' the raws give the string back as it was.
+// inner: where a quoted value's text starts and ends in raw.
+function connPairs(s) {
+  const out = [];
+  let i = 0;
+  for (;;) {
+    const start = i;
+    let key = '';
+    let value = null;
+    let inner = null;
+    while (i < s.length && s[i] !== ';') {
+      if (s[i] === '=') {
+        if (s[i + 1] !== '=') break;
+        i++; // '==' is an '=' in the key
+      }
+      key += s[i++];
+    }
+    if (s[i] === '=') {
+      i++;
+      while (/\s/.test(s[i] ?? '')) i++;
+      const close = { '"': '"', "'": "'", '{': '}' }[s[i]];
+      const from = close ? ++i : i;
+      if (close) {
+        value = '';
+        while (i < s.length) {
+          if (s[i] === close) {
+            if (s[i + 1] !== close) break;
+            i++; // a doubled quote is one
+          }
+          value += s[i++];
+        }
+        inner = [from - start, i - start];
+      }
+      while (i < s.length && s[i] !== ';') i++;
+      if (!close) value = s.slice(from, i).trim();
+    }
+    out.push({ raw: s.slice(start, i), key: key.trim().toLowerCase().replace(/\s+/g, ' '), value, inner });
+    if (i >= s.length) return out;
+    i++;
+  }
+}
+const loginKind = (p) => {
+  const kind = LOGIN_KEYS[p.key];
+  return kind && p.value && !(kind === 'user' && /^admin$/i.test(p.value)) ? kind : null;
+};
+// [{ kind, value }] for the logins a connection string keeps.
+const connLogins = (s) => connPairs(s).flatMap((p) => {
+  const kind = loginKind(p);
+  if (kind) return [{ kind, value: p.value }];
+  return p.key === 'extended properties' && p.inner ? connLogins(p.value) : [];
+});
+// The string without those pairs; every other byte stays.
+const withoutConnLogins = (s) => {
+  const kept = connPairs(s).filter((p) => !loginKind(p)).map((p) => {
+    if (p.key !== 'extended properties' || !p.inner) return p.raw;
+    const text = p.raw.slice(...p.inner);
+    return text === p.value ? p.raw.slice(0, p.inner[0]) + withoutConnLogins(text) + p.raw.slice(p.inner[1]) : p.raw;
+  });
+  return kept.join(';');
 };
 
 // A cell formula that links to another program's document by DDE, such as
@@ -1073,8 +1155,10 @@ const shortenPicturePaths = (t) => {
 // parts, the mail merge paths and document variables in word/settings.xml,
 // the data sources in xl/connections.xml, the DDE links in xl/externalLinks,
 // Excel HYPERLINK formulas, the link fields in Word's text parts and the
-// paths pictures keep (with picture: true).
-function localLinks(pkg, warnings) {
+// paths pictures keep (with picture: true). logins gets the computer and
+// user names and saved passwords of each connection string there, as
+// { part, found } (see connLogins).
+function localLinks(pkg, warnings, logins = []) {
   const out = [];
   for (const e of pkg.zip.entries) {
     if (APP_PARTS.test(e.name)) {
@@ -1101,6 +1185,8 @@ function localLinks(pkg, warnings) {
       for (const tag of safeText(pkg, e, warnings).match(connTagRe()) ?? []) {
         for (const [k, v] of Object.entries(relAttrs(tag))) {
           for (const target of connPaths(k, v)) out.push({ part: e.name, target });
+          const found = CONN_LOGIN_ATTRS.has(k) ? connLogins(v) : [];
+          if (found.length) logins.push({ part: e.name, found });
         }
       }
       continue;
@@ -1118,9 +1204,15 @@ function localLinks(pkg, warnings) {
         ...(t.includes('mailMerge') ? t.match(mergeTagRe()) ?? [] : []),
         ...(t.includes('docVar') ? t.match(docVarRe()) ?? [] : []),
       ];
+      const found = [];
       for (const tag of tags) {
-        for (const target of mergePaths(relAttrs(tag).val ?? '')) out.push({ part: e.name, target });
+        const v = relAttrs(tag).val ?? '';
+        for (const target of mergePaths(v)) out.push({ part: e.name, target });
+        if (MERGE_CONN_RE.test(tag)) found.push(...connLogins(v));
       }
+      // Both copies of the string make one data source.
+      const once = found.filter((l, i) => found.findIndex((m) => m.kind === l.kind && m.value === l.value) === i);
+      if (once.length) logins.push({ part: e.name, found: once, merge: true });
       continue;
     }
     if (!RELS_PARTS.test(e.name)) continue;
@@ -1146,7 +1238,8 @@ function embeddedWarnings(pkg, depth, warnings) {
   const xmlItems = [];
   const xmlBound = [];
   const xmlSources = [];
-  const links = localLinks(pkg, warnings).map((l) => ({ ...l, shown: showTarget(l.target) }));
+  const logins = [];
+  const links = localLinks(pkg, warnings, logins).map((l) => ({ ...l, shown: showTarget(l.target) }));
   let ole = 0;
   for (const e of pkg.zip.entries) {
     if (!EMBED_PARTS.test(e.name) || e.name.endsWith('/')) continue; // not a folder entry
@@ -1195,6 +1288,7 @@ function embeddedWarnings(pkg, depth, warnings) {
     for (const p of w['embedded-files']?.parts ?? []) others.push(`${e.name} > ${p}`);
     ole += w['embedded-files']?.ole ?? 0;
     for (const l of w['local-file-links']?.links ?? []) links.push({ ...l, part: `${e.name} > ${l.part}` });
+    for (const l of w['connection-logins']?.logins ?? []) logins.push({ ...l, part: `${e.name} > ${l.part}`, embedded: true });
   }
   const kept = uniq(keptNames);
   if (docs.length || keptDocs.length) {
@@ -1256,6 +1350,38 @@ function embeddedWarnings(pkg, depth, warnings) {
       links,
     });
   }
+  // The note names the computers and users and says that a password is
+  // there, never what it is.
+  if (logins.length) {
+    const found = logins.flatMap((l) => l.found);
+    const of = (kind) => uniq(found.filter((l) => l.kind === kind).map((l) => l.value));
+    const computers = of('computer');
+    const users = of('user');
+    const passwords = found.filter((l) => l.kind === 'password').length;
+    const count = logins.length;
+    const embedded = logins.filter((l) => l.embedded).length;
+    const mailMerge = !embedded && logins.every((l) => l.merge);
+    const what = [
+      computers.length && `the computer name (${computers.join(', ')})`,
+      users.length && `the user name (${users.join(', ')})`,
+      passwords && 'a saved password',
+    ].filter(Boolean).join(', ');
+    out.push({
+      type: 'connection-logins',
+      message: `${mailMerge ? 'The mail merge data source keeps' : count === 1 ? 'A data connection keeps' : `${count} data connections keep`} ${what}; "Remove everything" takes ${found.length > 1 ? 'them' : 'it'} out of the connection string.`,
+      parts: uniq(logins.map((l) => l.part)),
+      names: [...computers, ...users],
+      computers,
+      users,
+      passwords,
+      count,
+      mailMerge,
+      embedded,
+      // For the note of a file this one is embedded in; a password's value
+      // stays out.
+      logins: logins.map((l) => ({ ...l, found: l.found.map((f) => (f.kind === 'password' ? { kind: f.kind } : f)) })),
+    });
+  }
   return out;
 }
 
@@ -1276,6 +1402,8 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
   const kinds = new Set();
   const big = [];
   const broken = [];
+  const kept = []; // pictures whose data stays after cleaning (a JPEG 2000 one)
+  const keptKinds = new Set();
   let linked = 0; // pictures with a link to a local file (SVG)
   let linkOnly = 0; // of those, the ones with nothing else
   for (const e of pkg.zip.entries) {
@@ -1290,6 +1418,17 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
       found = fileMetadata(data);
       // A TIFF that does not walk reports nothing, but is not known to be clean.
       if (!found.length && isUnreadableTiff(data)) broken.push(e.name);
+      // What cleaning leaves: a JPEG 2000 picture keeps metadata that sits
+      // inside another box, and all of it when it has a fragment table.
+      if (found.length) {
+        const out = stripFile(data);
+        const left = out ? fileMetadata(out) : found;
+        if (left.length) {
+          kept.push(e.name);
+          for (const k of left) keptKinds.add(k);
+          continue;
+        }
+      }
     } catch (err) {
       if (err instanceof ZipLimitError) throw err;
       continue; // unreadable: the writer copies it as it is
@@ -1319,6 +1458,14 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
     parts: broken,
     names: [],
     count: broken.length,
+  });
+  if (kept.length) keptNotes.push({
+    type: 'image-kept-data',
+    message: `${kept.length === 1 ? '1 picture keeps' : `${kept.length} pictures keep`} camera or editing data (${[...keptKinds].sort().join(', ')}) that metaset can't take out without rewriting the picture; ${kept.length === 1 ? 'it is' : 'they are'} copied with it, so check ${kept.length === 1 ? 'it' : 'them'} in an image editor`,
+    parts: kept,
+    names: [],
+    count: kept.length,
+    kinds: [...keptKinds].sort(),
   });
   if (!parts.length) return keptNotes;
   const list = [...kinds].sort();
@@ -2059,7 +2206,9 @@ function nextRelId(rels) {
  *                         // data connections in xl/connections.xml and DDE links in
  *                         // xl/externalLinks, and the paths a
  *                         // picture keeps in its name, alt text or title, become the
- *                         // file name alone; default: on with removeAll, off otherwise
+ *                         // file name alone; default: on with removeAll, off otherwise.
+ *                         // The computer and user names and saved passwords in those
+ *                         // data connections and in the mail merge go with it.
  *   keepImageMeta,        // keep EXIF, XMP, Photoshop data and comments in JPEG media
  *                         // parts and text and EXIF chunks in PNG ones (by default
  *                         // they are taken out, as in PDF images; the picture is the same)
@@ -2448,7 +2597,8 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
     // The mail merge data source and the document variables in
-    // word/settings.xml: only the paths change.
+    // word/settings.xml: only the paths, and the computer and user names
+    // and saved passwords in the merge's connection string, change.
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!MERGE_PARTS.test(e.name) || removed.has(key)) continue;
@@ -2461,7 +2611,12 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
         const s = shortenMergePaths(v);
         return s === v ? undefined : s;
       });
-      let after = before.includes('mailMerge') ? before.replace(mergeTagRe(), shortenVal) : before;
+      const mergeVal = (tag) => (MERGE_CONN_RE.test(tag) ? editTagAttrs(tag, (k, v) => {
+        if (k !== 'val') return undefined;
+        const s = shortenMergePaths(withoutConnLogins(v));
+        return s === v ? undefined : s;
+      }) : shortenVal(tag));
+      let after = before.includes('mailMerge') ? before.replace(mergeTagRe(), mergeVal) : before;
       if (after.includes('docVar')) after = after.replace(docVarRe(), shortenVal);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
@@ -2505,7 +2660,8 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       const after = shortenPicturePaths(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
-    // Excel data connections in xl/connections.xml: only the paths change.
+    // Excel data connections in xl/connections.xml: only the paths, and
+    // the computer and user names and saved passwords in them, change.
     for (const e of pkg.zip.entries) {
       const key = e.name.toLowerCase();
       if (!CONN_PARTS.test(e.name) || removed.has(key)) continue;
@@ -2513,7 +2669,7 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       if (!part) continue;
       const { src, text: before } = part;
       const after = before.replace(connTagRe(), (tag) => editTagAttrs(tag, (k, v) => {
-        const s = shortenConnPaths(k, v);
+        const s = shortenConnPaths(k, CONN_LOGIN_ATTRS.has(k) ? withoutConnLogins(v) : v);
         return s === v ? undefined : s;
       }));
       if (after !== before) replaced.set(key, encodeLike(src, after));

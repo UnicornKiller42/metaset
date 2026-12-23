@@ -109,6 +109,23 @@ describe('Excel data connections', () => {
     assert.ok(!allText(out).includes('jane.doe'));
   });
 
+  test('a connection only the Data Model has (x15:oledbPr and x15:dataFeedPr)', () => {
+    // A table imported in the Power Pivot window gets a connection of type
+    // 100 whose connection string sits in the x15 extension alone.
+    const ext = (inner) => '<extLst><ext uri="{DE250136-89BD-433C-8126-D09CA5730AF9}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">'
+      + `<x15:connection id="Orders">${inner}</x15:connection></ext></extLst>`;
+    const model = (path, feed) => `<connection id="6" keepAlive="1" name="Orders" type="100" refreshedVersion="8" minRefreshableVersion="5" saveData="1">${ext(
+      `<x15:oledbPr connection="${esc(`Provider=Microsoft.ACE.OLEDB.12.0;Data Source=${path};Persist Security Info=false`)}"><x15:dbTables><x15:dbTable name="Orders"/></x15:dbTables></x15:oledbPr>`)}</connection>`
+      + `<connection id="7" keepAlive="1" name="Feed" type="100" refreshedVersion="8" minRefreshableVersion="5" saveData="1">${ext(
+        `<x15:dataFeedPr connection="${esc(`Data Source=${feed};Namespaces to Include=*;Max Received Message Size=4398046511104;Integrated Security=SSPI`)}"><x15:dbTables><x15:dbTable name="Orders"/></x15:dbTables></x15:dataFeedPr>`)}</connection>`;
+    const feed = 'C:\\Users\\jane.doe\\Documents\\Feeds\\orders.atomsvc';
+    const input = xlsx(model(ACCDB, feed));
+    assert.deepEqual(byType(readOfficeMetadata(input).warnings)['local-file-links']?.targets, [ACCDB, feed].sort());
+    const out = writeOfficeMetadata(input, {}, { removeAll: true });
+    assert.equal(text(out, 'xl/connections.xml'), connections(model('Orders.accdb', 'orders.atomsvc')), 'only the paths change');
+    assert.ok(!allText(out).includes('jane.doe'));
+  });
+
   test('a web query on the internet is not a local link', () => {
     const input = xlsx(webConn('https://example.com/report.htm'));
     assert.equal(byType(readOfficeMetadata(input).warnings)['local-file-links'], undefined);
