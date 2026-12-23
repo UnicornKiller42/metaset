@@ -480,65 +480,83 @@ const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame
 // (office:dde-source). Only a topic that is a path as a whole counts
 // ("System" and a file name alone stay), as for an Excel ddeLink.
 const DDE_TAG = /<(?:[\w.-]+:)?(?:dde-connection-decl|section-source-dde|dde-source)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
-const DDE_TOPIC_ATTR = /(\s)((?:[\w.-]+:)?dde-topic)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+const DDE_TOPIC_ATTR = /^(?:[\w.-]+:)?dde-topic$/;
 // A Calc cell that reads by DDE names the document again in its formula,
 // of:=DDE("soffice";"C:\...\Q4.ods";"Sheet1.A1"): the second argument, a
-// string, is the topic, reported and shortened as in the DDE link.
+// string, is the topic, reported and shortened as in the DDE link. So is
+// the address in HYPERLINK("file:///C:/.../Q4.ods#Sheet1.A1";"Q4"), the
+// first argument, which keeps its '#' part. Formulas are a cell's
+// (table:formula), a named expression's (table:expression), a validity or
+// old-style conditional format condition (table:condition, style:condition)
+// and that of a conditional format (calcext:value on calcext:condition).
 const ANY_TAG = /<[\w.-]+(?::[\w.-]+)?(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
-const FORMULA_ATTR = /(\s)((?:[\w.-]+:)?formula)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+const FORMULA_ATTR = /^(?:[\w.-]+:)?(?:formula|expression|condition)$/;
+const CONDITION_ATTR = /^(?:[\w.-]+:)?(?:formula|expression|condition|value)$/;
+const formulaAttr = (tag) => (/^<(?:[\w.-]+:)?condition(?=[\s/>])/.test(tag) ? CONDITION_ATTR : FORMULA_ATTR);
 const DDE_CALL = /((?<![\w.])DDE\(\s*"(?:[^"]|"")*"\s*[;,]\s*)"((?:[^"]|"")*)"/gi;
-const hasDdeCall = (text) => /DDE\s*\(/i.test(text);
-const ddeFormulaTopics = (f) => [...f.matchAll(DDE_CALL)].map((m) => m[2].replace(/""/g, '"')).filter((v) => v && isLocalTarget(v));
+const HYPERLINK_CALL = /((?<![\w.])HYPERLINK\(\s*)"((?:[^"]|"")*)"/gi;
+const hasLinkCall = (text) => /(?:DDE|HYPERLINK)\s*\(/i.test(text);
+const callPaths = (f, call) => [...f.matchAll(call)].map((m) => m[2].replace(/""/g, '"')).filter((v) => v && !/[\r\n]/.test(v) && isLocalTarget(v));
+const formulaPaths = (f) => [...callPaths(f, DDE_CALL), ...callPaths(f, HYPERLINK_CALL)];
 // Pictures: draw:image, and in styles a background (style:background-image)
 // or fill bitmap (draw:fill-image) linked instead of embedded. A '#' in
 // their path is part of a file name.
 const PICTURE_TAGS = new Set(['image', 'background-image', 'fill-image']);
-const HREF_ATTR = /(\s)((?:[\w.-]+:)?href)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+const HREF_ATTR = /^(?:[\w.-]+:)?href$/;
+// The attributes of a tag one after another, each with its value, so that
+// text in a value that looks like an attribute (a cell's string value with
+// formula='DDE(...)' in it, say) is not taken for one; rewriting that text
+// would end the value early and break the XML.
+const ATTR = /(\s)([\w.-]+(?::[\w.-]+)?)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+const attrsNamed = (tag, name) => [...tag.matchAll(ATTR)].filter((a) => name.test(a[2]));
+const editAttrs = (tag, name, edit) => tag.replace(ATTR, (whole, ...a) => (name.test(a[1]) ? edit(whole, ...a) : whole));
 const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
 const linkParts = (pkg, name) => NAME_PARTS.test(name) || objectNameDir(pkg, name) != null;
 function localHrefs(text) {
   const out = [];
   for (const m of text.matchAll(LINK_TAG)) {
-    for (const a of m[0].matchAll(HREF_ATTR)) {
+    for (const a of attrsNamed(m[0], HREF_ATTR)) {
       const v = unescapeXml(a[4] ?? a[5]);
       if (v && isLocalTarget(v)) out.push({ target: v, picture: PICTURE_TAGS.has(m[1]) });
     }
   }
   if (text.includes('dde-topic')) {
     for (const m of text.matchAll(DDE_TAG)) {
-      for (const a of m[0].matchAll(DDE_TOPIC_ATTR)) {
+      for (const a of attrsNamed(m[0], DDE_TOPIC_ATTR)) {
         const v = unescapeXml(a[4] ?? a[5]);
         if (v && isLocalTarget(v)) out.push({ target: v, picture: false });
       }
     }
   }
-  if (hasDdeCall(text)) {
+  if (hasLinkCall(text)) {
     for (const m of text.matchAll(ANY_TAG)) {
-      for (const a of m[0].matchAll(FORMULA_ATTR)) {
-        for (const v of ddeFormulaTopics(unescapeXml(a[4] ?? a[5]))) out.push({ target: v, picture: false });
+      for (const a of attrsNamed(m[0], formulaAttr(m[0]))) {
+        for (const v of formulaPaths(unescapeXml(a[4] ?? a[5]))) out.push({ target: v, picture: false });
       }
     }
   }
   return out;
 }
 const shortenHrefs = (text) => {
-  const out = text.replace(LINK_TAG, (tag, local) => tag.replace(HREF_ATTR, (whole, sp, qname, eq, dq, sq) => {
+  const out = text.replace(LINK_TAG, (tag, local) => editAttrs(tag, HREF_ATTR, (whole, sp, qname, eq, dq, sq) => {
     const v = unescapeXml(dq ?? sq);
     return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, !PICTURE_TAGS.has(local)))}"` : whole;
   }));
   // A DDE topic is a file and no more: a '#' there is part of its name.
-  const dde = !out.includes('dde-topic') ? out : out.replace(DDE_TAG, (tag) => tag.replace(DDE_TOPIC_ATTR, (whole, sp, qname, eq, dq, sq) => {
+  const dde = !out.includes('dde-topic') ? out : out.replace(DDE_TAG, (tag) => editAttrs(tag, DDE_TOPIC_ATTR, (whole, sp, qname, eq, dq, sq) => {
     const v = unescapeXml(dq ?? sq);
     return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, false))}"` : whole;
   }));
-  if (!hasDdeCall(dde)) return dde;
-  return dde.replace(ANY_TAG, (tag) => tag.replace(FORMULA_ATTR, (whole, sp, qname, eq, dq, sq) => {
+  if (!hasLinkCall(dde)) return dde;
+  // A DDE topic has no '#' part; a HYPERLINK address keeps its own.
+  const shorten = (fragment) => (call, head, q) => {
+    const v = q.replace(/""/g, '"');
+    return v && !/[\r\n]/.test(v) && isLocalTarget(v) ? `${head}"${shortTarget(v, fragment).replace(/"/g, '""')}"` : call;
+  };
+  return dde.replace(ANY_TAG, (tag) => editAttrs(tag, formulaAttr(tag), (whole, sp, qname, eq, dq, sq) => {
     const f = unescapeXml(dq ?? sq);
-    if (!ddeFormulaTopics(f).length) return whole;
-    const next = f.replace(DDE_CALL, (call, head, q) => {
-      const v = q.replace(/""/g, '"');
-      return v && isLocalTarget(v) ? `${head}"${shortTarget(v, false).replace(/"/g, '""')}"` : call;
-    });
+    if (!formulaPaths(f).length) return whole;
+    const next = f.replace(DDE_CALL, shorten(false)).replace(HYPERLINK_CALL, shorten(true));
     return `${sp}${qname}${eq}"${escAttr(next)}"`;
   }));
 };
@@ -810,7 +828,8 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
   }
 
   // Links to local files: only their xlink:href (a DDE link's dde-topic, the
-  // topic in a DDE formula) changes.
+  // topic in a DDE() call or the address in a HYPERLINK() call of a formula)
+  // changes.
   if (shorten) {
     for (const e of pkg.zip.entries) {
       if (!linkParts(pkg, e.name) || !readable(e)) continue;

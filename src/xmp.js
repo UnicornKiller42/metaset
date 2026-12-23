@@ -197,6 +197,14 @@ export function parseXmp(text, named = null) {
     visit(el, 0, prop);
     return vals;
   };
+  // A plain value: an array item's text, or a property's rdf:resource or
+  // text. named gets it too, under the property's own name, so a path an
+  // earlier packet wrote as plain text counts like one in a struct.
+  const plainValue = (el, prop, resource = false) => {
+    const t = (resource ? attrOf(el, 'rdf:resource') : undefined) ?? textOf(el);
+    if (named && t.trim()) (named[prop] ??= []).push([prop, t]);
+    return t;
+  };
   // An array item with qualifiers (rdf:parseType="Resource", or an
   // rdf:Description inside it) holds its text in rdf:value; the qualifiers
   // beside it (a role, a language) are not part of the text.
@@ -247,9 +255,9 @@ export function parseXmp(text, named = null) {
         if (qualify(container.name, container) === 'rdf:Alt') {
           const def = items.find((li) => itemLang(li) === 'x-default') ?? items[0];
           out[q] = def ? itemText(def) : '';
-        } else out[q] = items.flatMap((li) => structValues(li, q) ?? [textOf(li)]);
+        } else out[q] = items.flatMap((li) => structValues(li, q) ?? [plainValue(li, q)]);
       } else if (!kids.length && !fieldAttrs(prop).length) {
-        out[q] = attrOf(prop, 'rdf:resource') ?? textOf(prop);
+        out[q] = plainValue(prop, q, true);
       } else out[q] = structValues(prop, q);
     }
   }

@@ -4,11 +4,12 @@
 // layers, XMP on images, camera data (EXIF and the like) inside JPEG
 // images, and the Info that pdfTeX and LuaTeX copy from an included PDF
 // figure (/PTEX.InfoDict, /PTEX.FileName), and the details article threads
-// keep (/I). Read only: this module reports them. The writer leaves out
-// /PieceInfo, /LastModified, a layer's /CreatorInfo, nested XMP, the camera
-// data, the figure Info and all of a thread's /I but its title, and on
-// request (opt-in options of writeMetadata) changes comment authors or
-// removes attachments and scripts.
+// keep (/I), and Acrobat's Web Capture data (the web addresses a PDF was
+// captured from). Read only: this module reports them. The writer leaves
+// out /PieceInfo, /LastModified, a layer's /CreatorInfo, the Web Capture
+// data, nested XMP, the camera data, the figure Info and all of a thread's
+// /I but its title, and on request (opt-in options of writeMetadata)
+// changes comment authors or removes attachments and scripts.
 //
 //   pdfWarnings(doc) -> [{ type, message, names, count, ...extra }]
 //
@@ -261,6 +262,40 @@ function nameTree(doc, root) {
   };
   walk(root, 0);
   return out;
+}
+
+// Acrobat Web Capture data: /SpiderInfo in the catalog (the capture
+// commands, each with its /URL) and the /IDS and /URLS name trees (content
+// sets, with the address each page came from, /AU, and when, /TS).
+// null when there is none, else { urls, dates }.
+function webCaptureFindings(doc, catalog) {
+  const spider = doc.resolve(catalog.get('SpiderInfo'));
+  const names = doc.resolve(catalog.get('Names'));
+  const trees = names instanceof PDFDict ? ['IDS', 'URLS'].filter((k) => names.has(k)) : [];
+  if (!(spider instanceof PDFDict) && !trees.length) return null;
+  const urls = [];
+  const dates = [];
+  const list = (v) => {
+    v = doc.resolve(v);
+    return (Array.isArray(v) ? v.slice(0, MAX_NODES) : [v]).map((x) => doc.resolve(x)).filter((x) => x instanceof PDFDict);
+  };
+  const command = (c) => urls.push(textOf(doc, c.get('URL')));
+  if (spider instanceof PDFDict) list(spider.get('C')).forEach(command);
+  for (const tree of trees) {
+    for (const [key, value] of nameTree(doc, names.get(tree))) {
+      if (tree === 'URLS') urls.push(key);
+      for (const set of list(value)) {
+        dates.push(dateOf(doc, set.get('TS')));
+        for (const si of list(set.get('SI'))) {
+          const au = doc.resolve(si.get('AU'));
+          urls.push(au instanceof PDFDict ? textOf(doc, au.get('U')) : textOf(doc, au));
+          dates.push(dateOf(doc, si.get('TS')));
+          for (const c of list(si.get('C'))) command(c);
+        }
+      }
+    }
+  }
+  return { urls: uniq(urls), dates: uniq(dates).sort() };
 }
 
 // Every page dictionary, in order, with a guard against loops.
@@ -754,6 +789,21 @@ export function pdfWarnings(doc) {
       message: `${nLayers} layer${nLayers === 1 ? ' names' : 's name'} the app that made ${nLayers === 1 ? 'it' : 'them'} (/CreatorInfo); metaset leaves this out of the new copy.`,
       names,
       count: nLayers,
+      dropped: true,
+    });
+  }
+
+  // ---- Acrobat Web Capture data (dropped on save)
+  const capture = webCaptureFindings(doc, catalog);
+  if (capture) {
+    const n = capture.urls.length;
+    warnings.push({
+      type: 'web-capture',
+      message: `The document keeps Acrobat Web Capture data (/SpiderInfo, /IDS, /URLS)${n ? ` with ${n === 1 ? 'the web address' : `${n} web addresses`} it was captured from` : ''}${listDates(capture.dates)}; metaset leaves it out of the new copy.`,
+      names: [],
+      count: n,
+      urls: capture.urls,
+      dates: capture.dates,
       dropped: true,
     });
   }

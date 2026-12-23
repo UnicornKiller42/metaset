@@ -1003,17 +1003,29 @@ function shortenFieldCodes(t) {
 // "Report")</f> shows only "Report" in the cell. The same goes for a
 // defined name (<definedName>) whose formula is a HYPERLINK. A string
 // literal doubles its quotes. Only the address, the first argument, counts,
-// when it is a local path as a whole.
+// when it is a local path as a whole, or the part in brackets of a place in
+// another workbook, "[C:\Users\jdoe\Book2.xlsx]Sheet1!A1", which keeps its
+// brackets and the place after them.
 const FORMULA_PARTS = /^xl\/(?:workbook|(?:worksheets|macrosheets|dialogsheets)\/[^/]+)\.xml$/i;
 const formulaRe = () => /<((?:[\w.-]+:)?)(f|definedName)(?=[\s>])((?:[^<>"']|"[^"]*"|'[^']*')*)>([^<]*)<\/\1\2\s*>/g;
 const HYPERLINK_ARG = /((?<![\w.])HYPERLINK\(\s*)"((?:[^"]|"")*)"/gi;
+const BOOK_PLACE = /^\[([^\]]*)\](.*)$/s;
+const hyperlinkPath = (v) => {
+  if (/[\r\n]/.test(v)) return null;
+  const p = BOOK_PLACE.exec(v)?.[1] ?? v;
+  return p && isLocalTarget(p) ? p : null;
+};
+const shortHyperlink = (v) => {
+  const b = BOOK_PLACE.exec(v);
+  return b ? `[${shortTarget(b[1], false)}]${b[2]}` : shortTarget(v);
+};
 const formulaPaths = (t) => {
   if (!/HYPERLINK/i.test(t)) return [];
   const out = [];
   for (const m of t.matchAll(formulaRe())) {
     for (const a of unescapeXml(m[4]).matchAll(HYPERLINK_ARG)) {
-      const v = a[2].replace(/""/g, '"');
-      if (v && !/[\r\n]/.test(v) && isLocalTarget(v)) out.push(v);
+      const p = hyperlinkPath(a[2].replace(/""/g, '"'));
+      if (p) out.push(p);
     }
   }
   return out;
@@ -1022,7 +1034,7 @@ const shortenFormulas = (t) => (/HYPERLINK/i.test(t) ? t.replace(formulaRe(), (m
   const f = unescapeXml(body);
   const now = f.replace(HYPERLINK_ARG, (s, head, q) => {
     const v = q.replace(/""/g, '"');
-    return v && !/[\r\n]/.test(v) && isLocalTarget(v) ? `${head}"${shortTarget(v).replace(/"/g, '""')}"` : s;
+    return hyperlinkPath(v) ? `${head}"${shortHyperlink(v).replace(/"/g, '""')}"` : s;
   });
   return now === f ? m : `<${prefix}${name}${attrs}>${escText(now)}</${prefix}${name}>`;
 }) : t);

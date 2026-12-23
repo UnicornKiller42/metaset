@@ -91,10 +91,11 @@ const OLDER_INFO_VALUES = 100000;
 // Struct properties of earlier XMP packets whose people, tools and paths
 // olderInfo reports, each under the property's name: a placed file's own
 // packet (Pantry), the file a copy came from (DerivedFrom), the files placed
-// in it (Ingredients), the programs that saved it (History). Their IDs,
-// dates and fixed words are left out, and each packet gives at most
-// OLDER_STRUCT_VALUES of a property's values.
-const OLDER_STRUCTS = ['xmpMM:Pantry', 'xmpMM:DerivedFrom', 'xmpMM:Ingredients', 'xmpMM:History'];
+// in it (Ingredients, and Manifest as Illustrator and InDesign list them),
+// the programs that saved it (History). Their IDs, dates and fixed words are
+// left out, and each packet gives at most OLDER_STRUCT_VALUES of a
+// property's values.
+const OLDER_STRUCTS = ['xmpMM:Pantry', 'xmpMM:DerivedFrom', 'xmpMM:Ingredients', 'xmpMM:Manifest', 'xmpMM:History'];
 const OLDER_STRUCT_FIELD = /(?:^|[:#/])(?:creator|CreatorTool|Producer|title|softwareAgent|filePath)$/;
 const OLDER_STRUCT_VALUES = 100;
 
@@ -797,7 +798,9 @@ const randomHex = (n) => {
  *                          // editing copy) and /LastModified on pages and forms,
  *                          // the file links of placed images and forms
  *                          // (/OPI, /Ref, /ID), which can hold folder paths,
- *                          // and the app a layer names (/Usage /CreatorInfo)
+ *                          // the app a layer names (/Usage /CreatorInfo) and
+ *                          // Acrobat's Web Capture data (/SpiderInfo, the /IDS and
+ *                          // /URLS name trees), with the addresses captured
  *   xmp: true,             // write an XMP packet that matches Info; false: no /Metadata at all
  *   xmpIds: 'random',      // xmpMM IDs: 'random' (two lowercase uuids), 'word' (one
  *                          // uppercase GUID for both, as Word writes) or 'none'
@@ -1012,15 +1015,21 @@ export function writeMetadata(bytes, changes = {}) {
   // Both may be in the double quotes of a command line (quoted), which the
   // file name keeps; /P may also hold arguments with paths among them,
   // quoted or not, each shortened (in its quotes), the arguments kept.
+  // A string without a byte order mark keeps its own bytes when shortened:
+  // a URI or a file name is bytes (UTF-8, or the system's code page), and
+  // written as UTF-16 a link to Prüfung.docx would no longer open.
   const pathSpecs = new Set();
   const winParams = new Set();
+  const marked = (b) => (b[0] === 0xfe && b[1] === 0xff) || (b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf);
+  const textOf = (v) => (marked(v.bytes) ? decodeText(v.bytes) : bytesToBinary(v.bytes)).replace(/\0+$/, '').trim();
+  const sameForm = (v, t) => (marked(v.bytes) ? encodeText(t) : new PDFString(binaryToBytes(t), false));
   const shortPath = (x, uri, quoted = false) => {
     const v = doc.resolve(x);
     if (!(v instanceof PDFString)) return null;
-    const t = decodeText(v.bytes).replace(/\0+$/, '').trim();
+    const t = textOf(v);
     const p = quoted ? unquote(t) : t;
     const q = p === t ? '' : '"';
-    return p && (uri ? isLocalTarget(p) : isLocalPdfPath(p)) ? encodeText(`${q}${shortTarget(p, uri)}${q}`) : null;
+    return p && (uri ? isLocalTarget(p) : isLocalPdfPath(p)) ? sameForm(v, `${q}${shortTarget(p, uri)}${q}`) : null;
   };
   const shortPaths = (v) => {
     const out = new Map();
@@ -1043,9 +1052,9 @@ export function writeMetadata(bytes, changes = {}) {
     if (pathSpecs.has(v)) for (const k of FILESPEC_KEYS) set(k, v.get(k), false);
     if (winParams.has(v)) {
       const p = doc.resolve(v.get('P'));
-      const t = p instanceof PDFString ? decodeText(p.bytes).replace(/\0+$/, '').trim() : '';
+      const t = p instanceof PDFString ? textOf(p) : '';
       const n = shortWinArgs(t, (x) => shortTarget(x, false));
-      if (n !== t) out.set('P', encodeText(n));
+      if (n !== t) out.set('P', sameForm(p, n));
       if (shortPath(v.get('D'), false, true)) out.set('D', null);
     }
     // A file specification's description, where some apps put the path.
@@ -1178,15 +1187,25 @@ export function writeMetadata(bytes, changes = {}) {
   const values = new Map();
   const catalogIn = new PDFDict(new Map(catalog.map));
   const oldNames = doc.resolve(catalog.get('Names'));
-  if ((removeEmbeddedFiles || removeJavaScript) && oldNames instanceof PDFDict) {
+  // Acrobat Web Capture: /IDS and /URLS hold the content sets, with the
+  // address each page came from and when (/SpiderInfo goes below).
+  const webCapture = !keepPieceInfo && oldNames instanceof PDFDict && (oldNames.has('IDS') || oldNames.has('URLS'));
+  if ((removeEmbeddedFiles || removeJavaScript || webCapture) && oldNames instanceof PDFDict) {
     const names = new PDFDict(new Map(oldNames.map));
     if (removeEmbeddedFiles) names.delete('EmbeddedFiles');
     if (removeJavaScript) names.delete('JavaScript');
+    if (webCapture) {
+      names.delete('IDS');
+      names.delete('URLS');
+    }
     if (names.keys().length) catalogIn.set('Names', names);
     else catalogIn.delete('Names');
   }
   if (removeEmbeddedFiles) catalogIn.delete('Collection'); // a portfolio of the attached files
   if (removeJavaScript) catalogIn.delete('AA');
+  // Acrobat Web Capture: the commands a capture ran, each with the address
+  // (or local folder) it started from and its settings. App private data.
+  if (!keepPieceInfo) catalogIn.delete('SpiderInfo');
   // Signature permissions and validation data (certificates, revocation
   // answers) belong to signatures the copy no longer has.
   catalogIn.delete('Perms');

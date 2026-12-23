@@ -424,6 +424,15 @@ const PDF_TEXT = {
     const names = namesOf(w);
     return `${plural(w.count, 'A layer in this PDF names', '# layers in this PDF name')} the app that made ${plural(w.count, 'it', 'them')}${names ? `: ${names}` : ''}. metaset leaves this out of the new copy and keeps the layers.`;
   },
+  'web-capture': (w) => {
+    const urls = (w.urls ?? []).slice(0, 3);
+    const more = (w.urls?.length ?? 0) - urls.length;
+    const list = urls.length ? `: ${qList(urls)}${more > 0 ? ` and ${more} more` : ''}` : '';
+    const dated = datedText(w.dates);
+    return w.count
+      ? `This PDF keeps Web Capture data from Acrobat, with the ${plural(w.count, 'web address', '# web addresses')} it was made from${list}${dated ? `,${dated}` : ''}. metaset leaves this out of the new copy.`
+      : `This PDF keeps Web Capture data from Acrobat, which can name the web pages it was made from and when. metaset leaves this out of the new copy.`;
+  },
   'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
   'local-file-links': (w) => OFFICE_TEXT['local-file-links'](w),
   'drawing-xmp': (w) => {
@@ -455,6 +464,7 @@ const PDF_TEXT = {
 const HIDDEN_LABEL = {
   'page-app-data': 'app private data on pages',
   'layer-creator-info': 'app named on layers',
+  'web-capture': 'Web Capture data',
   'image-xmp': 'XMP metadata on images',
   'drawing-xmp': 'XMP metadata on pages, drawings, fonts and annotations',
   'image-camera-data': 'camera data in images',

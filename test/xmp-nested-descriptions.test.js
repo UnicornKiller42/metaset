@@ -159,7 +159,59 @@ test('an earlier packet\'s Ingredients paths are its old values too', () => {
   assert.deepEqual(readMetadata(updated(wrap(ing), wrap(NOW + ing))).older, []);
 });
 
+test('an earlier packet\'s paths written as plain text are its old values too, and its plain IDs are not', () => {
+  const plain = '<xmpMM:History><rdf:Seq><rdf:li>C:/Users/jdoe/Desktop/plain-history.indd</rdf:li><rdf:li>xmp.iid:plain-event</rdf:li></rdf:Seq></xmpMM:History>'
+    + '<xmpMM:DerivedFrom rdf:resource="file:///C:/Users/jdoe/Desktop/plain-source.indd"/>';
+  const named = {};
+  const f = parseXmp(wrap(plain), named);
+  assert.deepEqual(f['xmpMM:History'], ['C:/Users/jdoe/Desktop/plain-history.indd', 'xmp.iid:plain-event']);
+  assert.equal(f['xmpMM:DerivedFrom'], 'file:///C:/Users/jdoe/Desktop/plain-source.indd');
+  assert.deepEqual(named['xmpMM:DerivedFrom'], [['xmpMM:DerivedFrom', 'file:///C:/Users/jdoe/Desktop/plain-source.indd']]);
+  const m = readMetadata(updated(wrap(plain), wrap(NOW)));
+  assert.deepEqual(m.older.map((o) => [o.key, o.value]), [
+    ['xmpMM:DerivedFrom', 'file:///C:/Users/jdoe/Desktop/plain-source.indd'], ['xmpMM:History', 'C:/Users/jdoe/Desktop/plain-history.indd'],
+  ]);
+  assert.deepEqual(readMetadata(updated(wrap(plain), wrap(NOW + plain))).older, []);
+});
+
+// An Illustrator or InDesign list of placed files: each item's linkForm and
+// a reference to the file, with its path, as a nested struct.
+const MANIFEST = '<xmpMM:Manifest xmlns:stMfs="http://ns.adobe.com/xap/1.0/sType/ManifestItem#"><rdf:Bag>'
+  + '<rdf:li rdf:parseType="Resource"><stMfs:linkForm>EmbedByReference</stMfs:linkForm><stMfs:reference rdf:parseType="Resource">'
+  + '<stRef:filePath>C:/Users/jdoe/Desktop/logo.ai</stRef:filePath><stRef:documentID>xmp.did:manifest-1</stRef:documentID>'
+  + '<stRef:instanceID>xmp.iid:manifest-1</stRef:instanceID></stMfs:reference></rdf:li>'
+  + '<rdf:li><rdf:Description stMfs:linkForm="ReferenceStream"><stMfs:reference>'
+  + '<rdf:Description stRef:filePath="file:///D:/Work/jdoe/logo.ai" stRef:documentID="xmp.did:manifest-2"/></stMfs:reference></rdf:Description></rdf:li>'
+  + '</rdf:Bag></xmpMM:Manifest>';
+const MANIFEST_PATHS = ['C:/Users/jdoe/Desktop/logo.ai', 'file:///D:/Work/jdoe/logo.ai'];
+
+test('a Manifest\'s placed-file paths show with it, and are checked for and removed on save', async () => {
+  const f = parseXmp(wrap(MANIFEST));
+  for (const v of MANIFEST_PATHS) assert.ok(f['xmpMM:Manifest'].includes(v), v);
+  const bytes = pdf(wrap(MANIFEST));
+  assertAbsent(writeMetadata(bytes, { removeAll: true }), MANIFEST_PATHS);
+  const doc = await openFile('a.pdf', bytes);
+  const out = await doc.write({ removeAll: true });
+  const terms = oldValuesToCheck(fieldList('pdf'), doc.raw, doc.reread(out).values, doc.extra, doc.older).flatMap((i) => i.terms);
+  for (const v of MANIFEST_PATHS) assert.ok(terms.includes(v), v);
+  assert.deepEqual(checkGone(out, terms).filter((r) => r.found.length), []);
+});
+
+test('an earlier packet\'s Manifest paths are its old values too, and its IDs and link forms are not', async () => {
+  const m = readMetadata(updated(wrap(MANIFEST), wrap(NOW)));
+  assert.deepEqual(m.older.map((o) => [o.key, o.value]), MANIFEST_PATHS.map((p) => ['xmpMM:Manifest', p]));
+  assert.match(olderNote(m.older), /xmpMM:Manifest “C:\/Users\/jdoe\/Desktop\/logo\.ai”/);
+  assert.deepEqual(readMetadata(updated(wrap(MANIFEST), wrap(NOW + MANIFEST))).older, []);
+  const doc = await openFile('a.pdf', updated(wrap(MANIFEST), wrap(NOW)));
+  const out = await doc.write({ info: { Title: 'Now' } });
+  const items = oldValuesToCheck(fieldList('pdf'), doc.raw, doc.reread(out).values, doc.extra, doc.older);
+  const older = items.filter((i) => i.older).flatMap((i) => i.terms);
+  for (const v of MANIFEST_PATHS) assert.ok(older.includes(v), v);
+  for (const v of ['xmp.did:manifest-1', 'xmp.iid:manifest-1', 'xmp.did:manifest-2', 'EmbedByReference', 'ReferenceStream']) assert.ok(!older.includes(v), v);
+  assert.deepEqual(checkGone(out, items.flatMap((i) => i.terms)).filter((r) => r.found.length), []);
+});
+
 test('under a new cache version', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.ok(Number(sw.match(/const CACHE_VERSION = 'v(\d+)';/)[1]) >= 199);
+  assert.ok(Number(sw.match(/const CACHE_VERSION = 'v(\d+)';/)[1]) >= 207);
 });

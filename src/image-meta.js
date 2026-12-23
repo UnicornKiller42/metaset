@@ -374,15 +374,31 @@ const pngChunk = (type, body) => {
 // The TIFF block of an eXIf or exIf chunk (some writers start it with "Exif\0\0").
 const pngTiff = (d, a, b) => (latin(d, a + 8, 6) === 'Exif\0\0' ? d.subarray(a + 14, b - 4) : d.subarray(a + 8, b - 4));
 const pngExif = (t) => t === 'eXIf' || t === 'exIf';
-// The kind of a chunk that goes, or null (an eXIf with only Orientation stays).
-const pngKind = (d, [a, b, t]) => (pngExif(t) && orientationOnly(pngTiff(d, a, b)) ? null : PNG_DROP[t] ?? null);
+// The kind of a chunk that goes, or null (the EXIF chunk that counts stays
+// when it holds only an Orientation; later is set on any other EXIF chunk).
+const pngKind = (d, [a, b, t, later]) => (pngExif(t) && !later && orientationOnly(pngTiff(d, a, b)) ? null : PNG_DROP[t] ?? null);
 
-// Chunks: { parts: [[start, end, type]], end } or null when it is not a PNG
+// A PNG may hold one eXIf chunk, and viewers read the first: that one counts,
+// or the first exIf when there is no eXIf. Any other goes whole, even with
+// only an Orientation, so a save keeps at most one.
+function markLaterPngExif(parts) {
+  const exif = parts.filter(([, , t]) => pngExif(t));
+  const counted = exif.find(([, , t]) => t === 'eXIf') ?? exif[0];
+  for (const x of exif) if (x !== counted) x[3] = true;
+}
+
+// Chunks: { parts: [[start, end, type, later]], end } or null when it is not a PNG
 // that walks (a broken chunk type, or no IEND before the image data). A file
 // cut short once its image data (IDAT) has started walks, as a JPEG cut
 // short in a scan does: browsers show what came, so a cut image chunk stays
 // as it is, and the chunks before it are cleaned.
 function walkPng(d) {
+  const w = walkChunks(d);
+  if (w) markLaterPngExif(w.parts);
+  return w;
+}
+
+function walkChunks(d) {
   if (!(d instanceof Uint8Array) || d.length < 8 || PNG_SIG.some((b, i) => d[i] !== b)) return null;
   const parts = [[0, 8, null]];
   let p = 8;
@@ -419,7 +435,7 @@ export function stripPng(d) {
   for (const x of w.parts) {
     const [a, b, t] = x;
     if (!pngKind(d, x)) pieces.push(d.subarray(a, b));
-    else if (pngExif(t)) {
+    else if (pngExif(t) && !x[3]) {
       const v = orientation(pngTiff(d, a, b));
       if (v) pieces.push(pngChunk('eXIf', orientationTiff(v)));
     }
