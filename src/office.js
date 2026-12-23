@@ -11,7 +11,7 @@
 
 import { readZip, writeZip, growthHint, DOS_EPOCH, ZipError, ZipLimitError } from './zip.js';
 import { fileMetadata, stripFile, svgLinkKinds, pictureType, isBigTiff, isUnreadableTiff } from './image-meta.js';
-import { LOCAL_TARGET, isLocalTarget, showTarget, pointsTo, linkKind, linkPoints, shortTarget, shortenedTo, unpercent } from './local-paths.js';
+import { LOCAL_TARGET, isLocalTarget, showTarget, pointsTo, linkKind, linkPoints, shortBook, shortTarget, shortenedTo, unpercent } from './local-paths.js';
 
 export { ZipError };
 export class OfficeError extends Error {}
@@ -434,6 +434,20 @@ const uniq = (a) => [...new Set(a.filter((x) => x != null && x !== ''))];
 const pushAll = (to, list) => {
   for (const x of list) to.push(x);
 };
+
+// Several readers can read the same part (the main text, a chart, a header,
+// the workbook), and each notes it when it can't: keep the first note for
+// each part, in the order they came, and drop the rest.
+function oneNotePerPart(warnings) {
+  const seen = new Set();
+  return warnings.filter((w) => {
+    if (w.type !== 'unreadable-part') return true;
+    const key = (w.parts ?? []).join('\n');
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
 
 function xmlParts(pkg, re) {
   return pkg.zip.entries.filter((e) => re.test(e.name) && /\.xml$/i.test(e.name));
@@ -1191,44 +1205,70 @@ const shortenFormulas = (t) => (/HYPERLINK/i.test(t) ? t.replace(formulaRe(), (m
 // c:name), as in [C:\Users\jdoe\Book.xlsx]Sheet1!PivotTable1. Only a
 // workbook with its folder counts: [1]Sheet1!A1 (a numbered external link)
 // and [Book.xlsx]Sheet1!A1 stay. The copy keeps [Book.xlsx], the sheet and
-// the range, and any quotes, so the formula still reads.
+// the range, and any quotes, so the formula still reads; a workbook that
+// would shorten to "." keeps the last part of its path (shortBook). A name
+// defined in the workbook has no brackets: 'C:\Users\jdoe\Book.xlsx'!MyName,
+// or without quotes C:\Users\jdoe\Book.xlsx!MyName, becomes 'Book.xlsx'!MyName.
+// The c:name may come after other elements of c:pivotSource. Office writes
+// chart parts straight under charts/, never in a folder below it.
 const CHART_PARTS = /^(?:xl|word|ppt)\/charts\/[^/]+\.xml$/i;
 const chartFormulaRe = () => /<((?:[\w.-]+:)?)(f|sqref)(?=[\s>])((?:[^<>"']|"[^"]*"|'[^']*')*)>([^<]*)<\/\1\2\s*>/g;
-const chartPivotRe = () => /(<(?:[\w.-]+:)?pivotSource(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*>\s*<((?:[\w.-]+:)?)name(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*>)([^<]*)(<\/\2name\s*>)/g;
-const CHART_REF = /'((?:[^']|'')*)'|\[([^[\]]*)\]/g;
+const chartPivotRe = () => /(<(?:[\w.-]+:)?pivotSource(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*(?:\/>\s*|(?<!\/)>(?:(?!<\/?(?:[\w.-]+:)?pivotSource(?=[\s>/])|<(?:[\w.-]+:)?name(?=[\s>/]))[\s\S])*)<((?:[\w.-]+:)?)name(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*>)([^<]*)(<\/\2name\s*>)/g;
+// A quoted name, a workbook in brackets, or a workbook path without quotes
+// (a drive, a share or file:), which counts only before the ! of a defined
+// name. The path takes its whole run of characters, so a run with no ! after
+// it is passed over once, not again from each place inside it.
+const CHART_REF = /'((?:[^']|'')*)'|\[([^[\]]*)\]|(?<![^\s(,;=+\-*/^&<>{}])((?:[A-Za-z]:[\\/]|\\\\|file:)[^\s'"![\](),;{}]*)/gi;
 const BOOK_IN_REF = /^(.*)\[([^[\]]+)\]([^[\]]*)$/s;
 // Each workbook path in a formula, as { path, start, end, now }: now is
 // the text in place of start..end in the copy.
 const chartRefs = (f) => {
-  if (!f.includes('[') || /[\r\n]/.test(f)) return [];
+  if (!/[[!]/.test(f) || /[\r\n]/.test(f)) return [];
   const out = [];
   for (const m of f.matchAll(CHART_REF)) {
-    if (m[1] != null) {
-      const b = BOOK_IN_REF.exec(m[1].replace(/''/g, "'"));
-      if (!b) continue;
+    if (m[3] != null) {
+      if (f[m.index + m[0].length] === '!' && isLocalTarget(m[3])) out.push({ path: m[3], start: m.index, end: m.index + m[0].length, now: `'${shortBook(m[3]).replace(/'/g, "''")}'` });
+    } else if (m[1] != null) {
+      const name = m[1].replace(/''/g, "'");
+      const b = BOOK_IN_REF.exec(name);
+      if (!b) {
+        // A workbook path alone, before the ! of a name it defines.
+        if (f[m.index + m[0].length] === '!' && !/[[\]]/.test(name) && /[\\/:]/.test(name) && isLocalTarget(name)) {
+          out.push({ path: name, start: m.index, end: m.index + m[0].length, now: `'${shortBook(name).replace(/'/g, "''")}'` });
+        }
+        continue;
+      }
       const path = b[1] + b[2];
       if (!(b[1] || /[\\/:]/.test(b[2])) || !isLocalTarget(path)) continue;
-      out.push({ path, start: m.index, end: m.index + m[0].length, now: `'${`[${shortTarget(path, false)}]${b[3]}`.replace(/'/g, "''")}'` });
+      out.push({ path, start: m.index, end: m.index + m[0].length, now: `'${`[${shortBook(path)}]${b[3]}`.replace(/'/g, "''")}'` });
     } else if (/[\\/:]/.test(m[2]) && isLocalTarget(m[2])) {
-      out.push({ path: m[2], start: m.index, end: m.index + m[0].length, now: `[${shortTarget(m[2], false)}]` });
+      out.push({ path: m[2], start: m.index, end: m.index + m[0].length, now: `[${shortBook(m[2])}]` });
     }
   }
   return out;
 };
+// One pass and one join: a formula can hold a hundred thousand paths.
 const shortChartRefs = (f) => {
-  let now = f;
-  for (const r of chartRefs(f).reverse()) now = now.slice(0, r.start) + r.now + now.slice(r.end);
-  return now;
+  const refs = chartRefs(f);
+  if (!refs.length) return f;
+  const out = [];
+  let at = 0;
+  for (const r of refs) {
+    out.push(f.slice(at, r.start), r.now);
+    at = r.end;
+  }
+  out.push(f.slice(at));
+  return out.join('');
 };
 const chartPaths = (t) => {
-  if (!t.includes('[')) return [];
+  if (!/[[!]/.test(t)) return [];
   const out = [];
   for (const m of t.matchAll(chartFormulaRe())) out.push(...chartRefs(unescapeXml(m[4])).map((r) => r.path));
   for (const m of t.matchAll(chartPivotRe())) out.push(...chartRefs(unescapeXml(m[3])).map((r) => r.path));
   return out;
 };
 const shortenChartPaths = (t) => {
-  if (!t.includes('[')) return t;
+  if (!/[[!]/.test(t)) return t;
   const edit = (body) => {
     const f = unescapeXml(body);
     const now = shortChartRefs(f);
@@ -1313,7 +1353,7 @@ function localLinks(pkg, warnings, logins = []) {
     if (fields || formulas || pictures || charts) {
       const t = safeText(pkg, e, warnings);
       // A chart's workbook counts once in each chart, however many series read it.
-      if (charts) for (const target of uniq(chartPaths(t))) out.push({ part: e.name, target, file: true });
+      if (charts) for (const target of uniq(chartPaths(t))) out.push({ part: e.name, target, file: true, book: true });
       if (fields) {
         for (const c of fieldCodes(t)) {
           for (const target of fieldPaths(c)) out.push({ part: e.name, target });
@@ -1958,7 +1998,7 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
     hasApp: appPart.name != null,
     hasCustom: customPart.name != null,
     parts: { core: corePart.name, app: appPart.name, custom: customPart.name },
-    warnings,
+    warnings: oneNotePerPart(warnings),
   };
 }
 

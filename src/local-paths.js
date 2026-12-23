@@ -112,6 +112,17 @@ export function shortTarget(t, fragment = true) {
   return `${ok ? base : '.'}${hash >= 0 ? t.slice(hash) : ''}`;
 }
 
+// The workbook in brackets of a chart formula ([Book.xlsx]Sheet1): Excel
+// can't read '[.]Sheet1'!$A$1, so where shortTarget leaves "." (a home
+// folder alone, as in 'C:\Users\[jdoe]Sheet1'!$A$1), the last part of the
+// path stays as its name ('[jdoe]Sheet1'!$A$1).
+export function shortBook(t) {
+  const s = shortTarget(t, false);
+  if (s && s !== '.') return s;
+  const url = /^file:/i.test(t);
+  return t.split(url ? /[\\/:]|%2F|%5C|%3A/i : /[\\/:]/).filter(Boolean).pop() ?? s;
+}
+
 // For the note, what shortTarget leaves of a link: 'dot' when it becomes
 // ".", 'file' when the name left has an extension, and 'folder' when it
 // has none, as when a home folder under another share keeps its last part
@@ -143,8 +154,9 @@ export function shortenedTo(kinds = [], q = ['"', '"']) {
 // of a place in brackets, names a file and is shortened without a '#'
 // part (fragment false), as the copy shortens it. linkKind: what the copy
 // gets (shortKind's); linkPoints: what it points to, a file for those.
+// book: a chart's workbook, which keeps a file name (see shortBook).
 const namesFile = (l) => Boolean(l.picture || l.file);
-export const linkKind = (l) => shortKind(l.target, !namesFile(l), namesFile(l));
+export const linkKind = (l) => (l.book ? 'file' : shortKind(l.target, !namesFile(l), namesFile(l)));
 export const linkPoints = (l) => (namesFile(l) ? 'file' : shortKind(l.target));
 
 // For the note, what links of these kinds (shortKind's, or 'start' for the

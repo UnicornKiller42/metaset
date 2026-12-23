@@ -169,3 +169,142 @@ test('a chart part that cannot be read gets the unreadable-part note, in xl/char
     assert.ok(parts.includes(chartName(kind)), kind);
   }
 });
+
+// A workbook that would shorten to "." (a home folder alone) keeps the
+// last part of its path: Excel can't read '[.]Sheet1'!$A$1.
+test('a workbook in brackets keeps a file name, never "."', () => {
+  const cases = [
+    ["'C:\\Users\\[jdoe]Sheet1'!$A$1", "'[jdoe]Sheet1'!$A$1", 'C:\\Users\\jdoe'],
+    ['[C:\\Users\\jdoe]Sheet1!$A$1', '[jdoe]Sheet1!$A$1', 'C:\\Users\\jdoe'],
+    ["'/home/[jdoe]Sheet1'!$A$1", "'[jdoe]Sheet1'!$A$1", '/home/jdoe'],
+  ];
+  for (const kind of KINDS) {
+    for (const [f, now, target] of cases) {
+      const bytes = pkg(kind, chart(series(f)));
+      const w = note(bytes);
+      assert.deepEqual(w.targets, [target], `${kind} ${f}`);
+      assert.deepEqual(w.shortTo, ['file']);
+      assert.deepEqual(w.pointTo, ['file']);
+      assert.match(w.message, /shortens it to the file name\.$/);
+      assert.equal(part(removeAll(bytes), chartName(kind)), chart(series(now)), `${kind} ${f}`);
+    }
+  }
+});
+
+// Each path was cut into the formula with a new copy of the whole string,
+// so a c:f with 100,000 of them took close to a minute.
+test('a formula with 100,000 workbook paths is shortened in one pass', () => {
+  const unit = "'C:\\Users\\jdoe\\[Book.xlsx]Sheet1'!$A$1,";
+  const bytes = pkg('xlsx', chart(series(unit.repeat(100000))));
+  const start = performance.now();
+  const out = removeAll(bytes);
+  assert.ok(performance.now() - start < 10000, `${Math.round(performance.now() - start)} ms`);
+  assert.equal(part(out, 'xl/charts/chart1.xml'), chart(series("'[Book.xlsx]Sheet1'!$A$1,".repeat(100000))));
+});
+
+// A name defined in another workbook has no brackets, as in
+// 'C:\Users\jdoe\Documents\Book.xlsx'!MyName, and Excel also reads the
+// path without quotes; both kept the user's folder in the copy.
+test('a name defined in another workbook, with and without quotes', () => {
+  const cases = [
+    [`'${P}\\Book.xlsx'!MyName`, `${P}\\Book.xlsx`, "'Book.xlsx'!MyName"],
+    [`${P}\\Book.xlsx!MyName`, `${P}\\Book.xlsx`, "'Book.xlsx'!MyName"],
+    ["'C:\\Users\\jdoe\\My Docs\\Q''s Book.xlsx'!Sales_2024", "C:\\Users\\jdoe\\My Docs\\Q's Book.xlsx", "'Q''s Book.xlsx'!Sales_2024"],
+    ['&apos;C:\\Users\\jdoe\\Sales &amp; Costs.xlsx&apos;!Total', 'C:\\Users\\jdoe\\Sales & Costs.xlsx', "'Sales &amp; Costs.xlsx'!Total"],
+    ["'/Users/janesvg/Documents/Book.xlsx'!MyName", '/Users/janesvg/Documents/Book.xlsx', "'Book.xlsx'!MyName"],
+    ['C:/Users/quinn.marlowe/Book.xlsx!MyName', 'C:/Users/quinn.marlowe/Book.xlsx', "'Book.xlsx'!MyName"],
+    ['\\\\server\\share\\Reports\\Book.xlsx!MyName', '\\\\server\\share\\Reports\\Book.xlsx', "'Book.xlsx'!MyName"],
+    ["'file:///C:/Users/jdoe/Documents/Book.xlsx'!MyName", 'C:/Users/jdoe/Documents/Book.xlsx', "'Book.xlsx'!MyName"],
+    // A home folder alone keeps its last part, never ".".
+    ["'C:\\Users\\jdoe'!MyName", 'C:\\Users\\jdoe', "'jdoe'!MyName"],
+    // Next to a reference with brackets, both shortened, counted once each.
+    [`('${P}\\Book.xlsx'!MyName,${P}\\Book.xlsx!Other,'${P}\\[Book.xlsx]Sheet1'!$A$1)`, `${P}\\Book.xlsx`, "('Book.xlsx'!MyName,'Book.xlsx'!Other,'[Book.xlsx]Sheet1'!$A$1)"],
+  ];
+  for (const kind of KINDS) {
+    for (const [where, make] of Object.entries(WHERE)) {
+      for (const [f, shown, now] of cases) {
+        const bytes = pkg(kind, chart(make(f)));
+        const w = note(bytes);
+        assert.deepEqual(w?.targets, [shown], `${kind} ${where} ${f}`);
+        assert.equal(w.count, 1, f);
+        assert.deepEqual(w.shortTo, ['file']);
+        assert.deepEqual(w.pointTo, ['file']);
+        const out = removeAll(bytes);
+        assert.equal(part(out, chartName(kind)), chart(make(now)), `${kind} ${where} ${f}`);
+        assert.equal(note(out), undefined, f);
+      }
+    }
+  }
+});
+
+test('sheet names, 3D references and names without a path stay', () => {
+  const plain = [
+    'MyName',
+    'Sheet1!MyName',
+    "'My Sheet'!MyName",
+    "'Sheet1:Sheet3'!$A$1",
+    'Sheet1:Sheet3!$A$1',
+    "'Book.xlsx'!MyName",
+    'Book.xlsx!MyName',
+    'Sheet1!$C:$C',
+    "'https://example.com/Users/x/Book.xlsx'!MyName",
+    'https://example.com/Users/x/Book.xlsx!MyName',
+    // A path that is no workbook of a name: no ! after it.
+    "'C:\\Users\\jdoe\\Book.xlsx'",
+  ];
+  for (const kind of KINDS) {
+    for (const f of plain) {
+      const xml = chart(series(f));
+      const bytes = pkg(kind, xml);
+      assert.equal(note(bytes), undefined, f);
+      assert.equal(part(removeAll(bytes), chartName(kind)), xml, f);
+    }
+  }
+});
+
+// c:name was found only right after <c:pivotSource>; another element
+// before it hid the workbook.
+test('the pivot table name after other elements of c:pivotSource', () => {
+  const bodies = [
+    (name) => `<c:pivotSource><c:fmtId val="0"/><c:name>${name}</c:name></c:pivotSource><c:chart/>`,
+    (name) => `<c:pivotSource>\r\n  <c:extLst><c:ext uri="{X}"><c14:pivotOptions xmlns:c14="urn:c14"/></c:ext></c:extLst>\r\n  <c:name>${name}</c:name>\r\n</c:pivotSource><c:chart/>`,
+  ];
+  for (const kind of KINDS) {
+    for (const body of bodies) {
+      const bytes = pkg(kind, chart(body(`[${P}\\Book.xlsx]Sheet1!PivotTable1`)));
+      assert.deepEqual(note(bytes)?.targets, [`${P}\\Book.xlsx`], kind);
+      assert.equal(part(removeAll(bytes), chartName(kind)), chart(body('[Book.xlsx]Sheet1!PivotTable1')), kind);
+    }
+  }
+});
+
+test('a c:name past the end of c:pivotSource is no pivot source', () => {
+  const other = `<c:extLst><c:name>[${P}\\Other.xlsx]S!A1</c:name></c:extLst>`;
+  const bodies = [
+    `<c:pivotSource><c:fmtId val="0"/></c:pivotSource><c:chart/>${other}`,
+    `<c:pivotSource a="1"/><c:chart/>${other}`,
+  ];
+  for (const kind of KINDS) {
+    for (const body of bodies) {
+      const xml = chart(body);
+      const bytes = pkg(kind, xml);
+      assert.equal(note(bytes), undefined, body);
+      assert.equal(part(removeAll(bytes), chartName(kind)), xml, body);
+    }
+  }
+});
+
+// A path without quotes counts only before a !, and a long run of path
+// characters with no ! after it was searched again from each place inside
+// it: 20,000 C:/ in one c:f took seconds.
+test('a long run of path characters with no ! is passed over once', () => {
+  for (const unit of ['C:/', '-C:\\', '/\\\\']) {
+    const xml = chart(series(`!${unit.repeat(100000)}`));
+    const bytes = pkg('xlsx', xml);
+    const start = performance.now();
+    assert.equal(note(bytes), undefined, unit);
+    const out = removeAll(bytes);
+    assert.ok(performance.now() - start < 10000, `${unit} ${Math.round(performance.now() - start)} ms`);
+    assert.equal(part(out, 'xl/charts/chart1.xml'), xml, unit);
+  }
+});
