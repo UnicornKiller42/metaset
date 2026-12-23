@@ -81,7 +81,7 @@ const utf8Decoder = new TextDecoder('utf-8');
 
 // Text back into the encoding `like` has: UTF-16 (LE or BE, with its BOM)
 // stays UTF-16, anything else becomes UTF-8 (with the BOM if it had one).
-function encodeLike(like, text) {
+export function encodeLike(like, text) {
   const le = like[0] === 0xff && like[1] === 0xfe;
   if (le || (like[0] === 0xfe && like[1] === 0xff)) {
     const out = new Uint8Array(2 + text.length * 2);

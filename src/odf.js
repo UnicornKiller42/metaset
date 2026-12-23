@@ -12,7 +12,7 @@
 import { readZip, writeZip, ZipLimitError } from './zip.js';
 import { parseIsoDate } from './text.js';
 import {
-  OfficeError, parseXml, serializeXml, decodeXmlBytes, unescapeXml, escText, cleanText, mediaWarnings, cleanPictures,
+  OfficeError, parseXml, serializeXml, decodeXmlBytes, encodeLike, unescapeXml, escText, cleanText, mediaWarnings, cleanPictures,
 } from './office.js';
 import { isLocalTarget, showTarget, shortTarget } from './local-paths.js';
 
@@ -469,11 +469,12 @@ const AUTHOR_FIELD = /<((?:[\w.-]+:)?)(author-name|author-initials|sender-[\w-]+
 // styles.xml (and those of embedded objects): hyperlinks, linked pictures,
 // objects and plug-ins, linked sections, the sources of linked sheets
 // and cell ranges, click actions ("Go to document", an event-listener) and
-// the areas of image maps, and the document a DDE link reads from. Their
-// xlink:href (dde-topic) is reported and "Remove everything" shortens it
+// the areas of image maps, the database file a form, a database field or a
+// database range is bound to (form:connection-resource) and the document a
+// DDE link reads from. Their xlink:href (dde-topic) is reported and "Remove everything" shortens it
 // to the file name, as for Office links. Links
 // inside the package (Pictures/..., ./Object 1), macros and web links stay.
-const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source|background-image|fill-image|event-listener|area-rectangle|area-circle|area-polygon)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source|background-image|fill-image|event-listener|area-rectangle|area-circle|area-polygon|connection-resource)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
 // A DDE link names the document it reads from as text, in office:dde-topic:
 // a Writer DDE field's declaration (text:dde-connection-decl), a section
 // linked by DDE (text:section-source-dde) and a Calc DDE link
@@ -481,6 +482,15 @@ const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame
 // ("System" and a file name alone stay), as for an Excel ddeLink.
 const DDE_TAG = /<(?:[\w.-]+:)?(?:dde-connection-decl|section-source-dde|dde-source)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
 const DDE_TOPIC_ATTR = /^(?:[\w.-]+:)?dde-topic$/;
+// A Writer database field (text:database-display and the like) and a Calc
+// database range or pivot table source (table:database-source-sql, -table,
+// -query) name their data source in database-name: mostly a registered
+// name (Bibliography), but a database file that is not registered goes
+// there as its path. Only a path counts, as for a DDE topic.
+const DB_TAG = /<(?:[\w.-]+:)?database-(?:display|next|row-select|row-number|name|source-sql|source-table|source-query)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+const DB_NAME_ATTR = /^(?:[\w.-]+:)?database-name$/;
+// Each with the text a part must have for it to be looked at.
+const NAMED_FILES = [[DDE_TAG, DDE_TOPIC_ATTR, 'dde-topic'], [DB_TAG, DB_NAME_ATTR, 'database-name']];
 // A Calc cell that reads by DDE names the document again in its formula,
 // of:=DDE("soffice";"C:\...\Q4.ods";"Sheet1.A1"): the second argument, a
 // string, is the topic, reported and shortened as in the DDE link. So is
@@ -520,9 +530,10 @@ function localHrefs(text) {
       if (v && isLocalTarget(v)) out.push({ target: v, picture: PICTURE_TAGS.has(m[1]) });
     }
   }
-  if (text.includes('dde-topic')) {
-    for (const m of text.matchAll(DDE_TAG)) {
-      for (const a of attrsNamed(m[0], DDE_TOPIC_ATTR)) {
+  for (const [tags, attr, mark] of NAMED_FILES) {
+    if (!text.includes(mark)) continue;
+    for (const m of text.matchAll(tags)) {
+      for (const a of attrsNamed(m[0], attr)) {
         const v = unescapeXml(a[4] ?? a[5]);
         if (v && isLocalTarget(v)) out.push({ target: v, picture: false });
       }
@@ -542,11 +553,11 @@ const shortenHrefs = (text) => {
     const v = unescapeXml(dq ?? sq);
     return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, !PICTURE_TAGS.has(local)))}"` : whole;
   }));
-  // A DDE topic is a file and no more: a '#' there is part of its name.
-  const dde = !out.includes('dde-topic') ? out : out.replace(DDE_TAG, (tag) => editAttrs(tag, DDE_TOPIC_ATTR, (whole, sp, qname, eq, dq, sq) => {
+  // A DDE topic or a database is a file and no more: a '#' there is part of its name.
+  const dde = NAMED_FILES.reduce((t, [tags, attr, mark]) => (!t.includes(mark) ? t : t.replace(tags, (tag) => editAttrs(tag, attr, (whole, sp, qname, eq, dq, sq) => {
     const v = unescapeXml(dq ?? sq);
     return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, false))}"` : whole;
-  }));
+  }))), out);
   if (!hasLinkCall(dde)) return dde;
   // A DDE topic has no '#' part; a HYPERLINK address keeps its own.
   const shorten = (fragment) => (call, head, q) => {
@@ -799,7 +810,7 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
       let next = text;
       if (commentName) next = renameBlocks(next, ANNOTATION, commentName);
       if (trackName) next = renameBlocks(next, CHANGE_INFO, trackName);
-      if (next !== text) replaced.set(e.name, utf8.encode(next));
+      if (next !== text) replaced.set(e.name, encodeLike(e.read(), next));
     }
   }
 
@@ -822,21 +833,21 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
         const text = readText(e);
         if (text == null) continue;
         const next = renameBlocks(renameBlocks(text, ANNOTATION, NO_NAME), CHANGE_INFO, NO_NAME);
-        if (next !== text) replaced.set(e.name, utf8.encode(next));
+        if (next !== text) replaced.set(e.name, encodeLike(e.read(), next));
       }
     }
   }
 
-  // Links to local files: only their xlink:href (a DDE link's dde-topic, the
-  // topic in a DDE() call or the address in a HYPERLINK() call of a formula)
-  // changes.
+  // Links to local files: only their xlink:href (a DDE link's dde-topic, a
+  // database's database-name, the topic in a DDE() call or the address in a
+  // HYPERLINK() call of a formula) changes.
   if (shorten) {
     for (const e of pkg.zip.entries) {
       if (!linkParts(pkg, e.name) || !readable(e)) continue;
-      const text = replaced.has(e.name) ? new TextDecoder().decode(replaced.get(e.name)) : readText(e);
+      const text = replaced.has(e.name) ? decodeXmlBytes(replaced.get(e.name)) : readText(e);
       if (text == null) continue;
       const next = shortenHrefs(text);
-      if (next !== text) replaced.set(e.name, utf8.encode(next));
+      if (next !== text) replaced.set(e.name, encodeLike(e.read(), next));
     }
   }
 
@@ -846,7 +857,7 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
     const text = readText(e);
     if (text == null) continue;
     const next = withoutPrinter(text);
-    if (next !== text) replaced.set(e.name, utf8.encode(next));
+    if (next !== text) replaced.set(e.name, encodeLike(e.read(), next));
   }
 
   if (options.removeThumbnail) for (const e of pkg.zip.entries) if (THUMBNAILS.test(e.name)) removed.add(e.name);
@@ -868,7 +879,7 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
       const prefix = /<((?:[\w.-]+:)?)manifest(?=[\s>])/.exec(man)?.[1] ?? 'manifest:';
       man = man.replace(new RegExp(`</${prefix.replace(/[.]/g, '\\.')}manifest\\s*>`), (end) => ` <${prefix}file-entry ${prefix}full-path="meta.xml" ${prefix}media-type="text/xml"/>\n${end}`);
     }
-    if (man !== pkg.manifest) replaced.set(MANIFEST, utf8.encode(man));
+    if (man !== pkg.manifest) replaced.set(MANIFEST, encodeLike(pkg.get(MANIFEST).read(), man));
   }
 
   // Assemble: mimetype first and stored, then the original order, new parts last.

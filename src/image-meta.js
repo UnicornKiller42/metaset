@@ -74,11 +74,13 @@ function orientation(t) {
 }
 
 // A block that holds the Orientation tag and nothing else: not metadata.
+// IFD0 comes right after the header, and anything after the IFD is zeros,
+// so no bytes of its own are kept with it.
 function orientationOnly(t) {
   const i = ifd0(t);
-  if (!i || i.count !== 1 || i.u16(i.at + 2) !== 0x0112) return false;
+  if (!i || i.at !== 8 || i.count !== 1 || i.u16(i.at + 2) !== 0x0112) return false;
   const next = i.at + 2 + 12;
-  return next + 4 <= t.length && i.u32(next) === 0 && t.length <= next + 4 + 8;
+  return next + 4 <= t.length && i.u32(next) === 0 && t.length <= next + 4 + 8 && t.subarray(next + 4).every((b) => b === 0);
 }
 
 // Big-endian TIFF: header, IFD0 with one entry (Orientation), no next IFD.
@@ -106,8 +108,15 @@ function jpegKind(d, marker, at, len) {
   // The JFIF header itself can carry an uncompressed thumbnail too (its
   // width and height are the 13th and 14th bytes); stripJpeg keeps the header without it.
   if (marker === 0xe0 && head.startsWith('JFIF\0') && len >= 16 && (d[at + 16] || d[at + 17])) return 'thumbnail';
+  // Any other APP0, such as Canon's CIFF block ("HEAPJPGM": owner name,
+  // serial number, capture time). Only the JFIF header stays.
+  if (marker === 0xe0 && !head.startsWith('JFIF\0')) return 'APP0';
   if (marker === 0xe2 && head.startsWith('MPF\0')) return 'MPF'; // offsets of pictures appended after the first
   if (marker === 0xe2 && head.startsWith('FPXR\0')) return 'FlashPix'; // Kodak, Casio, Samsung: camera data and a preview
+  // Samsung, GE: a large preview from before any edit, its first segment
+  // starting with FF D8 FF DB, the rest of it in APP2 segments with no header.
+  if (marker === 0xe2 && /^(?:QVGA\0|BGTH)?\xff\xd8\xff\xdb/.test(head)) return 'thumbnail';
+  if (marker === 0xe2 && !head.startsWith('ICC_PROFILE\0')) return 'APP2';
   // APP3 to APP10 and APP15: camera makers' and apps' own data, such as
   // Kodak "Meta", Ricoh "RMETA", GoPro (model, firmware and serial number),
   // Pentax and Qualcomm camera settings. A SPIFF header (APP8) is a file
@@ -927,6 +936,9 @@ export function stripTiff(d) {
 // namespace Inkscape and Illustrator give it, and one declared through an
 // entity of the DOCTYPE (Illustrator's xmlns:i="&ns_ai;") as its value.
 const SODIPODI = 'http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd';
+// Inkscape before 0.44 wrote the sodipodi namespace as one on its own site
+// (0.40 with a space in it); Inkscape still reads both as sodipodi.
+const SODIPODI_OLD = new Set(['http://inkscape.sourceforge.net/DTD/sodipodi-0.dtd', 'http://inkscape.sourceforge.net/DTD/s odipodi-0.dtd']);
 const INKSCAPE = 'http://www.inkscape.org/namespaces/inkscape';
 const ILLUSTRATOR = 'http://ns.adobe.com/AdobeIllustrator/10.0/';
 const XLINK = 'http://www.w3.org/1999/xlink';
@@ -990,7 +1002,8 @@ function walkSvg(d) {
       if (!a[1].startsWith('xmlns:')) continue;
       const p = a[1].slice(6);
       if (!bound.has(p)) bound.set(p, []);
-      bound.get(p).push(expand(a[0].replace(/^[^=]*=\s*["']/, '').slice(0, -1)));
+      const u = expand(a[0].replace(/^[^=]*=\s*["']/, '').slice(0, -1));
+      bound.get(p).push(SODIPODI_OLD.has(u) ? SODIPODI : u);
       declared.push(p);
     }
     const local = (q) => q.slice(q.indexOf(':') + 1);

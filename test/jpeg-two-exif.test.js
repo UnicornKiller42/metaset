@@ -99,3 +99,26 @@ describe('a JPEG with two EXIF segments', () => {
     endsWithPicture(out);
   });
 });
+
+// The EXIF kept for a turned photo is the camera's own when it holds only
+// the Orientation. Bytes between the TIFF header and IFD0, or after the IFD,
+// could hold text, so such a block counts as full EXIF: it is reported, and
+// a save writes a new one with the Orientation alone.
+describe('an Orientation-only EXIF with bytes of its own', () => {
+  const gap = seg(0xe1, 'Exif\0\0MM\0\x2a\0\0\0\x10Jane Doe\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0\0\0');
+  const after = seg(0xe1, 'Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0Jane Doe');
+
+  for (const [name, exif] of [['before IFD0', gap], ['after the IFD', after]]) {
+    test(`${name}: reported, and only the Orientation stays`, () => {
+      const jpeg = Buffer.concat([SOI, JFIF, exif, picture]);
+      assert.deepEqual(jpegMetadata(jpeg), ['EXIF']);
+      assert.deepEqual(Buffer.from(stripJpeg(jpeg)), Buffer.concat([SOI, JFIF, orientationOnly(6), picture]));
+    });
+  }
+
+  test('a plain Orientation-only EXIF stays as it is', () => {
+    const jpeg = Buffer.concat([SOI, JFIF, orientationOnly(6), picture]);
+    assert.deepEqual(jpegMetadata(jpeg), []);
+    assert.equal(stripJpeg(jpeg), null);
+  });
+});

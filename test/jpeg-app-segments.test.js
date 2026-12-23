@@ -93,3 +93,33 @@ describe('camera and app data in other JPEG segments', () => {
     assert.deepEqual(Buffer.from(media), kept());
   });
 });
+
+// Samsung and GE cameras keep a large preview, a whole JPEG made before any
+// edit or crop, in APP2 segments after the ICC profile: the first starts with
+// the preview's own FF D8 FF DB (maybe after "QVGA\0" or "BGTH"), and the
+// rest carry on with no header. Only ICC_PROFILE segments stay in APP2.
+describe('a camera preview in APP2', () => {
+  const PREVIEW = Buffer.concat([SOI, JFIF, ICC,
+    seg(0xe2, '\xff\xd8\xff\xdb\0\x43\0Uncropped Preview Part One'),
+    seg(0xe2, 'Uncropped Preview Part Two\xff\xd9'),
+    seg(0xe2, 'QVGA\0\xff\xd8\xff\xdbSmall Preview\xff\xd9'),
+    ...body]);
+
+  test('is reported and taken out; the ICC profile stays', () => {
+    assert.deepEqual(jpegMetadata(PREVIEW), ['thumbnail', 'APP2']);
+    assert.deepEqual(Buffer.from(stripJpeg(PREVIEW)), Buffer.concat([SOI, JFIF, ICC, ...body]));
+  });
+});
+
+// Older Canon cameras write a CIFF block ("HEAPJPGM") in an APP0 segment
+// after JFIF, with the owner's name, the camera's serial number and the time
+// the photo was taken. Only the JFIF header stays in APP0.
+describe('Canon CIFF data in APP0', () => {
+  const CIFF = seg(0xe0, 'II\x1a\0\0\0HEAPJPGM\0\0Owner Jane Doe\0Serial 0815-4711\0');
+
+  test('is reported and taken out; the JFIF header stays', () => {
+    const jpeg = Buffer.concat([SOI, JFIF, CIFF, ICC, ...body]);
+    assert.deepEqual(jpegMetadata(jpeg), ['APP0']);
+    assert.deepEqual(Buffer.from(stripJpeg(jpeg)), Buffer.concat([SOI, JFIF, ICC, ...body]));
+  });
+});
