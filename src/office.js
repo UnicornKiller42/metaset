@@ -1210,6 +1210,19 @@ const shortenPicturePaths = (t) => {
   return t.replace(pictureTagRe(), (tag) => editTagAttrs(tag, (k, v) => (PICTURE_ATTRS.has(k) && v && isPicturePath(v) ? shortTarget(v, false) : undefined)));
 };
 
+// Each login once, the first of those with the same kind and value, in
+// the order found. A lookup per kind, not a search of the list for each
+// one: a long connection string can hold tens of thousands.
+const onceEach = (found) => {
+  const seen = new Map();
+  return found.filter((l) => {
+    const values = seen.get(l.kind) ?? seen.set(l.kind, new Set()).get(l.kind);
+    if (values.has(l.value)) return false;
+    values.add(l.value);
+    return true;
+  });
+};
+
 // [{ part, target }] for the local external links in the package's rels
 // parts, the mail merge paths and document variables in word/settings.xml,
 // the data sources in xl/connections.xml, the DDE links in xl/externalLinks,
@@ -1246,7 +1259,7 @@ function localLinks(pkg, warnings, logins = []) {
       let depth = 0;
       let found = [];
       const flush = () => {
-        const once = found.filter((l, i) => found.findIndex((m) => m.kind === l.kind && m.value === l.value) === i);
+        const once = onceEach(found);
         if (once.length) logins.push({ part: e.name, found: once });
         found = [];
       };
@@ -1288,7 +1301,7 @@ function localLinks(pkg, warnings, logins = []) {
         if (conn) found.push(...connLogins(v));
       }
       // Both copies of the string make one data source.
-      const once = found.filter((l, i) => found.findIndex((m) => m.kind === l.kind && m.value === l.value) === i);
+      const once = onceEach(found);
       if (once.length) logins.push({ part: e.name, found: once, merge: true });
       continue;
     }
