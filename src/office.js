@@ -805,7 +805,9 @@ const shortenMergePaths = (v) => v.replace(MERGE_PATH, (p) => {
 // A table imported in the Power Pivot window keeps its connection string in
 // the x15 extension alone: x15:oledbPr or x15:dataFeedPr connection.
 const CONN_PARTS = /^xl\/connections\.xml$/i;
-const connTagRe = () => tagRe('connection|dbPr|olapPr|textPr|webPr|oledbPr|dataFeedPr'); // tagRe is defined further down
+const connStartRe = () => tagRe('connection|dbPr|olapPr|textPr|webPr|oledbPr|dataFeedPr'); // tagRe is defined further down
+// Those start tags and the end tags of connections, in document order.
+const connTagRe = () => new RegExp(`${connStartRe().source}|</(?:[\\w.-]+:)?connection\\s*>`, 'g');
 const CONN_PATH_ATTRS = new Set(['sourceFile', 'odcFile', 'url']);
 const CONN_TEXT_ATTRS = new Set(['connection', 'command', 'localConnection']);
 const connPaths = (k, v) => {
@@ -833,8 +835,9 @@ const LOGIN_KEYS = {
   password: 'password', pwd: 'password', 'jet oledb:database password': 'password',
 };
 // The key=value pairs of a connection string, in order, as { raw, key,
-// value, inner }; joined with ';' the raws give the string back as it was.
-// inner: where a quoted value's text starts and ends in raw.
+// value, inner, at }; joined with ';' the raws give the string back as it
+// was. inner: where a quoted value's text starts and ends in raw; at: where
+// the value starts in it.
 function connPairs(s) {
   const out = [];
   let i = 0;
@@ -843,6 +846,7 @@ function connPairs(s) {
     let key = '';
     let value = null;
     let inner = null;
+    let at = null;
     while (i < s.length && s[i] !== ';') {
       if (s[i] === '=') {
         if (s[i + 1] !== '=') break;
@@ -855,6 +859,7 @@ function connPairs(s) {
       while (/\s/.test(s[i] ?? '')) i++;
       const close = { '"': '"', "'": "'", '{': '}' }[s[i]];
       const from = close ? ++i : i;
+      at = from - start;
       if (close) {
         value = '';
         while (i < s.length) {
@@ -869,7 +874,7 @@ function connPairs(s) {
       while (i < s.length && s[i] !== ';') i++;
       if (!close) value = s.slice(from, i).trim();
     }
-    out.push({ raw: s.slice(start, i), key: key.trim().toLowerCase().replace(/\s+/g, ' '), value, inner });
+    out.push({ raw: s.slice(start, i), key: key.trim().toLowerCase().replace(/\s+/g, ' '), value, inner, at });
     if (i >= s.length) return out;
     i++;
   }
@@ -878,23 +883,72 @@ const loginKind = (p) => {
   const kind = LOGIN_KEYS[p.key];
   return kind && p.value && !(kind === 'user' && /^admin$/i.test(p.value)) ? kind : null;
 };
-// [{ kind, value }] for the logins a connection string keeps.
+// An ODBC string inside a quoted Extended Properties="...". One that starts
+// with an address with a sign-in is [address, rest]: the address up to the
+// first ';' after its '@', and the ODBC pairs after that ';' (null if none),
+// which can keep a user name or password of their own.
+const innerConn = (p) => p.key === 'extended properties' && p.inner;
+const innerUrl = (v) => {
+  const m = CONN_URL_LOGIN.exec(v);
+  if (!m) return null;
+  const semi = v.indexOf(';', m[0].length);
+  return semi < 0 ? [v, null] : [v.slice(0, semi), v.slice(semi + 1)];
+};
+// [{ kind, value }] for the logins a connection string keeps, an address
+// with a sign-in as a value (Data Source=https://user:password@host/) too.
 const connLogins = (s) => connPairs(s).flatMap((p) => {
   const kind = loginKind(p);
   if (kind) return [{ kind, value: p.value }];
-  return p.key === 'extended properties' && p.inner ? connLogins(p.value) : [];
+  if (!innerConn(p)) return urlLogins(p.value ?? '', CONN_URL_LOGIN);
+  const u = innerUrl(p.value);
+  return u ? [...urlLogins(u[0], CONN_URL_LOGIN), ...(u[1] === null ? [] : connLogins(u[1]))] : connLogins(p.value);
 });
-// The string without those pairs; every other byte stays. A quote inside
-// Extended Properties="..." is doubled again once its pairs are out.
+const withoutInnerLogins = (v) => {
+  const u = innerUrl(v);
+  if (!u) return withoutConnLogins(v);
+  const rest = u[1] === null ? null : withoutConnLogins(u[1]);
+  const url = urlLogins(u[0], CONN_URL_LOGIN).length ? u[0].replace(CONN_URL_LOGIN, '$1') : u[0];
+  return url + (rest === null || (rest === '' && u[1] !== '') ? '' : `;${rest}`);
+};
+// The string without those pairs, and without the user:password@ of an
+// address; every other byte stays. A quote inside a quoted value, such as
+// Extended Properties="...", is doubled again once its logins are out.
 const withoutConnLogins = (s) => {
   const kept = connPairs(s).filter((p) => !loginKind(p)).map((p) => {
-    if (p.key !== 'extended properties' || !p.inner) return p.raw;
-    const inner = withoutConnLogins(p.value);
+    const inner = innerConn(p) ? withoutInnerLogins(p.value)
+      : urlLogins(p.value ?? '', CONN_URL_LOGIN).length ? p.value.replace(CONN_URL_LOGIN, '$1') : p.value;
     if (inner === p.value) return p.raw;
+    if (!p.inner) return p.raw.slice(0, p.at) + inner + p.raw.slice(p.at + p.value.length);
     const close = { '"': '"', "'": "'", '{': '}' }[p.raw[p.inner[0] - 1]];
     return p.raw.slice(0, p.inner[0]) + inner.replaceAll(close, close + close) + p.raw.slice(p.inner[1]);
   });
   return kept.join(';');
+};
+// An address in sourceFile, odcFile or webPr url can keep a sign-in too, as
+// https://user:password@host/ (or user@ alone): the part before the last '@'
+// that comes ahead of the path. A scheme can have more than one part, as in
+// jdbc:mysql://user:password@host/.
+const URL_LOGIN = /^(\s*[A-Za-z][\w+.-]*(?::[A-Za-z][\w+.-]*)*:\/\/)([^/?#\\\s]*)@/;
+// Inside a connection string a ';' followed by key= ends the address, as in
+// jdbc:sqlserver://host:1433;user=jdoe@contoso.com;password=..., where the
+// '@' belongs to a pair after it and the address keeps no sign-in.
+const CONN_URL_LOGIN = /^(\s*[A-Za-z][\w+.-]*(?::[A-Za-z][\w+.-]*)*:\/\/)([^/?#\\\s;]*(?:;[^/?#\\\s;=]*)*)@/;
+const decodeUserinfo = (s) => {
+  try { return decodeURIComponent(s); } catch { return s; }
+};
+const urlLogins = (v, re = URL_LOGIN) => {
+  const m = re.exec(v);
+  if (!m) return [];
+  const i = m[2].indexOf(':');
+  const user = decodeUserinfo(i < 0 ? m[2] : m[2].slice(0, i));
+  const password = i < 0 ? '' : m[2].slice(i + 1);
+  return [user && { kind: 'user', value: user }, password && { kind: 'password', value: password }].filter(Boolean);
+};
+// The logins of a connection's attribute, and its value without them.
+const connAttrLogins = (k, v) => (CONN_LOGIN_ATTRS.has(k) ? connLogins(v) : CONN_PATH_ATTRS.has(k) ? urlLogins(v) : []);
+const withoutConnAttrLogins = (k, v) => {
+  if (CONN_LOGIN_ATTRS.has(k)) return withoutConnLogins(v);
+  return CONN_PATH_ATTRS.has(k) && urlLogins(v).length ? v.replace(URL_LOGIN, '$1') : v;
 };
 
 // A cell formula that links to another program's document by DDE, such as
@@ -1187,14 +1241,30 @@ function localLinks(pkg, warnings, logins = []) {
       for (const target of formulaPaths(safeText(pkg, e, warnings))) out.push({ part: e.name, target });
     }
     if (CONN_PARTS.test(e.name)) {
+      // The logins of one connection, in its attributes, its dbPr, olapPr or
+      // webPr and the x15:connection of its extLst, count as one connection.
+      let depth = 0;
+      let found = [];
+      const flush = () => {
+        const once = found.filter((l, i) => found.findIndex((m) => m.kind === l.kind && m.value === l.value) === i);
+        if (once.length) logins.push({ part: e.name, found: once });
+        found = [];
+      };
       for (const tag of safeText(pkg, e, warnings).match(connTagRe()) ?? []) {
+        if (tag.startsWith('</')) {
+          if (depth > 0 && --depth === 0) flush();
+          continue;
+        }
+        const outer = depth === 0;
+        if (/^<(?:[\w.-]+:)?connection(?=[\s/>])/.test(tag) && !tag.endsWith('/>')) depth++;
         for (const [k, v] of Object.entries(relAttrs(tag))) {
           // A password that looks like a path is no link, and never shown.
-          for (const target of connPaths(k, CONN_LOGIN_ATTRS.has(k) ? withoutConnLogins(v) : v)) out.push({ part: e.name, target });
-          const found = CONN_LOGIN_ATTRS.has(k) ? connLogins(v) : [];
-          if (found.length) logins.push({ part: e.name, found });
+          for (const target of connPaths(k, withoutConnAttrLogins(k, v))) out.push({ part: e.name, target });
+          found.push(...connAttrLogins(k, v));
         }
+        if (outer && depth === 0) flush(); // an empty <connection/>, or a tag outside one
       }
+      flush(); // a connection left open
       continue;
     }
     if (DDE_PARTS.test(e.name)) {
@@ -1375,7 +1445,7 @@ function embeddedWarnings(pkg, depth, warnings) {
     ].filter(Boolean).join(', ');
     out.push({
       type: 'connection-logins',
-      message: `${mailMerge ? 'The mail merge data source keeps' : count === 1 ? 'A data connection keeps' : `${count} data connections keep`} ${what}; "Remove everything" takes ${found.length > 1 ? 'them' : 'it'} out of the connection string.`,
+      message: `${mailMerge ? 'The mail merge data source keeps' : count === 1 ? 'A data connection keeps' : `${count} data connections keep`} ${what}; "Remove everything" takes ${found.length > 1 ? 'them' : 'it'} out of the connection.`,
       parts: uniq(logins.map((l) => l.part)),
       names: [...computers, ...users],
       computers,
@@ -2677,8 +2747,8 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       const part = partText(e, replaced.get(key));
       if (!part) continue;
       const { src, text: before } = part;
-      const after = before.replace(connTagRe(), (tag) => editTagAttrs(tag, (k, v) => {
-        const s = shortenConnPaths(k, CONN_LOGIN_ATTRS.has(k) ? withoutConnLogins(v) : v);
+      const after = before.replace(connStartRe(), (tag) => editTagAttrs(tag, (k, v) => {
+        const s = shortenConnPaths(k, withoutConnAttrLogins(k, v));
         return s === v ? undefined : s;
       }));
       if (after !== before) replaced.set(key, encodeLike(src, after));

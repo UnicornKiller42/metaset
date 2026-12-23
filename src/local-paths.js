@@ -46,14 +46,19 @@ const HOME_ROOT = /^(?:Users|home|Documents and Settings)$/i;
 // home root is the share itself or sits on the drive's admin share:
 // \\server\Users\jdoe, \\server\C$\Users\jdoe; under another share
 // (\\server\clients\jdoe) the last part is not taken for a home folder.
+// Windows reaches a WSL distro's own files as a server named wsl$ or
+// wsl.localhost whose share is the distro (\\wsl$\Ubuntu\home\jdoe), and
+// WSL mounts a disk under /mnt/wsl/<disk> as a Mac does under /Volumes.
 const URL_TOP = /^(?:file:|localhost)$/i;
 const DRIVE = /^[A-Za-z](?::|%3A|\||\$)?$/i;
 const MOUNT = /^(?:mnt|cygdrive)$/i;
+const WSL_HOST = /^wsl(?:\$|\.localhost)$/i;
 const isTop = (top, server) => {
   const rest = [...top];
   while (rest.length && URL_TOP.test(rest[0])) rest.shift();
-  if (server) rest.shift();
+  if (server && WSL_HOST.test(rest.shift() ?? '')) rest.shift();
   if (rest.length === 2 && /^Volumes$/i.test(rest[0])) return true;
+  if (rest.length === 3 && /^mnt$/i.test(rest[0]) && /^wsl$/i.test(rest[1])) return true;
   if (rest.length >= 2 && MOUNT.test(rest[0]) && /^[A-Za-z]$/.test(rest[1])) rest.splice(0, 2);
   else if (rest.length && DRIVE.test(rest[0])) rest.shift();
   return rest.every((n) => n === '.' || n === '..');
