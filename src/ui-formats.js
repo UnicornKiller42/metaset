@@ -172,7 +172,15 @@ const PEOPLE_TEXT = {
 // A shared workbook's personal views (in xl/workbook.xml) come as a list of
 // people too, but name whoever opened the workbook.
 const PERSONAL_VIEWS = 'This shared workbook keeps a personal view for each person who opened it, named after them';
-const peopleLead = (w) => (w.type === 'people' && (w.parts ?? []).length && w.parts.every((p) => /^xl\/[^/]+\.xml$/i.test(p)) ? PERSONAL_VIEWS : PEOPLE_TEXT[w.type]);
+// So do the people Word lets edit parts of a protected document (Restrict
+// Editing exceptions, in its text parts rather than word/people.xml).
+const EDIT_EXCEPTIONS = 'This document lets the people it names edit parts of it when editing is restricted';
+const peopleParts = (w, re) => w.type === 'people' && (w.parts ?? []).length > 0 && w.parts.every((p) => re.test(p));
+const peopleLead = (w) => {
+  if (peopleParts(w, /^xl\/[^/]+\.xml$/i)) return PERSONAL_VIEWS;
+  if (peopleParts(w, /^word\/(?!(?:glossary\/)?people\.xml$).+\.xml$/i)) return EDIT_EXCEPTIONS;
+  return PEOPLE_TEXT[w.type];
+};
 // Kinds that come once per field or part but get one note between them.
 const GROUPED = new Set(['bad-date', 'unreadable-part']);
 const OFFICE_TEXT = {

@@ -6,7 +6,7 @@
 // text in tEXt, zTXt and iTXt chunks (Author, Software, XMP) and EXIF in eXIf,
 // a WebP keeps EXIF and XMP in chunks of their own, and a GIF keeps XMP,
 // Photoshop and IPTC data in application extensions and text in comments,
-// a TIFF keeps text tags, XMP, IPTC, EXIF and GPS in its directories,
+// a TIFF keeps text tags, XMP, IPTC, EXIF, GPS and thumbnails in its directories,
 // and an SVG keeps <metadata> and Inkscape's file names and paths.
 //
 //   jpegMetadata(bytes) -> ['EXIF', 'XMP', ...]  what a JPEG carries ([] if none)
@@ -34,7 +34,8 @@
 // JPEG 2000 codestream may hold (it names the encoder, not a person). A
 // photo turned by its EXIF Orientation keeps that one tag, in an EXIF block
 // that holds nothing else, so apps that honour it show the picture the same
-// way up.
+// way up. Only the first EXIF segment counts (it is the one viewers read);
+// any later one goes whole.
 
 import { isLocalTarget, shortTarget } from './local-paths.js';
 
@@ -130,8 +131,21 @@ function jpegKind(d, marker, at, len) {
 // that was cut stays as it is, or goes whole when it is metadata (cut set).
 function walkJpeg(d) {
   const w = walkMarkers(d);
-  if (w) markC2pa(d, w.parts);
+  if (w) {
+    markC2pa(d, w.parts);
+    markLaterExif(d, w.parts);
+  }
   return w;
+}
+
+// An EXIF (APP1 "Exif") segment, whatever it holds.
+const isExif = (d, at) => at !== undefined && d[at + 1] === 0xe1 && latin(d, at + 4, 4) === 'Exif';
+
+// Viewers read the first EXIF segment and ignore the rest, so a later one,
+// even with only an Orientation, is data nobody sees: it is reported and goes.
+function markLaterExif(d, parts) {
+  const exif = parts.filter(([, , , at, stray]) => !stray && isExif(d, at));
+  for (const x of exif.slice(1)) x[2] ||= 'EXIF';
 }
 
 function walkMarkers(d) {
@@ -225,16 +239,17 @@ export function stripJpeg(d) {
   if (!w) return null;
   if (w.parts.every(([, , k]) => !k) && !trailing(d, w.end)) return null;
   const pieces = [];
-  let turned = false; // the first EXIF block's Orientation, put back once
+  let first = true; // only the first EXIF segment's Orientation is put back
   for (const [a, b, k, at, stray, cut] of w.parts) {
     if (stray) continue;
+    const exif = isExif(d, at) && first;
+    if (exif) first = false;
     if (!k) pieces.push(d.subarray(a, b));
     else if (cut) continue; // a cut segment of metadata goes whole
     else if (k === 'thumbnail' && latin(d, at + 4, 5) === 'JFIF\0') {
       // The JFIF header stays, with no thumbnail (width and height 0).
       pieces.push(new Uint8Array([0xff, 0xe0, 0, 16]), d.subarray(at + 4, at + 16), new Uint8Array([0, 0]));
-    } else if (k === 'EXIF' && !turned) {
-      turned = true;
+    } else if (k === 'EXIF' && exif) {
       const v = orientation(d.subarray(at + 10, b));
       if (v) {
         const body = concat([new Uint8Array([0x45, 0x78, 0x69, 0x66, 0, 0]), orientationTiff(v)]);
@@ -427,25 +442,37 @@ const le32 = (n) => new Uint8Array([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xf
 // its last chunk missing) once its image data (VP8, VP8L, ALPH or ANMF) has
 // started walks, as a PNG cut short in its image data does: browsers show
 // what came, so a cut image chunk stays as it is, a cut EXIF or XMP chunk
-// goes, and the chunks before it are cleaned.
+// goes, and the chunks before it are cleaned. As libwebp does, an odd RIFF
+// size that leaves out the last chunk's pad byte, a last chunk whose pad byte
+// is missing (the RIFF size counting it or not) and bytes after the last chunk
+// are taken as they come; anything more than a pad byte off does not walk.
 const WEBP_IMAGE = new Set(['VP8 ', 'VP8L', 'ALPH', 'ANMF']);
 function walkWebp(d) {
   if (!(d instanceof Uint8Array) || d.length < 20 || latin(d, 0, 4) !== 'RIFF' || latin(d, 8, 4) !== 'WEBP') return null;
   const end = 8 + u32le(d, 4);
-  const limit = Math.min(end, d.length);
+  const limit = Math.min(end + (end % 2), d.length);
   const parts = [];
   let image = false;
   let p = 12;
   while (p + 8 <= limit) {
     const type = latin(d, p, 4);
-    const next = p + 8 + u32le(d, p + 4) + (u32le(d, p + 4) % 2);
+    const stop = p + 8 + u32le(d, p + 4);
+    const next = stop + (u32le(d, p + 4) % 2);
     if (!/^[\x20-\x7e]{4}$/.test(type)) return null;
     image ||= WEBP_IMAGE.has(type);
-    if (next > limit) break;
+    if (stop > limit) break;
+    // The last chunk without its pad byte.
+    if (next > limit) {
+      parts.push([p, stop, type]);
+      p = stop;
+      break;
+    }
     parts.push([p, next, type]);
     p = next;
   }
-  if (p === end) return parts.length && end % 2 === 0 ? { parts, end } : null;
+  // (A RIFF size one byte over stops the walk a byte short of the limit when
+  // bytes follow: those are trailing bytes too.)
+  if (p <= limit && Math.abs(end - p) <= 1) return parts.length ? { parts, end: p } : null;
   // Cut short: only when the file ends early, and only in the image data.
   if (limit !== d.length || !image) return null;
   // The chunk that was cut: EXIF and XMP go, anything else stays.
@@ -475,7 +502,10 @@ export function stripWebp(d) {
   for (const x of w.parts) {
     const [a, b, t] = x;
     if (!webpKind(d, x)) {
-      pieces.push(d.subarray(a, b));
+      // A whole chunk goes in with a zero pad byte, whatever it had there.
+      const size = x[3] ? -1 : u32le(d, a + 4);
+      pieces.push(size < 0 ? d.subarray(a, b) : d.subarray(a, a + 8 + size));
+      if (size % 2 === 1) pieces.push(new Uint8Array(1));
       exif ||= t === 'EXIF';
       xmp ||= t === 'XMP ';
     } else if (t === 'EXIF' && !x[3]) {
@@ -573,19 +603,27 @@ export function stripGif(d) {
 // directories (IFDs), each a count, 12-byte entries (tag, type, count, and
 // the value or its offset) and the offset of the next IFD. Pictures, scans
 // and exports keep the artist, the software, the document and computer
-// names, a description and dates as text tags, XMP (tag 700), IPTC (33723)
-// and Photoshop data (34377) as blobs, and camera data and the GPS position
-// in EXIF and GPS IFDs. Taking bytes out would move every offset in the
-// file, so nothing moves: those entries leave their IFD (the entries after
-// them move up, the freed 12 bytes become zeros) and the bytes of their
-// values are zeroed. The picture data, the tags that say how to draw it
-// (size, colour, compression, strips and tiles, Orientation, ICC) and the
-// EXIF image size and colour space stay. Every IFD in the chain is cleaned,
-// and so are the pages in SubIFDs. A BigTIFF ("II+\0", 64-bit offsets) is
-// not cleaned: tiffMetadata reports nothing and stripTiff returns null.
-// Neither is a classic TIFF that does not walk (a broken IFD, more than 1024
-// IFDs, or more offset numbers than the file has bytes): isUnreadableTiff
-// tells those apart, so the caller can say so.
+// names, a description and dates as text tags, XMP (tag 700), IPTC (33723),
+// Photoshop data (34377) and Photoshop layers (37724) as blobs, and camera
+// data and the GPS position in EXIF and GPS IFDs. Taking bytes out would
+// move every offset in the file, so nothing moves: those entries leave their
+// IFD (the entries after them move up, the freed 12 bytes become zeros) and
+// the bytes of their values are zeroed. The picture data, the tags that say
+// how to draw it (size, colour, compression, strips and tiles, Orientation,
+// ICC) and the EXIF image size and colour space stay. Every IFD in the chain
+// is cleaned, and so are the pages in SubIFDs. A reduced-resolution copy of
+// the picture (NewSubfileType 254 with bit 0 set and bit 1, a page, clear,
+// or the older SubfileType 255 = 2), in the chain after IFD0 or in SubIFDs,
+// is a thumbnail, as in a JPEG: it can show the picture before a crop or an
+// edit. Its IFD is unlinked (the previous next-IFD offset, or the SubIFDs
+// entry, skips it; nothing else moves), and the IFD, its values and its
+// strips, tiles or JPEG become zeros. Full-resolution pages stay, and so does
+// every IFD of a DNG (DNGVersion 50706 in IFD0), whose previews the format
+// expects. A BigTIFF ("II+\0", 64-bit
+// offsets) is not cleaned: tiffMetadata reports nothing and stripTiff
+// returns null. Neither is a classic TIFF that does not walk (a broken IFD,
+// more than 1024 IFDs, or more offset numbers than the file has bytes):
+// isUnreadableTiff tells those apart, so the caller can say so.
 const TIFF_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4 };
 // DocumentName, ImageDescription, Make, Model, PageName, Software, DateTime,
 // Artist, HostComputer, Copyright, and Windows' XPTitle to XPSubject.
@@ -596,11 +634,19 @@ const TIFF_TEXT = new Set([269, 270, 271, 272, 285, 305, 306, 315, 316, 33432, 0
 // OriginalRawFileData (that file whole, with its own metadata). The DNG
 // version and the colour and calibration tags stay.
 const TIFF_DNG = new Set([50708, 50709, 50735, 50740, 50781, 50827, 50828]);
-const TIFF_BLOB = { 700: 'XMP', 33723: 'IPTC', 34377: 'Photoshop' };
+// Photoshop also keeps the layers of a layered TIFF in ImageSourceData
+// (37724): each layer whole, with its name, hidden layers and what a crop
+// left outside the canvas. Only Photoshop reads them; the strips hold the
+// flattened picture every app draws.
+const TIFF_BLOB = { 700: 'XMP', 33723: 'IPTC', 34377: 'Photoshop', 37724: 'Photoshop layers' };
 const TIFF_EXIF = 34665;
 const TIFF_GPS = 34853;
 const TIFF_INTEROP = 40965;
 const TIFF_SUBIFDS = 330;
+// Where an IFD keeps its picture, as offset and byte-count tags: strips,
+// tiles, and the old-style JPEG (JPEGInterchangeFormat and its length) that
+// an IFD1 thumbnail often is.
+const TIFF_PICTURE = [[273, 279], [324, 325], [513, 514]];
 // In the EXIF IFD: its version, FlashPix version, colour space, image size,
 // components configuration and the interoperability IFD stay.
 const EXIF_PLAIN = new Set([0x9000, 0xa000, 0xa001, 0xa002, 0xa003, 0x9101, TIFF_INTEROP]);
@@ -610,9 +656,12 @@ const tiffOrder = (d) => (d[0] === 0x49 && d[1] === 0x49 ? true : d[0] === 0x4d 
 export const isBigTiff = (d) => d instanceof Uint8Array && d.length >= 4 && tiffOrder(d) !== null
   && (tiffOrder(d) ? d[2] === 43 && d[3] === 0 : d[2] === 0 && d[3] === 43);
 
-// { ifds: [{ at, count, drop: Set(entry index) }], keep, zero, kinds } or
-// null when it is not a classic TIFF that walks. keep and zero are byte
-// ranges: what the kept entries use, and what the dropped ones held.
+// { ifds: [{ at, count, drop: Set(entry index), patch: Map(entry index ->
+// 12 new bytes), next: 4 new bytes or undefined }], keep, zero, writes,
+// kinds } or null when it is not a classic TIFF that walks. keep and zero
+// are byte ranges: what the kept entries use, and what the dropped ones
+// held; writes are [offset, bytes] put in last (the header's IFD0 offset and
+// the SubIFDs arrays that skip a thumbnail).
 function walkTiff(d) {
   if (!(d instanceof Uint8Array) || d.length < 8) return null;
   const le = tiffOrder(d);
@@ -625,6 +674,12 @@ function walkTiff(d) {
   const zero = [];
   const kinds = new Set();
   const seen = new Set();
+  const writes = [];
+  // IFDs zeroed as part of a thumbnail (wholes) and the thumbnails themselves.
+  const wholes = new Set();
+  const thumbs = new Set();
+  const b16 = (v) => (le ? [v & 0xff, (v >> 8) & 0xff] : [(v >> 8) & 0xff, v & 0xff]);
+  const b32 = (v) => (le ? [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, v >>> 24] : [v >>> 24, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
   const fits = (at) => at >= 8 && at + 2 <= d.length && at + 2 + u16(at) * 12 + 4 <= d.length;
   const entry = (at, n) => {
     const e = at + 2 + n * 12;
@@ -646,25 +701,60 @@ function walkTiff(d) {
     return out;
   };
   // An IFD that goes whole (GPS): its entries and their values become zeros.
-  const zeroIfd = (at) => {
-    if (seen.has(at) || !fits(at)) return;
+  // A thumbnail (whole set) also loses its picture (strips, tiles or an
+  // old-style JPEG) and the IFDs it points to.
+  const zeroIfd = (at, whole = false, depth = 0) => {
+    if (seen.has(at) || !fits(at) || depth > 8) return;
     seen.add(at);
+    if (whole) wholes.add(at);
     const count = u16(at);
     zero.push([at, at + 2 + count * 12 + 4]);
+    const data = {};
     for (let n = 0; n < count; n++) {
       const x = entry(at, n);
       if (!x.inline && x.ok) zero.push([x.off, x.off + x.size]);
+      data[x.tag] = x;
     }
+    if (!whole) return;
+    for (const [o, c] of TIFF_PICTURE) {
+      if (!data[o] || !data[c]) continue;
+      const lens = numbers(data[c]);
+      numbers(data[o]).forEach((p, i) => zero.push([p, p + (lens[i] ?? 0)]));
+    }
+    for (const t of [TIFF_SUBIFDS, TIFF_EXIF, TIFF_GPS]) if (data[t]) for (const p of numbers(data[t])) zeroIfd(p, true, depth + 1);
   };
+  // A reduced-resolution copy that is not a page, in any TIFF but a DNG.
+  const tagValue = (at, tag) => {
+    for (let n = 0; n < u16(at); n++) {
+      const x = entry(at, n);
+      if (x.tag === tag && x.inline && x.size) return x.type === 3 ? u16(x.off) : x.type === 4 ? u32(x.off) : null;
+    }
+    return null;
+  };
+  const dng = fits(u32(4)) && Array.from({ length: u16(u32(4)) }, (_, n) => entry(u32(4), n).tag).includes(50706);
+  const thumbnail = (at) => {
+    if (dng || seen.has(at) || !fits(at)) return false;
+    // NewSubfileType decides; the older SubfileType only when it is missing.
+    const t = tagValue(at, 254);
+    return t !== null ? (t & 1) === 1 && (t & 2) === 0 : tagValue(at, 255) === 2;
+  };
+  const isThumb = (at) => thumbs.has(at) || thumbnail(at);
+  // An IFD already read and kept: an offset metaset writes that points to
+  // one would make a loop, so it becomes 0 (or leaves a SubIFDs list).
+  const walked = (at) => seen.has(at) && !wholes.has(at);
   // kind: 'image' (the chain and SubIFDs), 'exif', or 'plain' (kept as it is).
   // The offset of the next IFD, 0 at the end; -1 when it does not walk.
+  // An IFD zeroed with a thumbnail that a kept entry also points to (an EXIF
+  // IFD both share, say) is walked after all: what it keeps is kept. The
+  // chain and SubIFDs skip a thumbnail before they get here.
   const visit = (at, kind, depth) => {
-    if (seen.has(at)) return 0;
+    if (seen.has(at) && !wholes.delete(at)) return 0;
     if (!fits(at) || depth > 8 || seen.size > 1024) return -1;
     seen.add(at);
     const count = u16(at);
     keep.push([at, at + 2 + count * 12 + 4]);
     const drop = new Set();
+    const patch = new Map();
     const data = {};
     for (let n = 0; n < count; n++) {
       const x = entry(at, n);
@@ -683,24 +773,67 @@ function walkTiff(d) {
       data[x.tag] = x;
       const sub = x.tag === TIFF_EXIF && kind === 'image' ? 'exif' : x.tag === TIFF_SUBIFDS && kind === 'image' ? 'image'
         : x.tag === TIFF_INTEROP && kind === 'exif' ? 'plain' : null;
-      if (sub) for (const p of numbers(x)) if (visit(p, sub, depth + 1) < 0) return -1;
+      let subs = sub ? numbers(x) : [];
+      if (sub === 'image' && subs.some(isThumb)) {
+        // SubIFDs without the thumbnails: the entry goes when none is left,
+        // else it counts the rest, which move to the front of its array (or
+        // into the entry, when they fit in 4 bytes). An IFD already read
+        // (this one, say) leaves the list as well.
+        const rest = [];
+        for (const p of subs) {
+          if (isThumb(p)) {
+            zeroIfd(p, true, depth + 1);
+            thumbs.add(p);
+          } else if (p !== at && !walked(p)) rest.push(p);
+        }
+        kinds.add('thumbnail');
+        subs = rest;
+        if (!x.inline) writes.push([x.off, new Uint8Array(x.size)]);
+        if (!rest.length) drop.add(n);
+        else {
+          const w = x.type === 3 ? 2 : 4;
+          const bytes = rest.flatMap((p) => (w === 2 ? b16(p) : b32(p)));
+          const e = at + 2 + n * 12;
+          const value = bytes.length <= 4 ? [...bytes, 0, 0, 0, 0].slice(0, 4) : [...d.subarray(e + 8, e + 12)];
+          patch.set(n, new Uint8Array([...d.subarray(e, e + 4), ...b32(rest.length), ...value]));
+          if (bytes.length > 4) writes.push([x.off, new Uint8Array(bytes)]);
+        }
+      }
+      if (sub) for (const p of subs) if (visit(p, sub, depth + 1) < 0) return -1;
     }
-    // Strips and tiles: the picture itself.
-    for (const [o, c] of [[273, 279], [324, 325]]) {
+    // Strips, tiles or an old-style JPEG: the picture itself.
+    for (const [o, c] of TIFF_PICTURE) {
       if (!data[o] || !data[c]) continue;
       const offs = numbers(data[o]);
       const lens = numbers(data[c]);
       offs.forEach((p, i) => keep.push([p, p + (lens[i] ?? 0)]));
     }
-    ifds.push({ at, count, drop });
+    ifds.push({ at, count, drop, patch });
     return u32(at + 2 + count * 12);
   };
+  // A thumbnail in the chain (never IFD0), or one SubIFDs held too, is
+  // skipped: the IFD before it gets the thumbnail's own next offset, or 0
+  // when the chain comes back to a thumbnail it skipped or to an IFD it
+  // already read, so the saved chain ends.
+  const skipped = new Set();
   for (let at = u32(4), depth = 0; at; depth++) {
-    at = visit(at, 'image', 0);
+    if (depth > 0 && isThumb(at)) {
+      let next = skipped.has(at) ? 0 : u32(at + 2 + u16(at) * 12);
+      if (walked(next)) next = 0;
+      skipped.add(at);
+      zeroIfd(at, true);
+      thumbs.add(at);
+      kinds.add('thumbnail');
+      ifds.findLast((x) => x.chain).next = new Uint8Array(b32(next));
+      at = next;
+    } else {
+      at = visit(at, 'image', 0);
+      if (ifds.length) ifds.at(-1).chain = true;
+    }
     if (at < 0 || depth > 4096) return null;
   }
   if (budget < 0) return null;
-  return { ifds, keep, zero, kinds };
+  return { ifds, keep, zero, writes, kinds };
 }
 
 /** A classic TIFF that metaset cannot walk, and so neither reports nor cleans. */
@@ -713,7 +846,7 @@ export function tiffMetadata(d) {
 
 export function stripTiff(d) {
   const w = walkTiff(d);
-  if (!w || !w.ifds.some((x) => x.drop.size)) return null;
+  if (!w || (!w.ifds.some((x) => x.drop.size || x.patch.size || x.next) && !w.writes.length)) return null;
   const out = new Uint8Array(d);
   // Bytes a kept entry, an IFD or the picture uses are never zeroed, even
   // when a dropped value claims to overlap them.
@@ -738,19 +871,21 @@ export function stripTiff(d) {
     z += gone[i];
     if (z > 0 && k === 0) out[i] = 0;
   }
-  for (const { at, count, drop } of w.ifds) {
-    if (!drop.size) continue;
+  for (const { at, count, drop, patch, next: skip } of w.ifds) {
+    if (!drop.size && !patch.size && !skip) continue;
     const entries = [];
-    for (let n = 0; n < count; n++) if (!drop.has(n)) entries.push(d.subarray(at + 2 + n * 12, at + 14 + n * 12));
+    for (let n = 0; n < count; n++) if (!drop.has(n)) entries.push(patch.get(n) ?? d.subarray(at + 2 + n * 12, at + 14 + n * 12));
     const n = entries.length;
     const end = at + 2 + count * 12 + 4;
-    const next = d.subarray(end - 4, end);
+    const next = skip ?? d.subarray(end - 4, end);
     out.fill(0, at, end);
     if (tiffOrder(d)) out.set([n & 0xff, n >> 8], at);
     else out.set([n >> 8, n & 0xff], at);
     entries.forEach((e, i) => out.set(e, at + 2 + i * 12));
     out.set(next, at + 2 + n * 12);
   }
+  // SubIFDs arrays without their thumbnails.
+  for (const [o, bytes] of w.writes) out.set(bytes, o);
   return out;
 }
 

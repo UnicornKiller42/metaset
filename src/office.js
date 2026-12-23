@@ -473,6 +473,10 @@ const TRACK_RE = new RegExp(`<(?:[\\w.-]+:)?(?:${TRACK_TAGS})\\b[^<>]*?\\s(?:[\\
 // Word's XML parts at any depth (word/glossary/document.xml too), but not
 // the relationship parts.
 const WORD_TEXT_PARTS = /^word\/(?![^/]*_rels\/)(?:[^/]+\/)*[^/]+\.xml$/i;
+// Restrict Editing > Exceptions: <w:permStart w:id="1" w:ed="CONTOSO\jdoe"/>
+// lets one person edit a range of a protected document (w:edGrp names a
+// group, such as "everyone", not a person).
+const PERM_ED_RE = new RegExp(`<(?:[\\w.-]+:)?permStart(?=[\\s/>])[^<>]*?\\s(?:[\\w.-]+:)?ed\\s*=\\s*${QUOTED}`, 'g');
 const COMMENT_AUTHOR_RE = new RegExp(`<(?:[\\w.-]+:)?comment\\b[^<>]*?\\s(?:[\\w.-]+:)?author\\s*=\\s*${QUOTED}`, 'g');
 // Word's comments and list of people, the main document's and the
 // glossary's (word/glossary/comments.xml, people.xml): the building blocks
@@ -611,6 +615,22 @@ function findPeople(pkg, kind, depth = 0) {
       pushAll(names, attrValues(safeText(pkg, e, warnings), new RegExp(`\\s(?:[\\w.-]+:)?author\\s*=\\s*${QUOTED}`, 'g')));
     }
     add('people', 'word/people.xml lists the people who commented or edited, with their account IDs.', parts, names);
+  }
+  {
+    // Restrict Editing exceptions: the people who may edit a range of a
+    // protected document (w:permStart w:ed, an account or e-mail address).
+    // A part that can't be read is already named by the tracked changes.
+    const parts = [];
+    const names = [];
+    for (const e of xmlParts(pkg, WORD_TEXT_PARTS)) {
+      const t = partText(e)?.text ?? '';
+      const found = t.includes('permStart') ? attrValues(t, PERM_ED_RE).filter(filled) : [];
+      if (found.length) {
+        parts.push(e.name);
+        pushAll(names, found);
+      }
+    }
+    add('people', 'Word lets the people it names edit parts of the document when editing is restricted.', parts, names);
   }
 
   // Excel
@@ -1702,6 +1722,11 @@ function renamePeople(pkg, edit, { commentName, trackName, kind, everyone = fals
     edit(WORKBOOK_PARTS, (t) => (t.includes('customWorkbookView') ? t.replace(personalViewRe(), (tag) => (isPersonalView(relAttrs(tag))
       ? editTagAttrs(tag, (k, v) => (k === 'name' ? personalViewRenamed(v, trackName) : undefined))
       : tag)) : t));
+    // Word's editing exceptions: the person each range names. The ranges
+    // stay, so the document stays protected as it was.
+    if (kind !== 'xlsx' && kind !== 'pptx') {
+      edit(WORD_TEXT_PARTS, (t) => (t.includes('permStart') ? t.replace(tagRe('permStart'), (tag) => editTagAttrs(tag, (k, v) => (k === 'ed' && filled(v) ? trackName : undefined))) : t));
+    }
   }
   // word/people.xml: the renamed people get the new name and lose their
   // account details (presenceInfo); two entries with the same name become one.

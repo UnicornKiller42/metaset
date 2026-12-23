@@ -161,5 +161,5 @@ test('an earlier packet\'s Ingredients paths are its old values too', () => {
 
 test('under a new cache version', () => {
   const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  assert.ok(Number(sw.match(/const CACHE_VERSION = 'v(\d+)';/)[1]) >= 191);
+  assert.ok(Number(sw.match(/const CACHE_VERSION = 'v(\d+)';/)[1]) >= 199);
 });
