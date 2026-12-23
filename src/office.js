@@ -1183,6 +1183,68 @@ const shortenFormulas = (t) => (/HYPERLINK/i.test(t) ? t.replace(formulaRe(), (m
   return now === f ? m : `<${prefix}${name}${attrs}>${escText(now)}</${prefix}${name}>`;
 }) : t);
 
+// A chart that reads its data from another workbook keeps that workbook's
+// path in its formulas: the series and title references (c:f, c15:f in a
+// c15:datalabelsRange, c15:sqref in a c15:fullRef), as in
+// 'C:\Users\jdoe\Documents\[Book.xlsx]Sheet1'!$A$1:$A$3, with '' for a
+// quote in a name, and the pivot table it is drawn from (c:pivotSource's
+// c:name), as in [C:\Users\jdoe\Book.xlsx]Sheet1!PivotTable1. Only a
+// workbook with its folder counts: [1]Sheet1!A1 (a numbered external link)
+// and [Book.xlsx]Sheet1!A1 stay. The copy keeps [Book.xlsx], the sheet and
+// the range, and any quotes, so the formula still reads.
+const CHART_PARTS = /^(?:xl|word|ppt)\/charts\/[^/]+\.xml$/i;
+const chartFormulaRe = () => /<((?:[\w.-]+:)?)(f|sqref)(?=[\s>])((?:[^<>"']|"[^"]*"|'[^']*')*)>([^<]*)<\/\1\2\s*>/g;
+const chartPivotRe = () => /(<(?:[\w.-]+:)?pivotSource(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*>\s*<((?:[\w.-]+:)?)name(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*>)([^<]*)(<\/\2name\s*>)/g;
+const CHART_REF = /'((?:[^']|'')*)'|\[([^[\]]*)\]/g;
+const BOOK_IN_REF = /^(.*)\[([^[\]]+)\]([^[\]]*)$/s;
+// Each workbook path in a formula, as { path, start, end, now }: now is
+// the text in place of start..end in the copy.
+const chartRefs = (f) => {
+  if (!f.includes('[') || /[\r\n]/.test(f)) return [];
+  const out = [];
+  for (const m of f.matchAll(CHART_REF)) {
+    if (m[1] != null) {
+      const b = BOOK_IN_REF.exec(m[1].replace(/''/g, "'"));
+      if (!b) continue;
+      const path = b[1] + b[2];
+      if (!(b[1] || /[\\/:]/.test(b[2])) || !isLocalTarget(path)) continue;
+      out.push({ path, start: m.index, end: m.index + m[0].length, now: `'${`[${shortTarget(path, false)}]${b[3]}`.replace(/'/g, "''")}'` });
+    } else if (/[\\/:]/.test(m[2]) && isLocalTarget(m[2])) {
+      out.push({ path: m[2], start: m.index, end: m.index + m[0].length, now: `[${shortTarget(m[2], false)}]` });
+    }
+  }
+  return out;
+};
+const shortChartRefs = (f) => {
+  let now = f;
+  for (const r of chartRefs(f).reverse()) now = now.slice(0, r.start) + r.now + now.slice(r.end);
+  return now;
+};
+const chartPaths = (t) => {
+  if (!t.includes('[')) return [];
+  const out = [];
+  for (const m of t.matchAll(chartFormulaRe())) out.push(...chartRefs(unescapeXml(m[4])).map((r) => r.path));
+  for (const m of t.matchAll(chartPivotRe())) out.push(...chartRefs(unescapeXml(m[3])).map((r) => r.path));
+  return out;
+};
+const shortenChartPaths = (t) => {
+  if (!t.includes('[')) return t;
+  const edit = (body) => {
+    const f = unescapeXml(body);
+    const now = shortChartRefs(f);
+    return now === f ? body : escText(now);
+  };
+  return t
+    .replace(chartFormulaRe(), (m, prefix, name, attrs, body) => {
+      const now = edit(body);
+      return now === body ? m : `<${prefix}${name}${attrs}>${now}</${prefix}${name}>`;
+    })
+    .replace(chartPivotRe(), (m, head, prefix, body, tail) => {
+      const now = edit(body);
+      return now === body ? m : `${head}${now}${tail}`;
+    });
+};
+
 // A picture can keep the path of the file it was inserted from in its own
 // properties, where no app shows it unless someone opens the alt text: the
 // name, description (alt text) or title of a DrawingML picture (wp:docPr,
@@ -1229,9 +1291,10 @@ const onceEach = (found) => {
 // [{ part, target }] for the local external links in the package's rels
 // parts, the mail merge paths and document variables in word/settings.xml,
 // the data sources in xl/connections.xml, the DDE links in xl/externalLinks,
-// Excel HYPERLINK formulas, the link fields in Word's text parts and the
-// paths pictures keep (with picture: true). A DDE topic and the workbook of
-// a place in brackets have file: true (see linkKind). logins gets the computer and
+// Excel HYPERLINK formulas, the workbooks chart formulas read, the link
+// fields in Word's text parts and the paths pictures keep (with picture:
+// true). A DDE topic, the workbook of a place in brackets and a chart's
+// workbook have file: true (see linkKind). logins gets the computer and
 // user names and saved passwords of each connection string there, as
 // { part, found } (see connLogins).
 function localLinks(pkg, warnings, logins = []) {
@@ -1245,8 +1308,12 @@ function localLinks(pkg, warnings, logins = []) {
     const fields = FIELD_PARTS.test(e.name);
     // A workbook or worksheet (formulas) is no Word or picture part.
     const formulas = FORMULA_PARTS.test(e.name);
-    if (fields || formulas || PICTURE_PARTS.test(e.name)) {
+    const pictures = PICTURE_PARTS.test(e.name);
+    const charts = CHART_PARTS.test(e.name);
+    if (fields || formulas || pictures || charts) {
       const t = safeText(pkg, e, warnings);
+      // A chart's workbook counts once in each chart, however many series read it.
+      if (charts) for (const target of uniq(chartPaths(t))) out.push({ part: e.name, target, file: true });
       if (fields) {
         for (const c of fieldCodes(t)) {
           for (const target of fieldPaths(c)) out.push({ part: e.name, target });
@@ -1254,7 +1321,7 @@ function localLinks(pkg, warnings, logins = []) {
       }
       if (formulas) {
         for (const l of formulaPaths(t)) out.push({ part: e.name, ...l });
-      } else {
+      } else if (fields || pictures) {
         // Word repeats a drawing in mc:Choice and mc:Fallback, and a picture often
         // keeps the same path in more than one property: each path counts once.
         for (const target of uniq(picturePaths(t))) out.push({ part: e.name, target, picture: true });
@@ -2769,6 +2836,16 @@ export function writeOfficeMetadata(bytes, changes = {}, options = {}) {
       if (!part) continue;
       const { src, text: before } = part;
       const after = shortenPicturePaths(before);
+      if (after !== before) replaced.set(key, encodeLike(src, after));
+    }
+    // Workbook paths in chart formulas and pivot sources: only those values change.
+    for (const e of pkg.zip.entries) {
+      const key = e.name.toLowerCase();
+      if (!CHART_PARTS.test(e.name) || removed.has(key)) continue;
+      const part = partText(e, replaced.get(key));
+      if (!part) continue;
+      const { src, text: before } = part;
+      const after = shortenChartPaths(before);
       if (after !== before) replaced.set(key, encodeLike(src, after));
     }
     // Excel data connections in xl/connections.xml: only the paths, and
