@@ -1006,8 +1006,9 @@ export function writeMetadata(bytes, changes = {}) {
   order.push([rootKey, null]);
 
   // Remove everything: a link to a file on the author's computer (a file:
-  // URI, or the file specification of a Launch, GoToR or ImportData action)
-  // keeps only the file name, as in Office files. pathSpecs: the file
+  // URI, the file specification of a Launch, GoToR or ImportData action, or
+  // the name of an attached file) keeps only the file name, as in Office
+  // files. pathSpecs: the file
   // specifications such actions name, shortened when they are copied.
   // winParams: a Launch action's Windows parameters, whose /P (the file to
   // open) is shortened too and whose /D (the folder to start in) goes: a
@@ -1020,6 +1021,14 @@ export function writeMetadata(bytes, changes = {}) {
   // written as UTF-16 a link to Prüfung.docx would no longer open.
   const pathSpecs = new Set();
   const winParams = new Set();
+  // keyNames: the old key (as text) -> the new key of each attached file
+  // whose key in the EmbeddedFiles name tree is shortened (below). A link
+  // to an attached file of this document (a GoToE action without /F, whose
+  // target /T names the file by key in /N) and the file a portfolio opens
+  // with (/Collection /D) follow the new key.
+  const keyNames = new Map();
+  const embedTargets = new Set();
+  const collection = doc.resolve(catalog.get('Collection'));
   const marked = (b) => (b[0] === 0xfe && b[1] === 0xff) || (b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf);
   const textOf = (v) => (marked(v.bytes) ? decodeText(v.bytes) : bytesToBinary(v.bytes)).replace(/\0+$/, '').trim();
   const sameForm = (v, t) => (marked(v.bytes) ? encodeText(t) : new PDFString(binaryToBytes(t), false));
@@ -1049,7 +1058,23 @@ export function writeMetadata(bytes, changes = {}) {
         winParams.add(win);
       }
     }
-    if (pathSpecs.has(v)) for (const k of FILESPEC_KEYS) set(k, v.get(k), false);
+    if (s === 'GoToE' && !v.has('F')) {
+      const target = doc.resolve(v.get('T'));
+      if (target instanceof PDFDict) embedTargets.add(target);
+    }
+    const rekey = (k) => {
+      const x = doc.resolve(v.get(k));
+      const n = x instanceof PDFString && keyNames.get(textOf(x));
+      if (n) out.set(k, n);
+    };
+    if (embedTargets.has(v) && v.nameOf('R') === 'C') rekey('N');
+    if (v === collection) rekey('D');
+    // A file specification: that of an action, an attached file (/EF) or
+    // any other. Its file names (/UF, /F and the others) can be the path
+    // the file had on the author's computer, and its description too, where
+    // some apps put the path.
+    const fileSpec = pathSpecs.has(v) || isName(v.get('Type'), 'Filespec') || v.has('EF');
+    if (fileSpec) for (const k of FILESPEC_KEYS) set(k, v.get(k), false);
     if (winParams.has(v)) {
       const p = doc.resolve(v.get('P'));
       const t = p instanceof PDFString ? textOf(p) : '';
@@ -1057,9 +1082,71 @@ export function writeMetadata(bytes, changes = {}) {
       if (n !== t) out.set('P', sameForm(p, n));
       if (shortPath(v.get('D'), false, true)) out.set('D', null);
     }
-    // A file specification's description, where some apps put the path.
-    if (v.has('Desc') && (pathSpecs.has(v) || isName(v.get('Type'), 'Filespec') || v.has('EF'))) set('Desc', v.get('Desc'), false);
+    if (fileSpec && v.has('Desc')) set('Desc', v.get('Desc'), false);
     return out;
+  };
+  // The keys of the EmbeddedFiles name tree name the attached files too,
+  // often by the same path as /UF and /F. A name tree must stay sorted by
+  // key (as bytes) with no key twice, and its leaves' /Limits must match,
+  // so when a key is shortened the whole tree becomes one node: every
+  // entry in one sorted /Names array, with no /Kids and so no /Limits. A
+  // shortened key that would repeat a key already there gets " (2)", " (3)"
+  // and so on before its extension (q3 (2).xlsx), in the tree's order, the
+  // keys that are not paths keeping theirs. null when no key is a path, or
+  // when the tree is malformed, loops or is too large or deep to walk in
+  // full: it then stays as it is, and the note still lists its paths.
+  const shortKeys = (root) => {
+    const pairs = [];
+    const seen = new Set();
+    const walk = (node, depth) => {
+      if (depth > 64 || pairs.length > 100000) return false;
+      if (node instanceof PDFRef) {
+        if (seen.has(node.key)) return false;
+        seen.add(node.key);
+      }
+      const d = doc.resolve(node);
+      if (!(d instanceof PDFDict)) return false;
+      const names = doc.resolve(d.get('Names'));
+      const kids = doc.resolve(d.get('Kids'));
+      if (names != null) {
+        if (!Array.isArray(names) || names.length % 2) return false;
+        for (let i = 0; i < names.length; i += 2) {
+          const k = doc.resolve(names[i]);
+          if (!(k instanceof PDFString)) return false;
+          pairs.push([k, names[i + 1]]);
+        }
+      }
+      return kids == null || (Array.isArray(kids) && kids.every((k) => walk(k, depth + 1)));
+    };
+    if (!walk(root, 0)) return null;
+    const shorts = pairs.map(([k]) => shortPath(k, false));
+    if (!shorts.some(Boolean)) return null;
+    const taken = new Set(pairs.filter((_, i) => !shorts[i]).map(([k]) => textOf(k)));
+    // The number to try next for each name, so that thousands of keys with
+    // the same file name don't each count up from 2 again: taken only
+    // grows, so every number below it is still taken.
+    const nextNumber = new Map();
+    const entries = pairs.map(([k, v], i) => {
+      if (!shorts[i]) return [k, v];
+      let t = textOf(shorts[i]);
+      if (taken.has(t)) {
+        const dot = t.lastIndexOf('.');
+        const [stem, ext] = dot > 0 ? [t.slice(0, dot), t.slice(dot)] : [t, ''];
+        let n = nextNumber.get(t) ?? 2;
+        while (taken.has(`${stem} (${n})${ext}`)) n++;
+        nextNumber.set(t, n + 1);
+        t = `${stem} (${n})${ext}`;
+      }
+      taken.add(t);
+      const key = sameForm(k, t);
+      keyNames.set(textOf(k), key);
+      return [key, v];
+    });
+    const byBytes = ([{ bytes: a }], [{ bytes: b }]) => {
+      for (let i = 0; i < a.length && i < b.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+      return a.length - b.length;
+    };
+    return new PDFDict(new Map([['Names', entries.sort(byBytes).flat()]]));
   };
 
   // Copy a value, dropping nested /Metadata (and /PieceInfo, /LastModified,
@@ -1190,9 +1277,11 @@ export function writeMetadata(bytes, changes = {}) {
   // Acrobat Web Capture: /IDS and /URLS hold the content sets, with the
   // address each page came from and when (/SpiderInfo goes below).
   const webCapture = !keepPieceInfo && oldNames instanceof PDFDict && (oldNames.has('IDS') || oldNames.has('URLS'));
-  if ((removeEmbeddedFiles || removeJavaScript || webCapture) && oldNames instanceof PDFDict) {
+  const embeddedFiles = removeAll && !removeEmbeddedFiles && oldNames instanceof PDFDict ? shortKeys(oldNames.get('EmbeddedFiles')) : null;
+  if ((removeEmbeddedFiles || removeJavaScript || webCapture || embeddedFiles) && oldNames instanceof PDFDict) {
     const names = new PDFDict(new Map(oldNames.map));
     if (removeEmbeddedFiles) names.delete('EmbeddedFiles');
+    if (embeddedFiles) names.set('EmbeddedFiles', embeddedFiles);
     if (removeJavaScript) names.delete('JavaScript');
     if (webCapture) {
       names.delete('IDS');

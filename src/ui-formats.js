@@ -208,13 +208,17 @@ const OFFICE_TEXT = {
     const shown = qList((w.targets ?? []).slice(0, 2));
     const pictures = w.pictures ?? 0;
     const descriptions = w.descriptions ?? 0;
-    const links = w.count - pictures - descriptions;
+    const named = w.attachmentNames ?? 0;
+    const links = w.count - pictures - descriptions - named;
     const what = [
       links && plural(links, 'A link in this document points to a file', '# links in this document point to files'),
       pictures && `${plural(pictures, `${links ? 'a' : 'A'} picture keeps the path of the file it was`, '# pictures keep the paths of the files they were')} inserted from`,
       descriptions && (links || pictures
         ? plural(descriptions, 'a file description names a file', '# file descriptions name files')
         : plural(descriptions, 'A file description in this document names a file', '# file descriptions in this document name files')),
+      named && (links || pictures || descriptions
+        ? plural(named, 'an attached file is named by its path', '# attached files are named by their paths')
+        : plural(named, 'An attached file in this document is named by its path', '# attached files in this document are named by their paths')),
     ].filter(Boolean).join(' and ');
     return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
   },

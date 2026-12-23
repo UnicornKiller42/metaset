@@ -160,3 +160,33 @@ describe('sign-in details in an embedded workbook', () => {
     assert.ok(hiddenGone(doc.hidden, after.hidden).includes('sign-in details in data connections'));
   });
 });
+
+describe('sign-in details the first pass missed', () => {
+  test('a doubled quote inside Extended Properties: the pairs go and the quote stays doubled', () => {
+    for (const [conn, kept] of [
+      ['Provider=MSDASQL.1;Persist Security Info=True;Extended Properties="DSN=Sales;UID=jdoe_fake;PWD=fa""ke;WSID=JDOE-PC;DATABASE=Sa""les"',
+        'Provider=MSDASQL.1;Persist Security Info=True;Extended Properties="DSN=Sales;DATABASE=Sa""les"'],
+      ["Provider=MSDASQL.1;Extended Properties='DSN=Sales;UID=jdoe_fake;PWD=fa''ke'", "Provider=MSDASQL.1;Extended Properties='DSN=Sales'"],
+    ]) {
+      const input = xlsx(dbConn(1, conn));
+      const w = byType(readOfficeMetadata(input).warnings)['connection-logins'];
+      assert.deepEqual(w?.users, ['jdoe_fake'], conn);
+      assert.equal(w?.passwords, 1, conn);
+      const out = writeOfficeMetadata(input, {}, { removeAll: true });
+      assert.equal(text(out, 'xl/connections.xml'), connections(dbConn(1, kept)), conn);
+      assert.equal(byType(readOfficeMetadata(out).warnings)['connection-logins'], undefined, conn);
+    }
+  });
+
+  test('a password that looks like a path is not shown as a linked file', async () => {
+    for (const pwd of ['\\\\Fake-Pa55word', 'C:/Fake-Pa55word', '/home/Fake-Pa55word']) {
+      const input = xlsx(dbConn(1, `Provider=SQLOLEDB.1;Password=${pwd};User ID=jdoe_fake;Data Source=sql01.example.com`));
+      const ws = readOfficeMetadata(input).warnings;
+      assert.ok(!JSON.stringify(ws).includes(PASSWORD), pwd);
+      assert.equal(byType(ws)['local-file-links'], undefined, pwd);
+      assert.equal(byType(ws)['connection-logins']?.passwords, 1, pwd);
+      const doc = await openFile('sales.xlsx', input);
+      assert.ok(!JSON.stringify(doc.hidden).includes(PASSWORD), pwd);
+    }
+  });
+});

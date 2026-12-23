@@ -154,23 +154,56 @@ export function descPath(doc, fs) {
   return t && isLocalPdfPath(t) ? t : '';
 }
 
+// The local paths an attached file's names (/UF, /F, /DOS, /Mac, /Unix)
+// hold, as text: [] when none. Some apps name the file by the whole path
+// it had on the author's computer.
+export function attachmentNamePaths(doc, fs) {
+  const d = doc.resolve(fs);
+  if (!(d instanceof PDFDict)) return [];
+  return uniq(FILESPEC_KEYS.map((k) => {
+    const v = doc.resolve(d.get(k));
+    return v instanceof PDFString ? decodeText(v.bytes).replace(/\0+$/, '').trim() : '';
+  })).filter((t) => isLocalPdfPath(t));
+}
+
 // Local paths in the actions of links and other annotations (/A, /AA), of
 // bookmarks, of pages (/AA) and of the document (/OpenAction, /AA), with
-// the /Next actions they chain to, each action once, and in the
-// descriptions of the file specifications of actions, attached files and
-// file attachment annotations, each once: { count: the actions and
-// descriptions, descriptions, paths }.
+// the /Next actions they chain to, each action once, in the descriptions
+// of the file specifications of actions, attached files and file
+// attachment annotations, and in the names of attached files (with their
+// keys in the EmbeddedFiles name tree), each file specification once:
+// { count: the actions, descriptions and attached files so named,
+// descriptions, attachmentNames, paths }.
 function localFileLinks(doc, catalog, pages) {
   const paths = [];
   let count = 0;
   let descriptions = 0;
+  let attachmentNames = 0;
   let budget = MAX_NODES;
   const seen = new Set();
-  const spec = (v) => {
+  // attached: the file specification of an attached file, whose names
+  // count here (an action's file names count with the action). treeKey:
+  // its key in the EmbeddedFiles name tree, which names it too, often by
+  // the same path: a file named by a path counts once, however many of
+  // its names hold one (named: the file specifications counted so).
+  const named = new Set();
+  const name = (key, found) => {
+    if (!found.length) return;
+    if (!named.has(key)) attachmentNames++;
+    named.add(key);
+    paths.push(...found);
+  };
+  const spec = (v, attached = false, treeKey = '') => {
     if (v == null) return;
     const key = v instanceof PDFRef ? v.key : doc.resolve(v);
-    if (seen.has(key) || --budget < 0) return;
+    const keyPath = treeKey && isLocalPdfPath(treeKey) ? [treeKey] : [];
+    if (seen.has(key)) {
+      name(key, keyPath);
+      return;
+    }
+    if (--budget < 0) return;
     seen.add(key);
+    name(key, attached ? [...attachmentNamePaths(doc, v), ...keyPath] : []);
     const t = descPath(doc, v);
     if (!t) return;
     descriptions++;
@@ -207,11 +240,11 @@ function localFileLinks(doc, catalog, pages) {
       if (!(a instanceof PDFDict)) continue;
       action(a.get('A'));
       more(a);
-      if (a.nameOf('Subtype') === 'FileAttachment') spec(a.get('FS'));
+      if (a.nameOf('Subtype') === 'FileAttachment') spec(a.get('FS'), true);
     }
   }
   const names = doc.resolve(catalog.get('Names'));
-  if (names instanceof PDFDict) for (const [, fs] of nameTree(doc, names.get('EmbeddedFiles'))) spec(fs);
+  if (names instanceof PDFDict) for (const [key, fs] of nameTree(doc, names.get('EmbeddedFiles'))) spec(fs, true, key);
   const outlines = doc.resolve(catalog.get('Outlines'));
   const items = outlines instanceof PDFDict ? [outlines.get('First')] : [];
   const done = new Set();
@@ -225,7 +258,7 @@ function localFileLinks(doc, catalog, pages) {
     action(item.get('A'));
     items.push(item.get('Next'), item.get('First'));
   }
-  return { count: count + descriptions, descriptions, paths };
+  return { count: count + descriptions + attachmentNames, descriptions, attachmentNames, paths };
 }
 
 function textOf(doc, v) {
@@ -505,12 +538,13 @@ function imageFindings(doc, pages) {
     if (!k.length) return;
     // What cleaning leaves: a JPEG 2000 image keeps metadata that sits
     // inside another box, and all of it when it has a fragment table.
+    // One that loses its top-level boxes and keeps deeper ones is in both.
     const out = stripImageData(p.codec, p.data);
     const left = out ? imageDataMetadata(p.codec, out) : k;
     if (left.length) {
       kept.add(id);
       for (const x of left) keptKinds.add(x);
-      return;
+      if (!out) return;
     }
     camera.add(id);
     for (const x of k) kinds.add(x);
@@ -697,13 +731,14 @@ export function pdfWarnings(doc) {
   }
 
   // ---- links to files on the author's computer
-  const { count: n, descriptions, paths } = localFileLinks(doc, catalog, pages);
+  const { count: n, descriptions, attachmentNames, paths } = localFileLinks(doc, catalog, pages);
   if (n) {
     const targets = uniq(paths.map(showTarget)).sort();
-    const links = n - descriptions;
+    const links = n - descriptions - attachmentNames;
     const what = [
       links && (links === 1 ? '1 link points to a file' : `${links} links point to files`),
       descriptions && (descriptions === 1 ? '1 file description names a file' : `${descriptions} file descriptions name files`),
+      attachmentNames && (attachmentNames === 1 ? '1 attached file is named by its path' : `${attachmentNames} attached files are named by their paths`),
     ].filter(Boolean).join(' and ');
     warnings.push({
       type: 'local-file-links',
@@ -712,6 +747,7 @@ export function pdfWarnings(doc) {
       count: n,
       pictures: 0,
       descriptions,
+      attachmentNames,
       targets,
     });
   }

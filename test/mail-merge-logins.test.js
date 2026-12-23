@@ -102,3 +102,19 @@ describe('sign-in details in a Word mail merge', () => {
     assert.deepEqual(hiddenGone(doc.hidden, after.hidden), ['folder paths of linked files', 'sign-in details in data connections']);
   });
 });
+
+describe('sign-in details in a Word mail merge the first pass missed', () => {
+  test('a password that looks like a path is not shown, a doubled quote in Extended Properties stays doubled', async () => {
+    const conn = 'Provider=MSDASQL.1;Password=C:/Fake-Pa55word;Extended Properties="DSN=Sales;UID=jdoe_fake;PWD=fa""ke;DATABASE=Sales"';
+    const input = docx(sqlMerge(conn));
+    const ws = readOfficeMetadata(input).warnings;
+    assert.ok(!JSON.stringify(ws).includes(PASSWORD));
+    assert.deepEqual(byType(ws)['local-file-links'].parts, ['word/_rels/settings.xml.rels'], 'only the .odc file');
+    assert.equal(byType(ws)['connection-logins']?.passwords, 2);
+    const doc = await openFile('letter.docx', input);
+    assert.ok(!JSON.stringify(doc.hidden).includes(PASSWORD));
+    const out = writeOfficeMetadata(input, {}, { removeAll: true });
+    assert.equal(text(out, 'word/settings.xml'), settings(sqlMerge('Provider=MSDASQL.1;Extended Properties="DSN=Sales;DATABASE=Sales"')));
+    assert.ok(!allText(out).includes('jdoe_fake'));
+  });
+});

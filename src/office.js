@@ -882,12 +882,15 @@ const connLogins = (s) => connPairs(s).flatMap((p) => {
   if (kind) return [{ kind, value: p.value }];
   return p.key === 'extended properties' && p.inner ? connLogins(p.value) : [];
 });
-// The string without those pairs; every other byte stays.
+// The string without those pairs; every other byte stays. A quote inside
+// Extended Properties="..." is doubled again once its pairs are out.
 const withoutConnLogins = (s) => {
   const kept = connPairs(s).filter((p) => !loginKind(p)).map((p) => {
     if (p.key !== 'extended properties' || !p.inner) return p.raw;
-    const text = p.raw.slice(...p.inner);
-    return text === p.value ? p.raw.slice(0, p.inner[0]) + withoutConnLogins(text) + p.raw.slice(p.inner[1]) : p.raw;
+    const inner = withoutConnLogins(p.value);
+    if (inner === p.value) return p.raw;
+    const close = { '"': '"', "'": "'", '{': '}' }[p.raw[p.inner[0] - 1]];
+    return p.raw.slice(0, p.inner[0]) + inner.replaceAll(close, close + close) + p.raw.slice(p.inner[1]);
   });
   return kept.join(';');
 };
@@ -1184,7 +1187,8 @@ function localLinks(pkg, warnings, logins = []) {
     if (CONN_PARTS.test(e.name)) {
       for (const tag of safeText(pkg, e, warnings).match(connTagRe()) ?? []) {
         for (const [k, v] of Object.entries(relAttrs(tag))) {
-          for (const target of connPaths(k, v)) out.push({ part: e.name, target });
+          // A password that looks like a path is no link, and never shown.
+          for (const target of connPaths(k, CONN_LOGIN_ATTRS.has(k) ? withoutConnLogins(v) : v)) out.push({ part: e.name, target });
           const found = CONN_LOGIN_ATTRS.has(k) ? connLogins(v) : [];
           if (found.length) logins.push({ part: e.name, found });
         }
@@ -1207,8 +1211,9 @@ function localLinks(pkg, warnings, logins = []) {
       const found = [];
       for (const tag of tags) {
         const v = relAttrs(tag).val ?? '';
-        for (const target of mergePaths(v)) out.push({ part: e.name, target });
-        if (MERGE_CONN_RE.test(tag)) found.push(...connLogins(v));
+        const conn = MERGE_CONN_RE.test(tag);
+        for (const target of mergePaths(conn ? withoutConnLogins(v) : v)) out.push({ part: e.name, target });
+        if (conn) found.push(...connLogins(v));
       }
       // Both copies of the string make one data source.
       const once = found.filter((l, i) => found.findIndex((m) => m.kind === l.kind && m.value === l.value) === i);
@@ -1420,13 +1425,15 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
       if (!found.length && isUnreadableTiff(data)) broken.push(e.name);
       // What cleaning leaves: a JPEG 2000 picture keeps metadata that sits
       // inside another box, and all of it when it has a fragment table.
+      // One that loses its top-level boxes and keeps deeper ones is in both
+      // notes: what goes still marks an embedded document for cleaning.
       if (found.length) {
         const out = stripFile(data);
         const left = out ? fileMetadata(out) : found;
         if (left.length) {
           kept.push(e.name);
           for (const k of left) keptKinds.add(k);
-          continue;
+          if (!out) continue;
         }
       }
     } catch (err) {
