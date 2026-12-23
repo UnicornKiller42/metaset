@@ -430,9 +430,16 @@ export function valuesAfter(initialValues, changes) {
 
 const FUTURE_SLACK_MS = 5 * 60000;
 
+// A warning's sentence from text and { value } parts: text is the sentence
+// as plain text, and parts keep each quoted name apart, so the page can
+// show it in a bdi. quote(v) makes such a part.
+const quote = (v) => ({ value: String(v) });
+const said = (...parts) => ({ text: parts.map((x) => x.value ?? x).join(''), parts: parts.filter((x) => x !== '') });
+
 /**
  * Plain warnings about the form; none of them blocks saving.
- * Each: { id, key?, text, action?: { label, type: 'clear'|'zone'|'add'|'copy'|'set', key, value } }
+ * Each: { id, key?, text, parts, action?: { label, type: 'clear'|'zone'|'add'|'copy'|'set', key, value } }
+ *   parts: text as text and { value } parts, one for each quoted name.
  *   key: the field the warning is about, so the UI can show it under that
  *   row; none for warnings about a field the form doesn't have yet.
  *   preset: resolvePreset(...) or null; kind: 'pdf' or an Office kind.
@@ -451,16 +458,16 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
   for (const f of fields) {
     if (f.type !== 'date') continue;
     const v = formToIso(form[f.key]);
-    if (v === undefined) out.push({ id: `invalid-${f.key}`, key: f.key, text: `“${f.label}” isn't a complete date and time, so it will be left as it is.` });
+    if (v === undefined) out.push({ id: `invalid-${f.key}`, key: f.key, ...said('“', quote(f.label), "” isn't a complete date and time, so it will be left as it is.") });
     else if (v && instantOf(v) > now.getTime() + FUTURE_SLACK_MS) {
-      out.push({ id: `future-${f.key}`, key: f.key, text: `“${f.label}” is in the future. Anyone who looks will notice that.` });
+      out.push({ id: `future-${f.key}`, key: f.key, ...said('“', quote(f.label), '” is in the future. Anyone who looks will notice that.') });
     }
   }
   if (cIso && mIso && instantOf(mIso) < instantOf(cIso)) {
     out.push({
       id: 'modified-before-created',
       key: modified.key,
-      text: `“${modified.label}” is earlier than “${created.label}”. No app writes it that way.`,
+      ...said('“', quote(modified.label), '” is earlier than “', quote(created.label), '”. No app writes it that way.'),
       action: { label: `Use the created time for both`, type: 'copy', key: modified.key, from: created.key },
     });
   }
@@ -471,7 +478,7 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
       out.push({
         id: `absent-${key}`,
         key,
-        text: `${preset.label} normally leaves “${label(key)}” empty, but it is filled in.`,
+        ...said(`${preset.label} normally leaves “`, quote(label(key)), '” empty, but it is filled in.'),
         action: { label: 'Remove it', type: 'clear', key },
       });
     }
@@ -485,7 +492,7 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
       out.push({
         id: `seconds-${f.key}`,
         key: f.key,
-        text: `${preset.appName} writes times with the seconds set to 00, so “${f.label}” will be saved as ${fixed.local.slice(11)}.`,
+        ...said(`${preset.appName} writes times with the seconds set to 00, so “`, quote(f.label), `” will be saved as ${fixed.local.slice(11)}.`),
         action: { label: 'Set the seconds to 00', type: 'set', key: f.key, value: fixed },
       });
     }
@@ -499,7 +506,7 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
         out.push({
           id: `zone-${f.key}`,
           key: f.key,
-          text: `${preset.label} writes times in UTC, but “${f.label}” is set to UTC${v.offset === 'Z' ? '' : v.offset}.`,
+          ...said(`${preset.label} writes times in UTC, but “`, quote(f.label), `” is set to UTC${v.offset === 'Z' ? '' : v.offset}.`),
           action: { label: 'Switch to UTC', type: 'zone', key: f.key, value: utcWanted },
         });
       }
@@ -509,7 +516,7 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
     out.push({
       id: 'same-dates',
       key: modified.key,
-      text: `${preset.label} writes the same time for “${created.label}” and “${modified.label}”.`,
+      ...said(`${preset.label} writes the same time for “`, quote(created.label), '” and “', quote(modified.label), '”.'),
       action: { label: 'Use the created time for both', type: 'copy', key: modified.key, from: created.key },
     });
   }
@@ -517,7 +524,7 @@ export function checkForm(fields, form, { preset = null, kind = 'pdf', now = new
     if (!form[key]) {
       out.push({
         id: `expected-${key}`,
-        text: `Files from ${preset.label} also carry a field called “${key}”. This one doesn't.`,
+        ...said(`Files from ${preset.label} also carry a field called “`, quote(key), "”. This one doesn't."),
         action: { label: 'Add it', type: 'add', key, value },
       });
     }

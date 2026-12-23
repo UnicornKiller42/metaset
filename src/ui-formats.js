@@ -486,11 +486,17 @@ const HIDDEN_LABEL = {
 // fix's own sentences (tail). author: the author the new copy will name,
 // or null when not known yet.
 export function fixHint(fix, kind, author = null) {
-  if (!fix?.name) return fix?.hint;
+  return fixHintParts(fix, kind, author)?.map((x) => x.value ?? x).join('');
+}
+
+// The same hint in parts: text, and { value } for the author it quotes,
+// so the page can show the name in a bdi.
+export function fixHintParts(fix, kind, author = null) {
+  if (!fix?.name) return fix?.hint == null ? fix?.hint : [fix.hint];
   const a = author == null ? null : String(author).trim();
   let lead;
-  if (a) lead = `Leave the name empty to use the author, “${a}”.`;
-  else if (a === '') {
+  if (a) return ['Leave the name empty to use the author, “', { value: a }, `”. ${fix.tail}`];
+  if (a === '') {
     lead = kind === 'pdf'
       ? 'The new copy names no author, so if you leave the name empty the comments keep no name.'
       : 'The new copy names no author, so if you leave the name empty they will say “Author”.';
@@ -499,7 +505,7 @@ export function fixHint(fix, kind, author = null) {
       ? 'Leave the name empty to use the author of the new copy. If it names none, the comments keep no name.'
       : 'Leave the name empty to use the author of the new copy, or “Author” if it names none.';
   }
-  return `${lead} ${fix.tail}`;
+  return [`${lead} ${fix.tail}`];
 }
 
 const withHint = (fix, kind) => ({ ...fix, hint: fixHint(fix, kind) });

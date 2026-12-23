@@ -27,7 +27,7 @@ describe('the live region for warnings', () => {
   });
 
   test('app.js writes the warnings into it', () => {
-    assert.match(app, /\$\('warnings'\)\.replaceChildren\(\.\.\.list\.map\(\(w\) => h\('p', \{ text: w\.text \}\)\)\)/);
+    assert.match(app, /\$\('warnings'\)\.replaceChildren\(\.\.\.list\.map\(\(w\) => h\('p', \{\}, withBdi\(w\.parts \?\? \[w\.text\]\)\)\)\)/);
   });
 
   test('no div, span or p in index.html has aria-label without a role', () => {

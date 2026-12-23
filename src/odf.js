@@ -469,10 +469,26 @@ const AUTHOR_FIELD = /<((?:[\w.-]+:)?)(author-name|author-initials|sender-[\w-]+
 // styles.xml (and those of embedded objects): hyperlinks, linked pictures,
 // objects and plug-ins, linked sections, the sources of linked sheets
 // and cell ranges, click actions ("Go to document", an event-listener) and
-// the areas of image maps. Their xlink:href is reported and "Remove
-// everything" shortens it to the file name, as for Office links. Links
+// the areas of image maps, and the document a DDE link reads from. Their
+// xlink:href (dde-topic) is reported and "Remove everything" shortens it
+// to the file name, as for Office links. Links
 // inside the package (Pictures/..., ./Object 1), macros and web links stay.
 const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source|background-image|fill-image|event-listener|area-rectangle|area-circle|area-polygon)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+// A DDE link names the document it reads from as text, in office:dde-topic:
+// a Writer DDE field's declaration (text:dde-connection-decl), a section
+// linked by DDE (text:section-source-dde) and a Calc DDE link
+// (office:dde-source). Only a topic that is a path as a whole counts
+// ("System" and a file name alone stay), as for an Excel ddeLink.
+const DDE_TAG = /<(?:[\w.-]+:)?(?:dde-connection-decl|section-source-dde|dde-source)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+const DDE_TOPIC_ATTR = /(\s)((?:[\w.-]+:)?dde-topic)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+// A Calc cell that reads by DDE names the document again in its formula,
+// of:=DDE("soffice";"C:\...\Q4.ods";"Sheet1.A1"): the second argument, a
+// string, is the topic, reported and shortened as in the DDE link.
+const ANY_TAG = /<[\w.-]+(?::[\w.-]+)?(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+const FORMULA_ATTR = /(\s)((?:[\w.-]+:)?formula)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+const DDE_CALL = /((?<![\w.])DDE\(\s*"(?:[^"]|"")*"\s*[;,]\s*)"((?:[^"]|"")*)"/gi;
+const hasDdeCall = (text) => /DDE\s*\(/i.test(text);
+const ddeFormulaTopics = (f) => [...f.matchAll(DDE_CALL)].map((m) => m[2].replace(/""/g, '"')).filter((v) => v && isLocalTarget(v));
 // Pictures: draw:image, and in styles a background (style:background-image)
 // or fill bitmap (draw:fill-image) linked instead of embedded. A '#' in
 // their path is part of a file name.
@@ -488,12 +504,44 @@ function localHrefs(text) {
       if (v && isLocalTarget(v)) out.push({ target: v, picture: PICTURE_TAGS.has(m[1]) });
     }
   }
+  if (text.includes('dde-topic')) {
+    for (const m of text.matchAll(DDE_TAG)) {
+      for (const a of m[0].matchAll(DDE_TOPIC_ATTR)) {
+        const v = unescapeXml(a[4] ?? a[5]);
+        if (v && isLocalTarget(v)) out.push({ target: v, picture: false });
+      }
+    }
+  }
+  if (hasDdeCall(text)) {
+    for (const m of text.matchAll(ANY_TAG)) {
+      for (const a of m[0].matchAll(FORMULA_ATTR)) {
+        for (const v of ddeFormulaTopics(unescapeXml(a[4] ?? a[5]))) out.push({ target: v, picture: false });
+      }
+    }
+  }
   return out;
 }
-const shortenHrefs = (text) => text.replace(LINK_TAG, (tag, local) => tag.replace(HREF_ATTR, (whole, sp, qname, eq, dq, sq) => {
-  const v = unescapeXml(dq ?? sq);
-  return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, !PICTURE_TAGS.has(local)))}"` : whole;
-}));
+const shortenHrefs = (text) => {
+  const out = text.replace(LINK_TAG, (tag, local) => tag.replace(HREF_ATTR, (whole, sp, qname, eq, dq, sq) => {
+    const v = unescapeXml(dq ?? sq);
+    return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, !PICTURE_TAGS.has(local)))}"` : whole;
+  }));
+  // A DDE topic is a file and no more: a '#' there is part of its name.
+  const dde = !out.includes('dde-topic') ? out : out.replace(DDE_TAG, (tag) => tag.replace(DDE_TOPIC_ATTR, (whole, sp, qname, eq, dq, sq) => {
+    const v = unescapeXml(dq ?? sq);
+    return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, false))}"` : whole;
+  }));
+  if (!hasDdeCall(dde)) return dde;
+  return dde.replace(ANY_TAG, (tag) => tag.replace(FORMULA_ATTR, (whole, sp, qname, eq, dq, sq) => {
+    const f = unescapeXml(dq ?? sq);
+    if (!ddeFormulaTopics(f).length) return whole;
+    const next = f.replace(DDE_CALL, (call, head, q) => {
+      const v = q.replace(/""/g, '"');
+      return v && isLocalTarget(v) ? `${head}"${shortTarget(v, false).replace(/"/g, '""')}"` : call;
+    });
+    return `${sp}${qname}${eq}"${escAttr(next)}"`;
+  }));
+};
 
 const withoutPrinter = (text) => text.replace(CONFIG_ITEM, (whole, _p, attrs, value) => (isPrinterItem(attrs, value) ? '' : whole));
 
@@ -761,7 +809,8 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
     }
   }
 
-  // Links to local files: only their xlink:href changes.
+  // Links to local files: only their xlink:href (a DDE link's dde-topic, the
+  // topic in a DDE formula) changes.
   if (shorten) {
     for (const e of pkg.zip.entries) {
       if (!linkParts(pkg, e.name) || !readable(e)) continue;

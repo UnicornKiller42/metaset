@@ -88,6 +88,15 @@ const OLDER_OBJSTM_BYTES = 32 * 1024 * 1024;
 const OLDER_XMP_BYTES = 32 * 1024 * 1024;
 // The most values olderInfo reads from earlier Info dictionaries in all.
 const OLDER_INFO_VALUES = 100000;
+// Struct properties of earlier XMP packets whose people, tools and paths
+// olderInfo reports, each under the property's name: a placed file's own
+// packet (Pantry), the file a copy came from (DerivedFrom), the files placed
+// in it (Ingredients), the programs that saved it (History). Their IDs,
+// dates and fixed words are left out, and each packet gives at most
+// OLDER_STRUCT_VALUES of a property's values.
+const OLDER_STRUCTS = ['xmpMM:Pantry', 'xmpMM:DerivedFrom', 'xmpMM:Ingredients', 'xmpMM:History'];
+const OLDER_STRUCT_FIELD = /(?:^|[:#/])(?:creator|CreatorTool|Producer|title|softwareAgent|filePath)$/;
+const OLDER_STRUCT_VALUES = 100;
 
 // Info values that only an earlier revision still holds: an incremental
 // update replaced them, but the old bytes are still in the file and any
@@ -95,8 +104,10 @@ const OLDER_INFO_VALUES = 100000;
 // file without Info (PDF 2.0) changes its title or author there alone.
 // [{ key, raw, value, revision }], oldest last; revision 1 is the one just
 // before the current one. An XMP value has its Info key (dc:creator is
-// Author) and its raw text as XMP writes it; each of several authors is one entry.
-function olderInfo(doc, current) {
+// Author) and its raw text as XMP writes it; each of several authors is one
+// entry. A value in one of the OLDER_STRUCTS is keyed by that property, and
+// counts as seen when the current packet's property holds it.
+function olderInfo(doc, current, currentXmp = {}) {
   const out = [];
   const sections = doc.sections ?? [];
   // A value as it is compared: dates as written, except that the two ways of
@@ -116,6 +127,7 @@ function olderInfo(doc, current) {
     for (const name of names(key, text)) seen.add(`${key}\n${name}`);
   };
   for (const [key, text] of Object.entries(current)) see(key, text);
+  for (const key of OLDER_STRUCTS) for (const text of [currentXmp[key] ?? []].flat()) if (typeof text === 'string') see(key, text.trim());
   const add = (key, text, revision) => {
     if (text == null || text === '') return;
     const parts = DATE_KEYS.has(key) ? parsePdfDate(text) ?? toDateParts(text) : null;
@@ -347,13 +359,14 @@ function olderInfo(doc, current) {
     if (!(meta instanceof PDFStream) || xmpBytesLeft <= 0 || packetsRead.has(meta)) continue;
     packetsRead.add(meta);
     let fields;
+    const named = {};
     // What it unpacked counts even when a later filter failed.
     const tally = { bytes: 0 };
     try {
       const data = doc.decodeStream(meta, { max: Math.min(xmpBytesLeft, doc.maxInflate), tally });
       xmpBytesLeft -= Math.max(1, tally.bytes);
       tally.bytes = 0;
-      fields = parseXmp(decodeXmpBytes(data));
+      fields = parseXmp(decodeXmpBytes(data), named);
     } catch (err) {
       // Past the allowance: no older packet is read after this one.
       if (err instanceof PDFLimitError) xmpBytesLeft = 0;
@@ -366,6 +379,10 @@ function olderInfo(doc, current) {
         v = typeof v === 'string' ? v.trim() : '';
         if (v && (!DATE_KEYS.has(key) || toDateParts(v))) add(key, v, i);
       }
+    }
+    for (const key of OLDER_STRUCTS) {
+      const vals = (named[key] ?? []).filter(([f, v]) => OLDER_STRUCT_FIELD.test(f) || isLocalTarget(v.trim())).map(([, v]) => v.trim());
+      for (const v of [...new Set(vals)].slice(0, OLDER_STRUCT_VALUES)) add(key, v, i);
     }
   }
   return out;
@@ -543,7 +560,7 @@ function readFromDocument(doc) {
     pdfVersion: pdfVersionOf(doc),
     pageCount,
     revisions: doc.revisions,
-    older: encrypted ? [] : olderInfo(doc, raw),
+    older: encrypted ? [] : olderInfo(doc, raw, xmpFields),
     repaired: doc.repaired,
     cutOff,
     warnings,

@@ -48,7 +48,7 @@ test('names in other notes and in the lists of people are parts too', () => {
 });
 
 test('the page shows each quoted name in a bdi, with a hidden control still shown as its code', () => {
-  const noteText = new Function('h', `${fn('function noteText(')}\nreturn noteText;`)(h);
+  const noteText = new Function('h', `${fn('function withBdi(')}\n${fn('function noteText(')}\nreturn noteText;`)(h);
   const [note] = hiddenNotes([{ type: 'figure-info', count: 1, names: [HE, 'x‮abc'] }], 'pdf');
   const p = noteText(note);
   const bdis = p.children.filter((c) => typeof c !== 'string');

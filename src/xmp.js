@@ -101,7 +101,9 @@ const XML_LANG = `${XML_NS}lang`;
 // xmp:CreateDate, ...). Language alternatives give the x-default (or first)
 // entry; dc:creator gives an array. Unknown namespaces are kept under their
 // namespace URI with the local name.
-export function parseXmp(text) {
+// named, when given, gets each struct property's values with the field that
+// holds each: { 'xmpMM:Pantry': [['xmp:CreatorTool', 'Tool 5'], ...] }.
+export function parseXmp(text, named = null) {
   const out = {};
   if (!text) return out;
   const root = parseXml(text);
@@ -161,33 +163,75 @@ export function parseXmp(text) {
   };
   // A struct (xmpMM:DerivedFrom, a History event, an Ingredients entry) as the
   // values of its fields, from attributes or child elements, at any depth;
-  // null when el is a plain value.
+  // null when el is a plain value. The field that holds a value is the
+  // nearest element or attribute outside the RDF namespace (dc:creator for
+  // the name in its rdf:li); prop is the property's own name, for named.
   const fieldAttrs = (el) => [...el.attrs].filter(([k]) => !isSyntax(k, el));
-  const structValues = (el) => {
+  const structValues = (el, prop) => {
     if (!elements(el).length && !fieldAttrs(el).length) return null;
     const vals = [];
-    const visit = (e, depth) => {
+    const pairs = named && (named[prop] ??= []);
+    const push = (field, t) => {
+      vals.push(t);
+      pairs?.push([field, t]);
+    };
+    const visit = (e, depth, field) => {
       if (depth > XMP_MAX_DEPTH || isFixedWord(e.name, e)) return;
+      const q = qualify(e.name, e) ?? e.name;
+      if (!q.startsWith('rdf:')) field = q;
       // A value with qualifiers (a role, a language): rdf:value is the value.
       const value = attrOf(e, 'rdf:value') ?? elements(e).find((k) => qualify(k.name, k) === 'rdf:value');
       if (value !== undefined) {
         const t = typeof value === 'string' ? value : textOf(value);
-        if (t.trim()) vals.push(t);
+        if (t.trim()) push(field, t);
         return;
       }
-      for (const [k, v] of fieldAttrs(e)) if (!isFixedWord(k, e, true) && v.trim()) vals.push(v);
+      for (const [k, v] of fieldAttrs(e)) if (!isFixedWord(k, e, true) && v.trim()) push(qualify(k, e, true) ?? k, v);
       const kids = elements(e);
       if (!kids.length) {
         const t = attrOf(e, 'rdf:resource') ?? (e === el ? '' : textOf(e));
-        if (t.trim()) vals.push(t);
+        if (t.trim()) push(field, t);
       }
-      for (const k of kids) visit(k, depth + 1);
+      for (const k of kids) visit(k, depth + 1, field);
     };
-    visit(el, 0);
+    visit(el, 0, prop);
     return vals;
   };
-  for (const el of walk(root)) {
-    if (qualify(el.name, el) !== 'rdf:Description') continue;
+  // An array item with qualifiers (rdf:parseType="Resource", or an
+  // rdf:Description inside it) holds its text in rdf:value; the qualifiers
+  // beside it (a role, a language) are not part of the text.
+  const qualified = (li) => {
+    const kids = elements(li);
+    return kids.length === 1 && qualify(kids[0].name, kids[0]) === 'rdf:Description' ? kids[0] : li;
+  };
+  const itemText = (li) => {
+    const e = qualified(li);
+    const value = attrOf(e, 'rdf:value') ?? elements(e).find((k) => qualify(k.name, k) === 'rdf:value');
+    if (value === undefined) return textOf(li);
+    return typeof value === 'string' ? value : textOf(value);
+  };
+  const itemLang = (li) => {
+    const e = qualified(li);
+    const value = elements(e).find((k) => qualify(k.name, k) === 'rdf:value');
+    return attrOf(li, XML_LANG) ?? attrOf(e, XML_LANG) ?? (value && attrOf(value, XML_LANG));
+  };
+  // The top-level descriptions: each rdf:Description right under an rdf:RDF,
+  // or, in a packet that leaves rdf:RDF out, each one inside no other one,
+  // so its fields still show. One nested in a property (inside an rdf:li
+  // item, or a struct such as xmpMM:DerivedFrom) belongs to that property
+  // and is read with it, by structValues or itemText; its fields are not
+  // fields of the file, even when the property sits straight under rdf:RDF.
+  const tops = [];
+  const findTops = (el) => {
+    for (const c of elements(el)) {
+      const q = qualify(c.name, c);
+      if (q === 'rdf:RDF') tops.push(...elements(c).filter((d) => qualify(d.name, d) === 'rdf:Description'));
+      else if (q === 'rdf:Description') tops.push(c);
+      else findTops(c);
+    }
+  };
+  findTops(root);
+  for (const el of tops) {
     for (const [k, v] of el.attrs) {
       if (isSyntax(k, el)) continue;
       const q = qualify(k, el, true);
@@ -201,12 +245,12 @@ export function parseXmp(text) {
       if (container) {
         const items = elements(container).filter((k) => qualify(k.name, k) === 'rdf:li');
         if (qualify(container.name, container) === 'rdf:Alt') {
-          const def = items.find((li) => attrOf(li, XML_LANG) === 'x-default') ?? items[0];
-          out[q] = def ? textOf(def) : '';
-        } else out[q] = items.flatMap((li) => structValues(li) ?? [textOf(li)]);
+          const def = items.find((li) => itemLang(li) === 'x-default') ?? items[0];
+          out[q] = def ? itemText(def) : '';
+        } else out[q] = items.flatMap((li) => structValues(li, q) ?? [textOf(li)]);
       } else if (!kids.length && !fieldAttrs(prop).length) {
         out[q] = attrOf(prop, 'rdf:resource') ?? textOf(prop);
-      } else out[q] = structValues(prop);
+      } else out[q] = structValues(prop, q);
     }
   }
   return out;

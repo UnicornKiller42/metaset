@@ -5,7 +5,7 @@
 import * as model from './ui-model.js';
 import { presetsFor, presetLabel, resolvePreset, choicesFor, defaultChoices, presetById } from './presets.js';
 import { checkGone } from './verify.js';
-import { openFile, openErrorText, saveErrorText, rereadErrorText, searchErrorText, saveName, hiddenGone, olderNote, olderNoteParts, fixHint, whereStill, OfficeComingSoon } from './ui-formats.js';
+import { openFile, openErrorText, saveErrorText, rereadErrorText, searchErrorText, saveName, hiddenGone, olderNote, olderNoteParts, fixHintParts, whereStill, OfficeComingSoon } from './ui-formats.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -170,10 +170,16 @@ function markOptional(fields) {
   return fields.map((f) => ({ ...f, optional: !common.has(f.key) }));
 }
 
+// Text and { value } parts as a list of text and elements, each value in its
+// own bdi, so a right-to-left name keeps the punctuation around it in place.
+function withBdi(parts) {
+  return parts.map((x) => (typeof x === 'string' ? x : h('bdi', { text: x.value })));
+}
+
 // A note on what the file holds, with each name or path it quotes in its
 // own bdi, so two right-to-left names in a row keep their order.
 function noteText(n) {
-  return h('p', {}, (n.parts ?? [n.text]).map((x) => (typeof x === 'string' ? x : h('bdi', { text: x.value }))));
+  return h('p', {}, withBdi(n.parts ?? [n.text]));
 }
 
 // The earlier-version note with its old values marked as still in the file.
@@ -476,13 +482,14 @@ function runAction(a) {
 
 // Each warning shows under the row it is about (or under the preset
 // picker); one hidden live region reads them out when the list changes.
+// The field names a warning quotes are each in a bdi.
 let spoken = '';
 function renderWarnings() {
   const preset = state.presetId ? resolvePreset(state.presetId, state.choices, state.kind) : null;
   const list = model.checkForm(state.fields, state.form, { preset, kind: state.kind, removeAll: state.removeAll });
   for (const el of document.querySelectorAll('#fields .warning, #preset-warnings .warning')) el.remove();
   for (const w of list) {
-    const el = h('div', { class: 'warning', role: 'note' }, h('p', { text: w.text }),
+    const el = h('div', { class: 'warning', role: 'note' }, h('p', {}, withBdi(w.parts ?? [w.text])),
       w.action ? h('button', { type: 'button', class: 'btn btn-fix', text: w.action.label, onclick: () => runAction(w.action) }) : null);
     const row = w.key && $('fields').querySelector(`.row[data-key="${CSS.escape(w.key)}"]`);
     (row || $('preset-warnings')).append(el);
@@ -490,7 +497,7 @@ function renderWarnings() {
   const text = list.map((w) => w.text).join('\n');
   if (text !== spoken) {
     spoken = text;
-    $('warnings').replaceChildren(...list.map((w) => h('p', { text: w.text })));
+    $('warnings').replaceChildren(...list.map((w) => h('p', {}, withBdi(w.parts ?? [w.text]))));
   }
 }
 
@@ -516,14 +523,15 @@ function authorAfter() {
   return String(state.form[state.kind === 'pdf' ? 'Author' : 'creator'] ?? '').trim();
 }
 
-// The hints under the name boxes say which name an empty box gives.
+// The hints under the name boxes say which name an empty box gives, with
+// the author's name in a bdi.
 function renderFixHints() {
   const author = authorAfter();
   for (const n of state.doc.hidden ?? []) {
     if (!n.fix?.name) continue;
     const id = `fix-${n.fix.id}`;
     const hint = $(`${id}-hint`);
-    if (hint) hint.textContent = model.showControls(fixHint(n.fix, state.kind, author));
+    if (hint) hint.replaceChildren(...withBdi(fixHintParts(n.fix, state.kind, author)).map((c) => (typeof c === 'string' ? model.showControls(c) : c)));
     const input = $(`${id}-name`);
     if (input) input.placeholder = author || (state.kind === 'pdf' ? 'No name' : 'Author');
   }
