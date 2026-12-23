@@ -442,7 +442,7 @@ function oneNotePerPart(warnings) {
   const seen = new Set();
   return warnings.filter((w) => {
     if (w.type !== 'unreadable-part') return true;
-    const key = (w.parts ?? []).join('\n');
+    const key = `${w.embedded ? '>' : ''}${(w.parts ?? []).join('\n')}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -744,6 +744,12 @@ function findPeople(pkg, kind, depth = 0) {
 // theirs. Deeper ones are copied as they are and reported.
 export const EMBED_DEPTH = 2;
 const EMBED_PARTS = /^(?:word|xl|ppt)\/embeddings\//i;
+// How many embedded documents, and parts of each, a note about their
+// unreadable parts lists.
+const EMBED_LIST = 3;
+// What else makes the copy clean an embedded document, and the option that
+// keeps each as it is (see embeddedNeedsCleaning).
+const KEEP_OPTIONS = [['image-camera-data', 'keepImageMeta'], ['saved-folder', 'keepSavedFolder'], ['reserved-by', 'keepReservedBy'], ['refreshed-by', 'keepRefreshedBy'], ['printer', 'keepPrinter']];
 const RELS_PARTS = /(?:^|\/)_rels\/[^/]*\.rels$/i;
 const relationshipRe = () => tagRe('Relationship'); // tagRe is defined further down
 const isOle = (d) => d.length >= 8 && d[0] === 0xd0 && d[1] === 0xcf && d[2] === 0x11 && d[3] === 0xe0;
@@ -1443,6 +1449,16 @@ function embeddedWarnings(pkg, depth, warnings) {
   const xmlBound = [];
   const xmlSources = [];
   const logins = [];
+  // Embedded documents with parts they could not read: { file, parts (the
+  // first EMBED_LIST), count }, and apart those whose only such parts are
+  // their core or app properties, which the copy writes anew. unreadKeep:
+  // the keep* options (besides keepEmbeddedMeta) that can stop the copy
+  // from cleaning one of the latter, so a note can tell.
+  const unread = [];
+  const unreadProps = [];
+  const unreadKeep = new Set();
+  let unreadMore = 0;
+  let unreadPropsMore = 0;
   const links = localLinks(pkg, warnings, logins).map((l) => ({ ...l, shown: showTarget(l.target) }));
   let ole = 0;
   for (const e of pkg.zip.entries) {
@@ -1468,7 +1484,12 @@ function embeddedWarnings(pkg, depth, warnings) {
       continue;
     }
     const w = Object.fromEntries(m.warnings.map((x) => [x.type, x]));
-    if (hasProps(m) || w['embedded-documents']?.count || w['image-camera-data'] || w['saved-folder'] || w['reserved-by'] || w['refreshed-by'] || w.printer) {
+    // The copy cleans it as with "Remove everything" (see writeOfficeMetadata
+    // and embeddedNeedsCleaning): always, or (keep) unless all these are set.
+    const always = hasProps(m) || w['embedded-documents']?.count;
+    const keep = always ? [] : KEEP_OPTIONS.filter(([type]) => w[type]).map(([, option]) => option);
+    const cleaned = always || keep.length > 0;
+    if (cleaned) {
       docs.push(e.name);
       names.push(m.core.creator, m.core.lastModifiedBy, ...(w['embedded-documents']?.names ?? []), ...(w['reserved-by']?.names ?? []), ...(w['refreshed-by']?.names ?? []));
     }
@@ -1493,6 +1514,27 @@ function embeddedWarnings(pkg, depth, warnings) {
     ole += w['embedded-files']?.ole ?? 0;
     for (const l of w['local-file-links']?.links ?? []) links.push({ ...l, part: `${e.name} > ${l.part}` });
     for (const l of w['connection-logins']?.logins ?? []) logins.push({ ...l, part: `${e.name} > ${l.part}`, embedded: true });
+    // Its broken parts (already once each), and those of documents embedded
+    // in it. Core and app properties alone are written anew when it is cleaned.
+    const own = m.warnings.filter((x) => x.type === 'unreadable-part' && !x.embedded);
+    if (own.length) {
+      const parts = uniq(own.flatMap((x) => x.parts ?? []));
+      const f = { file: e.name, parts: parts.slice(0, EMBED_LIST), count: parts.length };
+      if (cleaned && own.every((x) => x.props === 'core' || x.props === 'app')) {
+        unreadProps.push(f);
+        for (const k of keep) unreadKeep.add(k);
+      } else unread.push(f);
+    }
+    // One deeper down is cleaned when this one is: this one then has an
+    // embedded document to clean, so is cleaned whatever the options.
+    const deeper = m.warnings.find((x) => x.type === 'unreadable-part' && x.embedded);
+    if (deeper) {
+      for (const f of deeper.files) unread.push({ ...f, file: `${e.name} > ${f.file}` });
+      for (const f of deeper.propsFiles) unreadProps.push({ ...f, file: `${e.name} > ${f.file}` });
+      for (const k of deeper.propsKeep ?? []) unreadKeep.add(k);
+      unreadMore += deeper.fileCount - deeper.files.length;
+      unreadPropsMore += deeper.propsFileCount - deeper.propsFiles.length;
+    }
   }
   const kept = uniq(keptNames);
   if (docs.length || keptDocs.length) {
@@ -1590,6 +1632,26 @@ function embeddedWarnings(pkg, depth, warnings) {
       // For the note of a file this one is embedded in; a password's value
       // stays out.
       logins: logins.map((l) => ({ ...l, found: l.found.map((f) => (f.kind === 'password' ? { kind: f.kind } : f)) })),
+    });
+  }
+  // One note for all of them, naming the first few: a file can embed
+  // hundreds of copies of a broken workbook.
+  if (unread.length || unreadProps.length) {
+    const files = unread.slice(0, EMBED_LIST);
+    const propsFiles = unreadProps.slice(0, EMBED_LIST);
+    const fileCount = unread.length + unreadMore;
+    const propsFileCount = unreadProps.length + unreadPropsMore;
+    const listed = [...files, ...propsFiles].map((f) => `${f.file} (${f.parts.join(', ')}${f.count > f.parts.length ? ', ...' : ''})`);
+    out.push({
+      type: 'unreadable-part',
+      message: `could not read parts of ${fileCount + propsFileCount === 1 ? '1 embedded document' : `${fileCount + propsFileCount} embedded documents`}: ${listed.join('; ')}${fileCount + propsFileCount > listed.length ? '; ...' : ''}`,
+      parts: [...files, ...propsFiles].map((f) => f.file),
+      embedded: true,
+      files,
+      fileCount,
+      propsFiles,
+      propsFileCount,
+      propsKeep: [...unreadKeep],
     });
   }
   return out;

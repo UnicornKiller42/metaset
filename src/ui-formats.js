@@ -286,18 +286,21 @@ const OFFICE_TEXT = {
   'unreadable-part': (w) => {
     // Property parts are written anew, not copied, once a property in them
     // changes; they get their own sentences.
-    const props = new Map(w.all.filter((x) => x.props).map((x) => [x.parts?.[0], x.props]));
-    const others = w.all.flatMap((x) => x.parts ?? []).filter((p) => !props.has(p));
+    // Documents embedded in this one get sentences of their own, after these.
+    const all = w.all.filter((x) => !x.embedded);
+    const embedded = embeddedUnreadable(w.all.filter((x) => x.embedded), w.options);
+    const props = new Map(all.filter((x) => x.props).map((x) => [x.parts?.[0], x.props]));
+    const others = all.flatMap((x) => x.parts ?? []).filter((p) => !props.has(p));
     const kinds = new Set(props.values());
     const propsNote = ['core', 'app', 'custom'].filter((k) => kinds.has(k)).map(PROPS_NOTE).join(' ');
-    if (!others.length && propsNote) return propsNote;
+    if (!others.length) return [propsNote, embedded].filter(Boolean).join(' ');
     const parts = [...new Set(others.map(partWords))];
     const n = parts.length;
     // Parts the name fixes would edit: those keep any name they hold.
-    const named = [...new Set(w.all.flatMap((x) => x.parts ?? []).filter((p) => RENAMED_PARTS.test(p)))];
+    const named = [...new Set(all.flatMap((x) => x.parts ?? []).filter((p) => RENAMED_PARTS.test(p)))];
     const what = named.some((p) => /^word\//i.test(p)) ? 'comments or tracked changes' : 'comments';
     const fixNote = named.length ? ` If you change the names on the ${what}, metaset can't change them in ${plural(named.length, 'that part', 'those parts')}, so any name in ${plural(named.length, 'it', 'them')} stays.` : '';
-    return `metaset couldn't read ${!n ? 'a part of this file' : n > 3 ? `${parts.slice(0, 3).join(', ')} and ${plural(n - 3, 'one more part', '# more parts')}` : listText(parts)}, so it can't tell whether ${plural(Math.max(n, 1), 'that part names', 'those parts name')} anyone. metaset keeps ${plural(Math.max(n, 1), 'it', 'them')} unchanged in the new copy.${fixNote}${propsNote ? ` ${propsNote}` : ''}`;
+    return `metaset couldn't read ${!n ? 'a part of this file' : n > 3 ? `${parts.slice(0, 3).join(', ')} and ${plural(n - 3, 'one more part', '# more parts')}` : listText(parts)}, so it can't tell whether ${plural(Math.max(n, 1), 'that part names', 'those parts name')} anyone. metaset keeps ${plural(Math.max(n, 1), 'it', 'them')} unchanged in the new copy.${fixNote}${propsNote ? ` ${propsNote}` : ''}${embedded ? ` ${embedded}` : ''}`;
   },
   'image-bigtiff': (w) => `${plural(w.count, 'A picture in this document is a BigTIFF', '# pictures in this document are BigTIFFs')}, which metaset can't clean, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
   'image-unreadable-tiff': (w) => `metaset couldn't read ${plural(w.count, 'a TIFF picture', '# TIFF pictures')} in this document, so any names or camera data in ${plural(w.count, 'it', 'them')} stay in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
@@ -368,6 +371,48 @@ const PART_WORDS = [
   [/^docProps\//i, 'the document properties'],
 ];
 const partWords = (p) => PART_WORDS.find(([re]) => re.test(p))?.[1] ?? `the part ${p}`;
+// Kinds of part that can be there more than once, as several.
+const PART_MANY = { 'a header or footer': '# headers or footers', 'a worksheet': '# worksheets', 'a slide': '# slides' };
+// A name from the file shown in full up to NAME_MAX characters; a longer one
+// loses its middle, so the folder it starts with and its own name both show.
+const NAME_MAX = 80;
+const shortName = (s) => {
+  const c = Array.from(String(s));
+  return c.length <= NAME_MAX ? String(s) : `${c.slice(0, 40).join('')}…${c.slice(41 - NAME_MAX).join('')}`;
+};
+// Broken parts of documents embedded in this one (w.files: the first few,
+// each with its first few parts; w.propsFiles: those whose only broken parts
+// are their core or app properties, which the copy writes anew unless
+// options keep embedded documents, or one of w.propsKeep, as they are), or ''.
+const embeddedUnreadable = (list, options = {}) => {
+  // Not sure they are written anew: then they are like any other broken part.
+  const anew = !options.keepEmbeddedMeta && !list.some((x) => (x.propsKeep ?? []).some((k) => options[k]));
+  const files = list.flatMap((x) => [...(x.files ?? []), ...(anew ? [] : x.propsFiles ?? [])]).slice(0, 3);
+  const count = list.reduce((n, x) => n + (x.fileCount ?? 0) + (anew ? 0 : x.propsFileCount ?? 0), 0);
+  const propsFiles = anew ? list.flatMap((x) => x.propsFiles ?? []).slice(0, 3) : [];
+  const propsCount = anew ? list.reduce((n, x) => n + (x.propsFileCount ?? 0), 0) : 0;
+  const file = (f) => q(shortName(f.file));
+  // "the main text, 2 worksheets and 2 more parts": each kind of part once,
+  // with how many of the parts named are of it.
+  const partsText = (f) => {
+    const kinds = new Map();
+    for (const p of f.parts) {
+      const k = partWords(p);
+      kinds.set(k, { p, n: (kinds.get(k)?.n ?? 0) + 1 });
+    }
+    const words = [...kinds].map(([k, { p, n }]) => (PART_MANY[k] ? plural(n, k, PART_MANY[k]) : PART_WORDS.some(([re]) => re.test(p)) ? k : `the part ${q(shortName(p))}`));
+    const more = f.count - f.parts.length;
+    return more > 0 ? `${words.join(', ')} and ${plural(more, 'one more part', '# more parts')}` : listText(words);
+  };
+  const out = [];
+  if (count === 1) out.push(`metaset couldn't read ${partsText(files[0])} of the embedded file ${file(files[0])}, so it can't tell whether ${plural(files[0].count, 'that part names', 'those parts name')} anyone. Open the file in the app that made it to check.`);
+  else if (count > 1) out.push(`metaset couldn't read parts of ${count} embedded files, so it can't tell whether those parts name anyone: ${files.map((f) => `${partsText(f)} of ${file(f)}`).join('; ')}${count > files.length ? `; and parts of ${plural(count - files.length, 'one more file', '# more files')}` : ''}. Open the files in the app that made them to check.`);
+  if (propsCount) {
+    const more = propsCount - propsFiles.length;
+    out.push(`metaset couldn't read the document properties of ${propsCount === 1 ? `the embedded file ${file(propsFiles[0])}` : `${propsCount} embedded files (${propsFiles.map(file).join(', ')}${more > 0 ? ` and ${more} more` : ''})`}, so it can't show them. metaset writes them anew in the new copy, so none of the old values carry over.`);
+  }
+  return out.join(' ');
+};
 const plural = (n, one, many) => (n === 1 ? one : many.replace('#', String(n)));
 const day = (iso) => String(iso).slice(0, 10);
 // A name or path a note quotes from the file: a numbered mark in the note's
@@ -624,8 +669,12 @@ function peopleAdvice(w, warnings, kind) {
   return DONT_CHANGE;
 }
 
-/** [{ type, text, dropped, fix }] for the warnings the UI shows, Office and PDF alike. */
-export function hiddenNotes(warnings, kind = 'office') {
+/**
+ * [{ type, text, dropped, fix }] for the warnings the UI shows, Office and PDF alike.
+ * options: the writer options the copy is made with, where a note depends
+ * on them (the page sets none of those: the default).
+ */
+export function hiddenNotes(warnings, kind = 'office', options = {}) {
   const out = [];
   const offered = new Set();
   const unknown = new Set();
@@ -648,7 +697,7 @@ export function hiddenNotes(warnings, kind = 'office') {
     } else if (kind !== 'pdf' && GROUPED.has(w.type)) {
       if (grouped.has(w.type)) continue;
       grouped.add(w.type);
-      out.push(noted({ type: w.type, text: OFFICE_TEXT[w.type]({ ...w, all: warnings.filter((x) => x.type === w.type) }) }));
+      out.push(noted({ type: w.type, text: OFFICE_TEXT[w.type]({ ...w, all: warnings.filter((x) => x.type === w.type), options }) }));
     } else if (kind !== 'pdf' && OFFICE_TEXT[w.type]) {
       withFix(w, { type: w.type, text: OFFICE_TEXT[w.type](w), ...(w.dropped ? { dropped: true } : {}), ...(w.type === 'embedded-documents' && !w.count ? { keptOnly: true } : {}), ...goneLabels(w) });
     } else if (kind === 'pdf' && PDF_TEXT[w.type]) {
