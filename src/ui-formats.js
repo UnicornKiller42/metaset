@@ -5,6 +5,7 @@
 // extra:  [[label, value]] further stored values to look for (e.g. XMP)
 
 import { readMetadata, writeMetadata, EncryptedPDFError, PDFError } from './pdf.js';
+import { pointsTo, removeAllDoes, shortenedTo } from './local-paths.js';
 
 export class UnsupportedError extends Error {}
 export class OfficeComingSoon extends Error {}
@@ -211,7 +212,7 @@ const OFFICE_TEXT = {
     const named = w.attachmentNames ?? 0;
     const links = w.count - pictures - descriptions - named;
     const what = [
-      links && plural(links, 'A link in this document points to a file', '# links in this document point to files'),
+      links && plural(links, `A link in this document points to ${pointsTo(w.pointTo)}`, `# links in this document point to ${pointsTo(w.pointTo, true)}`),
       pictures && `${plural(pictures, `${links ? 'a' : 'A'} picture keeps the path of the file it was`, '# pictures keep the paths of the files they were')} inserted from`,
       descriptions && (links || pictures
         ? plural(descriptions, 'a file description names a file', '# file descriptions name files')
@@ -220,7 +221,7 @@ const OFFICE_TEXT = {
         ? plural(named, 'an attached file is named by its path', '# attached files are named by their paths')
         : plural(named, 'An attached file in this document is named by its path', '# attached files in this document are named by their paths')),
     ].filter(Boolean).join(' and ');
-    return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” shortens ${plural(w.count, 'it', 'them')} to the file name.`;
+    return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” ${removeAllDoes(w.count, w.shortTo, w.startFolders, ['“', '”'])}.`;
   },
   'connection-logins': (w) => {
     const what = [
@@ -304,20 +305,23 @@ const OFFICE_TEXT = {
   // with a fragment table: taking it out would mean rewriting the picture.
   'image-kept-data': (w) => `${plural(w.count, 'A picture in this document keeps', '# pictures in this document keep')} camera or editing data, such as XML inside another box of a JPEG 2000 picture, that metaset can't take out without rewriting the picture, so it stays in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
   // An SVG's link to a file on the computer is no camera data: every save
-  // shortens it to the file name. w.linked pictures have one, w.linkOnly
-  // of them nothing else.
+  // shortens it to the file name, or a folder's to its name or "." (w.shortTo:
+  // what the links become). w.linked pictures have one, w.linkOnly of them
+  // nothing else.
   'image-camera-data': (w) => {
     const data = w.count - (w.linkOnly ?? 0);
     const linked = w.linked ?? 0;
     const camera = data ? `${plural(data, 'A picture', '# pictures')} in this document ${plural(data, 'carries', 'carry')} camera data inside the picture file, such as EXIF, a PNG's text or an SVG's metadata, which can name a camera and its serial number, a place, an editing app, a person or a folder on their computer. metaset leaves this out of the new copy.` : '';
     if (!linked) return camera;
     let lead;
-    if (!data) lead = plural(linked, 'A picture in this document links to a file', '# pictures in this document link to files');
-    else if (!w.linkOnly && linked === w.count) lead = plural(linked, 'It also links to a file', 'They also link to files');
-    else if (w.linkOnly === linked) lead = plural(linked, 'Another picture links to a file', '# other pictures link to files');
-    else if (!w.linkOnly) lead = plural(linked, 'One of them links to a file', '# of them link to files');
-    else lead = plural(linked, 'A picture links to a file', '# pictures link to files');
-    const links = `${lead} on the computer ${plural(linked, 'it was', 'they were')} made on, which can show a user name and folder names. metaset shortens ${plural(linked, 'the link', 'the links')} to the file name in the new copy.`;
+    const one = pointsTo(w.shortTo);
+    const many = pointsTo(w.shortTo, true);
+    if (!data) lead = plural(linked, `A picture in this document links to ${one}`, `# pictures in this document link to ${many}`);
+    else if (!w.linkOnly && linked === w.count) lead = plural(linked, `It also links to ${one}`, `They also link to ${many}`);
+    else if (w.linkOnly === linked) lead = plural(linked, `Another picture links to ${one}`, `# other pictures link to ${many}`);
+    else if (!w.linkOnly) lead = plural(linked, `One of them links to ${one}`, `# of them link to ${many}`);
+    else lead = plural(linked, `A picture links to ${one}`, `# pictures link to ${many}`);
+    const links = `${lead} on the computer ${plural(linked, 'it was', 'they were')} made on, which can show a user name and folder names. metaset shortens ${plural(linked, 'the link', 'the links')} ${shortenedTo(w.shortTo, ['“', '”'])}${w.shortTo?.includes('dot') ? ',' : ''} in the new copy.`;
     return camera ? `${camera} ${links}` : links;
   },
 };

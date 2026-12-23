@@ -26,6 +26,8 @@
 //   svgMetadata(bytes), stripSvg(bytes)          the same for SVG (elements
 //                                                and attributes are cut out,
 //                                                local links shortened)
+//   svgLinkKinds(bytes)                          what an SVG's local links
+//                                                become, for the note
 //   fileMetadata(bytes), stripFile(bytes)        any of the seven, by its signature
 //
 // Kept on purpose: JFIF (APP0, without a thumbnail of its own or a JFXX one), ICC colour
@@ -37,7 +39,7 @@
 // way up. Only the first EXIF segment counts (it is the one viewers read);
 // any later one goes whole.
 
-import { isLocalTarget, shortTarget } from './local-paths.js';
+import { isLocalTarget, shortKind, shortTarget } from './local-paths.js';
 
 // ---------------------------------------------------------------- JPEG
 
@@ -1035,6 +1037,13 @@ function walkSvg(d) {
 export function svgMetadata(d) {
   const w = walkSvg(d);
   return w ? [...new Set(w.cuts.map(([, , k]) => k))] : [];
+}
+
+// What each local link in an SVG becomes, for the note: shortKind's 'file',
+// 'folder' or 'dot', each once ([] when none, or not an SVG we can walk).
+export function svgLinkKinds(d) {
+  const w = walkSvg(d);
+  return w ? [...new Set(w.cuts.filter(([, , k]) => k === 'local links').map(([a, b]) => shortKind(bytesText(d.subarray(a, b)).trim(), false)))] : [];
 }
 
 export function stripSvg(d) {

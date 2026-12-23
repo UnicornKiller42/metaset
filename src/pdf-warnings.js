@@ -19,7 +19,7 @@ import { PDFDict, PDFName, PDFRef, PDFStream, PDFString } from './objects.js';
 import { decodeText, parsePdfDate, partsToIso } from './text.js';
 import { imageCodec, imageDataMetadata, stripImageData } from './image-meta.js';
 import { isLimitError } from './document.js';
-import { isHfsPath, isLocalTarget, showTarget } from './local-paths.js';
+import { isHfsPath, isLocalTarget, removeAllDoes, pointsTo, shortKind, showTarget } from './local-paths.js';
 
 const MAX_DEPTH = 64;
 const MAX_NODES = 100000;
@@ -117,7 +117,13 @@ export function shortWinArgs(t, short) {
 }
 
 // The local paths an action names, as text: [] when none.
-export function actionPaths(doc, a) {
+export const actionPaths = (doc, a) => actionTargets(doc, a).map((x) => x.path);
+
+// The same, each as { path, kind }: kind is what "Remove everything" makes
+// of it (shortKind's 'file', 'folder' or 'dot'), or 'start' for the folder
+// a Launch action starts its program in (/Win /D), which it leaves out.
+// The program (/Win /F) is a file whatever it is called: file: true.
+export function actionTargets(doc, a) {
   a = doc.resolve(a);
   if (!(a instanceof PDFDict)) return [];
   const s = a.nameOf('S');
@@ -127,7 +133,7 @@ export function actionPaths(doc, a) {
   };
   if (s === 'URI') {
     const t = text(a.get('URI'));
-    return t && isLocalTarget(t) ? [t] : [];
+    return t && isLocalTarget(t) ? [{ path: t, kind: shortKind(t) }] : [];
   }
   if (!PATH_ACTIONS.has(s)) return [];
   const out = [];
@@ -141,8 +147,15 @@ export function actionPaths(doc, a) {
   // Its Windows parameters: the program (/F), the folder to start in (/D)
   // and the file to open (/P), the last two quoted when they hold a space,
   // /P maybe with arguments.
-  if (win instanceof PDFDict) out.push(text(win.get('F')), unquote(text(win.get('D'))), ...winArgPaths(text(win.get('P'))));
-  return out.filter((t) => t && isLocalPdfPath(t));
+  // The program is a file, whatever its name looks like.
+  const start = win instanceof PDFDict ? unquote(text(win.get('D'))) : '';
+  const program = win instanceof PDFDict ? out.length : -1;
+  if (win instanceof PDFDict) out.push(text(win.get('F')), ...winArgPaths(text(win.get('P'))));
+  const local = (t) => t && isLocalPdfPath(t);
+  return [
+    ...out.map((t, i) => local(t) && (i === program ? { path: t, kind: shortKind(t, false, true), file: true } : { path: t, kind: shortKind(t, false) })).filter(Boolean),
+    ...(local(start) ? [{ path: start, kind: 'start' }] : []),
+  ];
 }
 
 // The local path a file specification's description (/Desc) holds, as
@@ -173,9 +186,16 @@ export function attachmentNamePaths(doc, fs) {
 // attachment annotations, and in the names of attached files (with their
 // keys in the EmbeddedFiles name tree), each file specification once:
 // { count: the actions, descriptions and attached files so named,
-// descriptions, attachmentNames, paths }.
+// descriptions, attachmentNames, paths, shortTo: what "Remove everything"
+// makes of them (shortKind's; an attached file's name and a description
+// name a file), pointTo: what the actions point to ('file'
+// when one of an action's paths is a file, else 'folder'), starts: the
+// actions whose /Win /D names a local folder, which goes }.
 function localFileLinks(doc, catalog, pages) {
   const paths = [];
+  const shortTo = new Set();
+  const pointTo = new Set();
+  let starts = 0;
   let count = 0;
   let descriptions = 0;
   let attachmentNames = 0;
@@ -192,6 +212,7 @@ function localFileLinks(doc, catalog, pages) {
     if (!named.has(key)) attachmentNames++;
     named.add(key);
     paths.push(...found);
+    for (const t of found) shortTo.add(shortKind(t, false, true));
   };
   const spec = (v, attached = false, treeKey = '') => {
     if (v == null) return;
@@ -208,15 +229,23 @@ function localFileLinks(doc, catalog, pages) {
     if (!t) return;
     descriptions++;
     paths.push(t);
+    shortTo.add(shortKind(t, false, true));
   };
   const action = (v, depth = 0) => {
     if (v == null || depth > MAX_DEPTH) return;
     const key = v instanceof PDFRef ? v.key : doc.resolve(v);
     if (seen.has(key) || --budget < 0) return;
     seen.add(key);
-    const found = actionPaths(doc, v);
-    if (found.length) count++;
-    paths.push(...found);
+    const found = actionTargets(doc, v);
+    if (found.length) {
+      count++;
+      pointTo.add(found.some((x) => x.kind === 'file' || x.file) ? 'file' : 'folder');
+      if (found.some((x) => x.kind === 'start')) starts++;
+    }
+    for (const x of found) {
+      paths.push(x.path);
+      if (x.kind !== 'start') shortTo.add(x.kind);
+    }
     const a = doc.resolve(v);
     if (!(a instanceof PDFDict)) return;
     if (PATH_ACTIONS.has(a.nameOf('S'))) spec(a.get('F'));
@@ -258,7 +287,9 @@ function localFileLinks(doc, catalog, pages) {
     action(item.get('A'));
     items.push(item.get('Next'), item.get('First'));
   }
-  return { count: count + descriptions + attachmentNames, descriptions, attachmentNames, paths };
+  return {
+    count: count + descriptions + attachmentNames, descriptions, attachmentNames, paths, shortTo: [...shortTo].sort(), pointTo: [...pointTo].sort(), starts,
+  };
 }
 
 function textOf(doc, v) {
@@ -731,24 +762,29 @@ export function pdfWarnings(doc) {
   }
 
   // ---- links to files on the author's computer
-  const { count: n, descriptions, attachmentNames, paths } = localFileLinks(doc, catalog, pages);
+  const {
+    count: n, descriptions, attachmentNames, paths, shortTo, pointTo, starts,
+  } = localFileLinks(doc, catalog, pages);
   if (n) {
     const targets = uniq(paths.map(showTarget)).sort();
     const links = n - descriptions - attachmentNames;
     const what = [
-      links && (links === 1 ? '1 link points to a file' : `${links} links point to files`),
+      links && (links === 1 ? `1 link points to ${pointsTo(pointTo)}` : `${links} links point to ${pointsTo(pointTo, true)}`),
       descriptions && (descriptions === 1 ? '1 file description names a file' : `${descriptions} file descriptions name files`),
       attachmentNames && (attachmentNames === 1 ? '1 attached file is named by its path' : `${attachmentNames} attached files are named by their paths`),
     ].filter(Boolean).join(' and ');
     warnings.push({
       type: 'local-file-links',
-      message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
+      message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" ${removeAllDoes(n, shortTo, starts)}.`,
       names: [],
       count: n,
       pictures: 0,
       descriptions,
       attachmentNames,
       targets,
+      shortTo,
+      pointTo,
+      startFolders: starts,
     });
   }
 

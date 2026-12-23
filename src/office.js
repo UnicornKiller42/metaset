@@ -10,8 +10,8 @@
 // those attributes in the parts that hold them, and drops the thumbnail.
 
 import { readZip, writeZip, growthHint, DOS_EPOCH, ZipError, ZipLimitError } from './zip.js';
-import { fileMetadata, stripFile, pictureType, isBigTiff, isUnreadableTiff } from './image-meta.js';
-import { LOCAL_TARGET, isLocalTarget, showTarget, shortTarget, unpercent } from './local-paths.js';
+import { fileMetadata, stripFile, svgLinkKinds, pictureType, isBigTiff, isUnreadableTiff } from './image-meta.js';
+import { LOCAL_TARGET, isLocalTarget, showTarget, pointsTo, linkKind, linkPoints, shortTarget, shortenedTo, unpercent } from './local-paths.js';
 
 export { ZipError };
 export class OfficeError extends Error {}
@@ -1160,13 +1160,16 @@ const shortHyperlink = (v) => {
   const b = BOOK_PLACE.exec(v);
   return b ? `[${shortTarget(b[1], false)}]${b[2]}` : shortTarget(v);
 };
+// As { target, file }: file when it is the workbook of a place in
+// brackets, shortened as a file with no '#' part.
 const formulaPaths = (t) => {
   if (!/HYPERLINK/i.test(t)) return [];
   const out = [];
   for (const m of t.matchAll(formulaRe())) {
     for (const a of unescapeXml(m[4]).matchAll(HYPERLINK_ARG)) {
-      const p = hyperlinkPath(a[2].replace(/""/g, '"'));
-      if (p) out.push(p);
+      const v = a[2].replace(/""/g, '"');
+      const p = hyperlinkPath(v);
+      if (p) out.push(BOOK_PLACE.test(v) ? { target: p, file: true } : { target: p });
     }
   }
   return out;
@@ -1227,7 +1230,8 @@ const onceEach = (found) => {
 // parts, the mail merge paths and document variables in word/settings.xml,
 // the data sources in xl/connections.xml, the DDE links in xl/externalLinks,
 // Excel HYPERLINK formulas, the link fields in Word's text parts and the
-// paths pictures keep (with picture: true). logins gets the computer and
+// paths pictures keep (with picture: true). A DDE topic and the workbook of
+// a place in brackets have file: true (see linkKind). logins gets the computer and
 // user names and saved passwords of each connection string there, as
 // { part, found } (see connLogins).
 function localLinks(pkg, warnings, logins = []) {
@@ -1239,19 +1243,22 @@ function localLinks(pkg, warnings, logins = []) {
       continue;
     }
     const fields = FIELD_PARTS.test(e.name);
-    if (fields || PICTURE_PARTS.test(e.name)) {
+    // A workbook or worksheet (formulas) is no Word or picture part.
+    const formulas = FORMULA_PARTS.test(e.name);
+    if (fields || formulas || PICTURE_PARTS.test(e.name)) {
       const t = safeText(pkg, e, warnings);
       if (fields) {
         for (const c of fieldCodes(t)) {
           for (const target of fieldPaths(c)) out.push({ part: e.name, target });
         }
       }
-      // Word repeats a drawing in mc:Choice and mc:Fallback, and a picture often
-      // keeps the same path in more than one property: each path counts once.
-      for (const target of uniq(picturePaths(t))) out.push({ part: e.name, target, picture: true });
-    }
-    if (FORMULA_PARTS.test(e.name)) {
-      for (const target of formulaPaths(safeText(pkg, e, warnings))) out.push({ part: e.name, target });
+      if (formulas) {
+        for (const l of formulaPaths(t)) out.push({ part: e.name, ...l });
+      } else {
+        // Word repeats a drawing in mc:Choice and mc:Fallback, and a picture often
+        // keeps the same path in more than one property: each path counts once.
+        for (const target of uniq(picturePaths(t))) out.push({ part: e.name, target, picture: true });
+      }
     }
     if (CONN_PARTS.test(e.name)) {
       // The logins of one connection, in its attributes, its dbPr, olapPr or
@@ -1283,7 +1290,7 @@ function localLinks(pkg, warnings, logins = []) {
     if (DDE_PARTS.test(e.name)) {
       for (const tag of safeText(pkg, e, warnings).match(ddeTagRe()) ?? []) {
         const target = ddePath(tag);
-        if (target) out.push({ part: e.name, target });
+        if (target) out.push({ part: e.name, target, file: true });
       }
       continue;
     }
@@ -1425,18 +1432,24 @@ function embeddedWarnings(pkg, depth, warnings) {
     const counted = links.filter((l) => !l.copy || !shownElsewhere.has(l.shown));
     const n = counted.length;
     const pictures = counted.filter((l) => l.picture).length;
+    // What the links (not the pictures) point to: files, folders or both.
+    const pointTo = uniq(counted.filter((l) => !l.picture).map(linkPoints)).sort();
     const what = [
-      n > pictures && (n - pictures === 1 ? '1 link points to a file' : `${n - pictures} links point to files`),
+      n > pictures && (n - pictures === 1 ? `1 link points to ${pointsTo(pointTo)}` : `${n - pictures} links point to ${pointsTo(pointTo, true)}`),
       pictures && `${pictures === 1 ? '1 picture keeps the path of the file it was' : `${pictures} pictures keep the paths of the files they were`} inserted from`,
     ].filter(Boolean).join(' and ');
+    // What each link becomes: a file name, a folder's last part or ".".
+    const shortTo = uniq(links.map(linkKind)).sort();
     out.push({
       type: 'local-file-links',
-      message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
+      message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} ${shortenedTo(shortTo)}.`,
       parts: uniq(links.map((l) => l.part)),
       names: [],
       count: n,
       pictures,
       targets,
+      shortTo,
+      pointTo,
       links,
     });
   }
@@ -1496,6 +1509,7 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
   const keptKinds = new Set();
   let linked = 0; // pictures with a link to a local file (SVG)
   let linkOnly = 0; // of those, the ones with nothing else
+  const linkKinds = new Set(); // what their links become (shortKind)
   for (const e of pkg.zip.entries) {
     if (!re.test(e.name) || !isPicture(e)) continue;
     if (isBigTiff(e.head(12))) {
@@ -1506,6 +1520,7 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
     try {
       const data = e.read();
       found = fileMetadata(data);
+      if (found.includes('local links')) for (const k of svgLinkKinds(data)) linkKinds.add(k);
       // A TIFF that does not walk reports nothing, but is not known to be clean.
       if (!found.length && isUnreadableTiff(data)) broken.push(e.name);
       // What cleaning leaves: a JPEG 2000 picture keeps metadata that sits
@@ -1562,12 +1577,15 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
   if (!parts.length) return keptNotes;
   const list = [...kinds].sort();
   // A link to a local file (SVG) is no camera data, and it is shortened to
-  // the file name, not left out: it gets its own sentence.
+  // the file name (a folder's to its name or "."), not left out: it gets its
+  // own sentence.
   const data = parts.length - linkOnly;
   const dataKinds = list.filter((k) => k !== 'local links');
+  // What the links become: a file name, a folder's last part or ".".
+  const shortTo = [...linkKinds].sort();
   const message = [
     data && `${data === 1 ? '1 picture carries' : `${data} pictures carry`} camera or editing data inside the picture file (${dataKinds.join(', ')}); metaset leaves it out of the new copy.`,
-    linked && `${linked === 1 ? '1 picture links to a file' : `${linked} pictures link to files`} on the computer ${linked === 1 ? 'it was' : 'they were'} made on; metaset shortens ${linked === 1 ? 'the link' : 'the links'} to the file name in the new copy.`,
+    linked && `${linked === 1 ? `1 picture links to ${pointsTo(shortTo)}` : `${linked} pictures link to ${pointsTo(shortTo, true)}`} on the computer ${linked === 1 ? 'it was' : 'they were'} made on; metaset shortens ${linked === 1 ? 'the link' : 'the links'} ${shortenedTo(shortTo)}${shortTo.includes('dot') ? ',' : ''} in the new copy.`,
   ].filter(Boolean).join(' ');
   return [{
     type: 'image-camera-data',
@@ -1578,6 +1596,7 @@ export function mediaWarnings(pkg, re = MEDIA_PARTS) {
     kinds: list,
     linked,
     linkOnly,
+    shortTo,
     dropped: true,
   }, ...keptNotes];
 }

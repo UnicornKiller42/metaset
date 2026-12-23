@@ -14,7 +14,7 @@ import { parseIsoDate } from './text.js';
 import {
   OfficeError, parseXml, serializeXml, decodeXmlBytes, encodeLike, unescapeXml, escText, cleanText, mediaWarnings, cleanPictures,
 } from './office.js';
-import { isLocalTarget, showTarget, shortTarget } from './local-paths.js';
+import { isLocalTarget, pointsTo, showTarget, linkKind, linkPoints, shortTarget, shortenedTo } from './local-paths.js';
 
 export { OfficeError };
 
@@ -517,6 +517,11 @@ const HYPERLINK_CALL = /((?<![\w.])HYPERLINK\(\s*)"((?:[^"]|"")*)"/gi;
 const hasLinkCall = (text) => /(?:DDE|HYPERLINK)\s*\(/i.test(text);
 const callPaths = (f, call) => [...f.matchAll(call)].map((m) => m[2].replace(/""/g, '"')).filter((v) => v && !/[\r\n]/.test(v) && isLocalTarget(v));
 const formulaPaths = (f) => [...callPaths(f, DDE_CALL), ...callPaths(f, HYPERLINK_CALL)];
+// The same as links: a DDE topic names a file (file: true, see linkKind).
+const formulaLinks = (f) => [
+  ...callPaths(f, DDE_CALL).map((target) => ({ target, picture: false, file: true })),
+  ...callPaths(f, HYPERLINK_CALL).map((target) => ({ target, picture: false })),
+];
 // Pictures: draw:image, and in styles a background (style:background-image)
 // or fill bitmap (draw:fill-image) linked instead of embedded. A '#' in
 // their path is part of a file name.
@@ -544,14 +549,14 @@ function localHrefs(text) {
     for (const m of text.matchAll(tags)) {
       for (const a of attrsNamed(m[0], attr)) {
         const v = unescapeXml(a[4] ?? a[5]);
-        if (v && isLocalTarget(v)) out.push({ target: v, picture: false });
+        if (v && isLocalTarget(v)) out.push({ target: v, picture: false, file: true });
       }
     }
   }
   if (hasLinkCall(text)) {
     for (const m of text.matchAll(ANY_TAG)) {
       for (const a of attrsNamed(m[0], formulaAttr(m[0]))) {
-        for (const v of formulaPaths(unescapeXml(a[4] ?? a[5]))) out.push({ target: v, picture: false });
+        out.push(...formulaLinks(unescapeXml(a[4] ?? a[5])));
       }
     }
   }
@@ -692,17 +697,23 @@ export function readOdfMetadata(bytes) {
       const targets = uniq(links.map((l) => l.shown)).sort();
       const n = links.length;
       const pictures = links.filter((l) => l.picture).length;
+      // What the links (not the pictures) point to: files, folders or both.
+      const pointTo = uniq(links.filter((l) => !l.picture).map(linkPoints)).sort();
       const what = [
-        n > pictures && (n - pictures === 1 ? '1 link points to a file' : `${n - pictures} links point to files`),
+        n > pictures && (n - pictures === 1 ? `1 link points to ${pointsTo(pointTo)}` : `${n - pictures} links point to ${pointsTo(pointTo, true)}`),
         pictures && `${pictures === 1 ? '1 picture keeps the path of the file it was' : `${pictures} pictures keep the paths of the files they were`} inserted from`,
       ].filter(Boolean).join(' and ');
+      // What each link becomes: a file name, a folder's last part or ".".
+      const shortTo = uniq(links.map(linkKind)).sort();
       warnings.push({
         type: 'local-file-links',
-        message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} to the file name.`,
+        message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" shortens ${n === 1 ? 'it' : 'them'} ${shortenedTo(shortTo)}.`,
         parts: uniq(links.map((l) => l.part)),
         names: [],
         count: n,
         pictures,
+        shortTo,
+        pointTo,
         targets,
         links,
       });

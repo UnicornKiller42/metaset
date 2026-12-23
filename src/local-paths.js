@@ -111,3 +111,62 @@ export function shortTarget(t, fragment = true) {
   const ok = names[0] && !names.some((n) => n.includes(':')) && /^(?:[^:]*|[^:]+:[^:]+)$/.test(range);
   return `${ok ? base : '.'}${hash >= 0 ? t.slice(hash) : ''}`;
 }
+
+// For the note, what shortTarget leaves of a link: 'dot' when it becomes
+// ".", 'file' when the name left has an extension, and 'folder' when it
+// has none, as when a home folder under another share keeps its last part
+// (\\server\clients\jdoe): a linked file nearly always has one. file:
+// the path names a file whatever it looks like (a picture, a DDE topic, an
+// attached file), so a name left is a file name.
+export function shortKind(t, fragment = true, file = false) {
+  const s = shortTarget(t, fragment);
+  const hash = fragment ? s.indexOf('#') : -1;
+  const name = hash >= 0 ? s.slice(0, hash) : s;
+  if (name === '.') return 'dot';
+  if (file) return 'file';
+  const last = (/^file:/i.test(t) ? unpercent(name) : name).split('!')[0];
+  return /[^.]\.[^.\s]+$/.test(last) ? 'file' : 'folder';
+}
+
+// The words after "shortens it" (or "them") for links of these kinds,
+// true of each of them; q: the quotes around ".".
+export function shortenedTo(kinds = [], q = ['"', '"']) {
+  const file = kinds.includes('file');
+  const folder = kinds.includes('folder');
+  const names = file && folder ? 'the file or folder name' : folder ? 'the folder name' : file || !kinds.includes('dot') ? 'the file name' : '';
+  const dot = kinds.includes('dot') ? `${q[0]}.${q[1]}, the folder the document is in` : '';
+  return `to ${[names, dot].filter(Boolean).join(' or to ')}`;
+}
+
+// A link found in an Office or OpenDocument file, { target, picture, file }:
+// a picture's path, and with file a DDE topic, a database or the workbook
+// of a place in brackets, names a file and is shortened without a '#'
+// part (fragment false), as the copy shortens it. linkKind: what the copy
+// gets (shortKind's); linkPoints: what it points to, a file for those.
+const namesFile = (l) => Boolean(l.picture || l.file);
+export const linkKind = (l) => shortKind(l.target, !namesFile(l), namesFile(l));
+export const linkPoints = (l) => (namesFile(l) ? 'file' : shortKind(l.target));
+
+// For the note, what links of these kinds (shortKind's, or 'start' for the
+// folder a PDF Launch action starts a program in) point to: "a file", "a
+// folder" or "a file or folder", and "files", "folders" or "files or
+// folders" for more than one (many). No kinds: a file, as before.
+export function pointsTo(kinds = [], many = false) {
+  const folder = kinds.some((k) => k !== 'file');
+  const file = !folder || kinds.includes('file');
+  if (many) return file && folder ? 'files or folders' : folder ? 'folders' : 'files';
+  return file && folder ? 'a file or folder' : folder ? 'a folder' : 'a file';
+}
+
+// What "Remove everything" does to local links, after its name: "shortens
+// it (or them, n > 1) to ...", true of each kind they shorten to, and
+// "leaves out the folder a linked program starts in" for the starts
+// folders of PDF Launch actions (/Win /D), which go rather than shorten.
+// Only those: the second alone. After ".", the folder the document is in,
+// a comma closes that aside before "and". q: the quotes around ".".
+export function removeAllDoes(n, kinds = [], starts = 0, q) {
+  return [
+    (kinds.length || !starts) && `shortens ${n === 1 ? 'it' : 'them'} ${shortenedTo(kinds, q)}`,
+    starts && `leaves out ${starts === 1 ? 'the folder a linked program starts in' : 'the folders linked programs start in'}`,
+  ].filter(Boolean).join(kinds.includes('dot') ? ', and ' : ' and ');
+}
