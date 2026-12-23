@@ -4,8 +4,8 @@
 
 // An external link target that is a path on the author's computer or
 // network: file: URLs, drive letters, \\server\share, a Mac or Linux home
-// folder or volume, ~/...
-export const LOCAL_TARGET = /^(?:file:|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var)\/|~[\\/])/i;
+// folder or volume, a drive as Cygwin mounts it (/cygdrive/c/), ~/...
+export const LOCAL_TARGET = /^(?:file:|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var|cygdrive\/[A-Za-z])\/|~[\\/])/i;
 // Office for Mac (2011 and older, and files they saved) writes classic Mac
 // paths with colons: "Macintosh HD:Users:jdoe:Desktop:list.xlsx", sometimes
 // as file:///Macintosh%20HD:... A volume name, then a top folder of the
@@ -35,9 +35,52 @@ export function showTarget(t) {
   return s.replace(/^file:\/\/localhost\//i, 'file:///').replace(/^file:\/\/\/(?=[A-Za-z]:|\\\\)/i, '').replace(/^file:\/\/\//i, '/').replace(/^file:\/\//i, '\\\\').replace(/^file:/i, '');
 }
 
+// A home root: the folder that holds each user's home folder.
+const HOME_ROOT = /^(?:Users|home|Documents and Settings)$/i;
+// What can come before a home root at the top of a path: file: and
+// localhost, then a drive (C:, C%3A, C| in old file: URLs, or C alone as a
+// PDF writes it: /C/Users/..., or as WSL and Cygwin mount it: /mnt/c,
+// /cygdrive/c), a Mac volume (/Volumes/Macintosh HD), or only steps in
+// place or up, after a drive (C:/../Users/...) or in a relative link
+// (../Users/...). On a server (\\server, //server, file://server) the
+// home root is the share itself or sits on the drive's admin share:
+// \\server\Users\jdoe, \\server\C$\Users\jdoe; under another share
+// (\\server\clients\jdoe) the last part is not taken for a home folder.
+const URL_TOP = /^(?:file:|localhost)$/i;
+const DRIVE = /^[A-Za-z](?::|%3A|\||\$)?$/i;
+const MOUNT = /^(?:mnt|cygdrive)$/i;
+const isTop = (top, server) => {
+  const rest = [...top];
+  while (rest.length && URL_TOP.test(rest[0])) rest.shift();
+  if (server) rest.shift();
+  if (rest.length === 2 && /^Volumes$/i.test(rest[0])) return true;
+  if (rest.length >= 2 && MOUNT.test(rest[0]) && /^[A-Za-z]$/.test(rest[1])) rest.splice(0, 2);
+  else if (rest.length && DRIVE.test(rest[0])) rest.shift();
+  return rest.every((n) => n === '.' || n === '..');
+};
+// A folder whose name is the user's: the path ends in a separator, or its
+// last part sits right under a home root at the top (C:\Users\jdoe,
+// /home/jdoe). parts: the path cut at its separators, empty parts kept.
+// A server comes first after two separators (\\server), or after file: and
+// one, three or four (file://server, file:////server, file:///\\server).
+const isFolder = (parts, hfs) => {
+  if (parts.length > 1 && parts.at(-1) === '') return true;
+  const names = parts.filter(Boolean);
+  const top = names.slice(0, -2);
+  const url = /^file:$/i.test(parts[0]) ? 1 : 0;
+  let n = 0;
+  while (parts[url + n] === '') n++;
+  const host = parts[url + n] ?? '';
+  const server = !hfs && (url ? n > 0 && n !== 2 : n >= 2) && !URL_TOP.test(host) && !DRIVE.test(host);
+  return names.length >= 2 && HOME_ROOT.test(names.at(-2)) && (hfs ? top.length === 1 : isTop(top, server));
+};
+
 // The file name alone (and any #fragment): Word and Excel look for it next to
 // the document, as for any relative link. A picture's path has no fragment
-// (fragment false): a '#' there is part of a folder or file name.
+// (fragment false): a '#' there is part of a folder or file name. A link to
+// a folder (one that ends in a separator, or a home folder alone) has no
+// file name, and its last part is often the user's: it shortens to ".", the
+// folder the document is in, as a link with no name that can be kept does.
 export function shortTarget(t, fragment = true) {
   const hash = fragment ? t.indexOf('#') : -1;
   const path = hash >= 0 ? t.slice(0, hash) : t;
@@ -46,8 +89,15 @@ export function shortTarget(t, fragment = true) {
   // (My%20File.xlsx) so the link still resolves. Only a file: URL escapes:
   // in a plain path (C:\..., \\server\...) a '%' is part of the name.
   const url = /^file:/i.test(path);
-  let base = path.split(url ? /[\\/]|%2F|%5C/i : /[\\/]/).filter(Boolean).pop() ?? '';
-  if (/:|%3A/i.test(base) && isHfsPath(base)) base = base.split(url ? /:|%3A/i : /:/).filter(Boolean).pop() ?? '';
+  const parts = path.split(url ? /[\\/]|%2F|%5C/i : /[\\/]/);
+  let base = parts.filter(Boolean).pop() ?? '';
+  let folder = isFolder(url ? parts.map(unpercent) : parts, false);
+  if (/:|%3A/i.test(base) && isHfsPath(base)) {
+    const hfs = base.split(url ? /:|%3A/i : /:/);
+    base = hfs.filter(Boolean).pop() ?? '';
+    folder ||= isFolder(url ? hfs.map(unpercent) : hfs, true);
+  }
+  if (folder) return `.${hash >= 0 ? t.slice(hash) : ''}`;
   // A linked object's source names its cells after a '!', as in
   // Book1.xlsx!Sheet1!R1C1:R4C4: a colon there is part of the range, the
   // last of them, and only as one colon between two cells.

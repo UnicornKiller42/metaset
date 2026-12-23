@@ -267,7 +267,7 @@ const OFFICE_TEXT = {
   },
   'odf-author-fields': (w) => {
     const names = namesOf(w);
-    return `${plural(w.count, 'A field in the text shows', '# fields in the text show')} the author or sender${names ? `, such as ${names}` : ''}, as the app filled ${plural(w.count, 'it', 'them')} in. ${plural(w.count, 'It is', 'They are')} part of the text, so metaset keeps ${plural(w.count, 'it', 'them')}; change or remove ${plural(w.count, 'it', 'them')} in the app before you send the file.`;
+    return `${plural(w.count, 'A field in the text shows', '# fields in the text show')} the author, who saved or printed the file last, or the sender${names ? `, such as ${names}` : ''}, as the app filled ${plural(w.count, 'it', 'them')} in. ${plural(w.count, 'It is', 'They are')} part of the text, so metaset keeps ${plural(w.count, 'it', 'them')}; change or remove ${plural(w.count, 'it', 'them')} in the app before you send the file.`;
   },
   'odf-macros': () => 'This file has macros (Basic or scripts), which can name the person who wrote them in their code or comments. metaset keeps them as they are; remove them in the app if you don’t need them.',
   'odf-mail-merge': (w) => `The file remembers the data source of a mail merge${w.sources?.length ? `, ${listText(w.sources.slice(0, 2).map(q))},` : ''} which can name a database or an address list on the computer it was made on. metaset keeps it; remove the mail merge in the app if you don’t need it.`,

@@ -773,13 +773,15 @@ const relAttrs = (tag) => {
 // <w:connectString> and the ODSO copy <w:udl> ("...;Data Source=C:\Users\
 // jdoe\Documents\list.xlsx;..."), and <w:query> ("SELECT * FROM C:\...\
 // list.docx" for a Word or text list). A path there runs to the next ; ` or
-// quote, or to the end of the value.
+// quote, or to the end of the value. A drive as Cygwin mounts it
+// (/cygdrive/c/...) counts, but not after a word or a dot, as in a web
+// address (example.com/cygdrive/...).
 const MERGE_PARTS = /^word\/settings\.xml$/i;
 const mergeTagRe = () => tagRe('connectString|query|udl'); // tagRe is defined further down
 // The connection string and its ODSO copy can also keep who signed in, as
 // an Excel data connection does (see connLogins); the query is SQL.
 const MERGE_CONN_RE = /^<(?:[\w.-]+:)?(?:connectString|udl)[\s/>]/;
-const MERGE_PATH = /(?<![\w.])(?:file:\/*)?(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var)\/)[^;`"'<>|\r\n]*/g;
+const MERGE_PATH = /(?<![\w.])(?:file:\/*)?(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|Volumes|private|mnt|media|tmp|var|cygdrive\/[A-Za-z])\/)[^;`"'<>|\r\n]*/g;
 // Document variables (<w:docVars><w:docVar w:name w:val>, also in
 // settings.xml) are shown by no dialog, only to macros and DOCVARIABLE
 // fields; templates and document management systems keep paths there (the

@@ -462,8 +462,17 @@ function mergeSources(text) {
 }
 
 // Fields in the text that show the author or the sender (name, initials,
-// address, e-mail...): what they show is part of the text.
-const AUTHOR_FIELD = /<((?:[\w.-]+:)?)(author-name|author-initials|sender-[\w-]+)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*?(?:\/>|>([^<]*)<\/\1\2\s*>)/g;
+// address, e-mail...), and the document fields that show who wrote it,
+// saved it last or printed it last (text:initial-creator, text:creator,
+// text:printed-by) as meta.xml had it: what they show is part of the text,
+// and stays there when meta.xml goes. A creator in the Dublin Core
+// namespace is the name on a comment or tracked change, not a field.
+const AUTHOR_FIELD = /<((?:[\w.-]+:)?)(author-name|author-initials|sender-[\w-]+|initial-creator|creator|printed-by)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*?(?:\/>|>([^<]*)<\/\1\2\s*>)/g;
+const DC_PREFIXES = (text) => new Set([...text.matchAll(/xmlns:([\w.-]+)\s*=\s*["']http:\/\/purl\.org\/dc\/elements\/1\.1\/["']/g)].map((m) => `${m[1]}:`));
+function authorFields(text) {
+  const dc = DC_PREFIXES(text);
+  return [...text.matchAll(AUTHOR_FIELD)].filter((m) => m[2] !== 'creator' || (m[1] && !dc.has(m[1])));
+}
 
 // Links to files on the author's computer or network in content.xml and
 // styles.xml (and those of embedded objects): hyperlinks, linked pictures,
@@ -627,13 +636,13 @@ export function readOdfMetadata(bytes) {
     const parts = [];
     for (const e of pkg.zip.entries) {
       if (!NAME_PARTS.test(e.name) || !readable(e)) continue;
-      const found = [...(readText(e) ?? '').matchAll(AUTHOR_FIELD)];
+      const found = authorFields(readText(e) ?? '');
       if (!found.length) continue;
       count += found.length;
       parts.push(e.name);
       names.push(...found.map((m) => unescapeXml(m[3] ?? '').trim()));
     }
-    if (count) warnings.push({ type: 'odf-author-fields', message: 'Fields in the text show the author or sender; they are part of the text, so metaset keeps them.', parts, names: uniq(names), count });
+    if (count) warnings.push({ type: 'odf-author-fields', message: 'Fields in the text show the author, who saved or printed the file last, or the sender; they are part of the text, so metaset keeps them.', parts, names: uniq(names), count });
   }
 
   // Embedded objects: their own metadata and the names on their comments.
