@@ -190,7 +190,9 @@ export function attachmentNamePaths(doc, fs) {
 // makes of them (shortKind's; an attached file's name and a description
 // name a file), pointTo: what the actions point to ('file'
 // when one of an action's paths is a file, else 'folder'), starts: the
-// actions whose /Win /D names a local folder, which goes }.
+// actions whose /Win /D names a local folder, which goes, bases: 1 when
+// the catalog's /URI /Base (the base URL of the links) is a local folder,
+// which goes too }.
 function localFileLinks(doc, catalog, pages) {
   const paths = [];
   const shortTo = new Set();
@@ -287,8 +289,14 @@ function localFileLinks(doc, catalog, pages) {
     action(item.get('A'));
     items.push(item.get('Next'), item.get('First'));
   }
+  const uri = doc.resolve(catalog.get('URI'));
+  // Only a string: a name here is no URL, pdf.js ignores it, and the writer
+  // leaves it, so it is not reported either.
+  const base = uri instanceof PDFDict && doc.resolve(uri.get('Base')) instanceof PDFString ? textOf(doc, uri.get('Base')) : '';
+  const bases = base && isLocalTarget(base) ? 1 : 0;
+  if (bases) paths.push(base);
   return {
-    count: count + descriptions + attachmentNames, descriptions, attachmentNames, paths, shortTo: [...shortTo].sort(), pointTo: [...pointTo].sort(), starts,
+    count: count + descriptions + attachmentNames + bases, descriptions, attachmentNames, bases, paths, shortTo: [...shortTo].sort(), pointTo: [...pointTo].sort(), starts,
   };
 }
 
@@ -763,19 +771,20 @@ export function pdfWarnings(doc) {
 
   // ---- links to files on the author's computer
   const {
-    count: n, descriptions, attachmentNames, paths, shortTo, pointTo, starts,
+    count: n, descriptions, attachmentNames, bases, paths, shortTo, pointTo, starts,
   } = localFileLinks(doc, catalog, pages);
   if (n) {
     const targets = uniq(paths.map(showTarget)).sort();
-    const links = n - descriptions - attachmentNames;
+    const links = n - descriptions - attachmentNames - bases;
     const what = [
       links && (links === 1 ? `1 link points to ${pointsTo(pointTo)}` : `${links} links point to ${pointsTo(pointTo, true)}`),
       descriptions && (descriptions === 1 ? '1 file description names a file' : `${descriptions} file descriptions name files`),
       attachmentNames && (attachmentNames === 1 ? '1 attached file is named by its path' : `${attachmentNames} attached files are named by their paths`),
+      bases && `${n > bases ? 't' : 'T'}he base URL of the links points to a folder`,
     ].filter(Boolean).join(' and ');
     warnings.push({
       type: 'local-file-links',
-      message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" ${removeAllDoes(n, shortTo, starts)}.`,
+      message: `${what} on the computer this was made on (${targets.slice(0, 3).join(', ')}${targets.length > 3 ? ', ...' : ''}); "Remove everything" ${removeAllDoes(n, shortTo, starts, undefined, bases)}.`,
       names: [],
       count: n,
       pictures: 0,
@@ -785,6 +794,7 @@ export function pdfWarnings(doc) {
       shortTo,
       pointTo,
       startFolders: starts,
+      bases,
     });
   }
 

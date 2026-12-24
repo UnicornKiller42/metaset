@@ -210,7 +210,8 @@ const OFFICE_TEXT = {
     const pictures = w.pictures ?? 0;
     const descriptions = w.descriptions ?? 0;
     const named = w.attachmentNames ?? 0;
-    const links = w.count - pictures - descriptions - named;
+    const bases = w.bases ?? 0;
+    const links = w.count - pictures - descriptions - named - bases;
     const what = [
       links && plural(links, `A link in this document points to ${pointsTo(w.pointTo)}`, `# links in this document point to ${pointsTo(w.pointTo, true)}`),
       pictures && `${plural(pictures, `${links ? 'a' : 'A'} picture keeps the path of the file it was`, '# pictures keep the paths of the files they were')} inserted from`,
@@ -220,8 +221,9 @@ const OFFICE_TEXT = {
       named && (links || pictures || descriptions
         ? plural(named, 'an attached file is named by its path', '# attached files are named by their paths')
         : plural(named, 'An attached file in this document is named by its path', '# attached files in this document are named by their paths')),
+      bases && (links || pictures || descriptions || named ? 'the base URL of the links points to a folder' : 'The base URL of the links in this document points to a folder'),
     ].filter(Boolean).join(' and ');
-    return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” ${removeAllDoes(w.count, w.shortTo, w.startFolders, ['“', '”'])}.`;
+    return `${what} on the computer it was made on${shown ? `, such as ${shown}` : ''}, which can show a user name and folder names. “Remove everything” ${removeAllDoes(w.count, w.shortTo, w.startFolders, ['“', '”'], bases)}.`;
   },
   'connection-logins': (w) => {
     const what = [

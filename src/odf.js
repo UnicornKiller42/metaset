@@ -14,7 +14,7 @@ import { parseIsoDate } from './text.js';
 import {
   OfficeError, parseXml, serializeXml, decodeXmlBytes, encodeLike, unescapeXml, escText, cleanText, mediaWarnings, cleanPictures,
 } from './office.js';
-import { isLocalTarget, pointsTo, showTarget, linkKind, linkPoints, shortTarget, shortenedTo } from './local-paths.js';
+import { isLocalTarget, pointsTo, showTarget, linkKind, linkPoints, shortTarget, shortenedTo, unpercent } from './local-paths.js';
 
 export { OfficeError };
 
@@ -478,12 +478,15 @@ function authorFields(text) {
 // styles.xml (and those of embedded objects): hyperlinks, linked pictures,
 // objects and plug-ins, linked sections, the sources of linked sheets
 // and cell ranges, click actions ("Go to document", an event-listener) and
-// the areas of image maps, the database file a form, a database field or a
+// the areas of image maps, linked sounds (presentation:sound on a slide
+// transition or a click, anim:audio in an animation), bullet pictures
+// (text:list-level-style-image), the concordance file of an alphabetical
+// index (text:alphabetical-index-auto-mark-file), the database file a form, a database field or a
 // database range is bound to (form:connection-resource) and the document a
 // DDE link reads from. Their xlink:href (dde-topic) is reported and "Remove everything" shortens it
 // to the file name, as for Office links. Links
 // inside the package (Pictures/..., ./Object 1), macros and web links stay.
-const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source|background-image|fill-image|event-listener|area-rectangle|area-circle|area-polygon|connection-resource)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+const LINK_TAG = /<(?:[\w.-]+:)?(a|image|object|object-ole|plugin|floating-frame|section-source|table-source|cell-range-source|background-image|fill-image|event-listener|area-rectangle|area-circle|area-polygon|connection-resource|sound|audio|list-level-style-image|alphabetical-index-auto-mark-file)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
 // A DDE link names the document it reads from as text, in office:dde-topic:
 // a Writer DDE field's declaration (text:dde-connection-decl), a section
 // linked by DDE (text:section-source-dde) and a Calc DDE link
@@ -523,9 +526,11 @@ const formulaLinks = (f) => [
   ...callPaths(f, HYPERLINK_CALL).map((target) => ({ target, picture: false })),
 ];
 // Pictures: draw:image, and in styles a background (style:background-image)
-// or fill bitmap (draw:fill-image) linked instead of embedded. A '#' in
-// their path is part of a file name.
-const PICTURE_TAGS = new Set(['image', 'background-image', 'fill-image']);
+// or fill bitmap (draw:fill-image) linked instead of embedded, and a bullet
+// picture (text:list-level-style-image). A '#' in their path is part of a
+// file name, as in that of a sound or a concordance file (FILE_TAGS).
+const PICTURE_TAGS = new Set(['image', 'background-image', 'fill-image', 'list-level-style-image']);
+const FILE_TAGS = new Set(['sound', 'audio', 'alphabetical-index-auto-mark-file']);
 const HREF_ATTR = /^(?:[\w.-]+:)?href$/;
 // The attributes of a tag one after another, each with its value, so that
 // text in a value that looks like an attribute (a cell's string value with
@@ -536,12 +541,37 @@ const attrsNamed = (tag, name) => [...tag.matchAll(ATTR)].filter((a) => name.tes
 const editAttrs = (tag, name, edit) => tag.replace(ATTR, (whole, ...a) => (name.test(a[1]) ? edit(whole, ...a) : whole));
 const escAttr = (s) => escText(s).replace(/"/g, '&quot;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
 const linkParts = (pkg, name) => NAME_PARTS.test(name) || objectNameDir(pkg, name) != null;
-function localHrefs(text) {
+// A relative href that names a file or folder in the package, resolved
+// from the folder of the part it is in (./Object 1, Pictures/x.png, or
+// ../Pictures/x.png from Object 1/content.xml), is the embedded file, not a
+// link on the author's computer, even with a folder named Users in its
+// path. One that climbs out of the package (../../x.wav) is not in it.
+function inPackage(pkg, part) {
+  if (!pkg.paths) {
+    pkg.paths = new Set();
+    for (const e of pkg.zip.entries) {
+      const names = e.name.split('/');
+      for (let i = 1; i <= names.length; i++) pkg.paths.add(names.slice(0, i).join('/'));
+    }
+  }
+  const dir = part.slice(0, part.lastIndexOf('/') + 1);
+  return (v) => !/^(?:[a-z][a-z0-9+.-]*:|[\\/~])/i.test(v) && [v, unpercent(v)].some((t) => {
+    const out = [];
+    for (const n of `${dir}${t}`.split('/')) {
+      if (n === '..') {
+        if (!out.length) return false;
+        out.pop();
+      } else if (n && n !== '.') out.push(n);
+    }
+    return out.length > 0 && pkg.paths.has(out.join('/'));
+  });
+}
+function localHrefs(text, inPkg = () => false) {
   const out = [];
   for (const m of text.matchAll(LINK_TAG)) {
     for (const a of attrsNamed(m[0], HREF_ATTR)) {
       const v = unescapeXml(a[4] ?? a[5]);
-      if (v && isLocalTarget(v)) out.push({ target: v, picture: PICTURE_TAGS.has(m[1]) });
+      if (v && isLocalTarget(v) && !inPkg(v)) out.push({ target: v, picture: PICTURE_TAGS.has(m[1]), ...(FILE_TAGS.has(m[1]) ? { file: true } : {}) });
     }
   }
   for (const [tags, attr, mark] of NAMED_FILES) {
@@ -562,10 +592,10 @@ function localHrefs(text) {
   }
   return out;
 }
-const shortenHrefs = (text) => {
+const shortenHrefs = (text, inPkg = () => false) => {
   const out = text.replace(LINK_TAG, (tag, local) => editAttrs(tag, HREF_ATTR, (whole, sp, qname, eq, dq, sq) => {
     const v = unescapeXml(dq ?? sq);
-    return v && isLocalTarget(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, !PICTURE_TAGS.has(local)))}"` : whole;
+    return v && isLocalTarget(v) && !inPkg(v) ? `${sp}${qname}${eq}"${escAttr(shortTarget(v, !PICTURE_TAGS.has(local) && !FILE_TAGS.has(local)))}"` : whole;
   }));
   // A DDE topic or a database is a file and no more: a '#' there is part of its name.
   const dde = NAMED_FILES.reduce((t, [tags, attr, mark]) => (!t.includes(mark) ? t : t.replace(tags, (tag) => editAttrs(tag, attr, (whole, sp, qname, eq, dq, sq) => {
@@ -691,7 +721,7 @@ export function readOdfMetadata(bytes) {
     const links = [];
     for (const e of pkg.zip.entries) {
       if (!linkParts(pkg, e.name) || !readable(e)) continue;
-      for (const l of localHrefs(readText(e) ?? '')) links.push({ part: e.name, ...l, shown: showTarget(l.target) });
+      for (const l of localHrefs(readText(e) ?? '', inPackage(pkg, e.name))) links.push({ part: e.name, ...l, shown: showTarget(l.target) });
     }
     if (links.length) {
       const targets = uniq(links.map((l) => l.shown)).sort();
@@ -866,7 +896,7 @@ export function writeOdfMetadata(bytes, changes = {}, options = {}) {
       if (!linkParts(pkg, e.name) || !readable(e)) continue;
       const text = replaced.has(e.name) ? decodeXmlBytes(replaced.get(e.name)) : readText(e);
       if (text == null) continue;
-      const next = shortenHrefs(text);
+      const next = shortenHrefs(text, inPackage(pkg, e.name));
       if (next !== text) replaced.set(e.name, encodeLike(e.read(), next));
     }
   }

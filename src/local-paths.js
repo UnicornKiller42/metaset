@@ -176,9 +176,13 @@ export function pointsTo(kinds = [], many = false) {
 // folders of PDF Launch actions (/Win /D), which go rather than shorten.
 // Only those: the second alone. After ".", the folder the document is in,
 // a comma closes that aside before "and". q: the quotes around ".".
-export function removeAllDoes(n, kinds = [], starts = 0, q) {
+// bases: of the n, a PDF's base URL for links (/URI /Base) that is a
+// local folder, which goes too ("leaves out the base URL").
+export function removeAllDoes(n, kinds = [], starts = 0, q, bases = 0) {
+  const m = n - bases;
   return [
-    (kinds.length || !starts) && `shortens ${n === 1 ? 'it' : 'them'} ${shortenedTo(kinds, q)}`,
+    m > 0 && (kinds.length || !starts) && `shortens ${m === 1 ? 'it' : 'them'} ${shortenedTo(kinds, q)}`,
     starts && `leaves out ${starts === 1 ? 'the folder a linked program starts in' : 'the folders linked programs start in'}`,
-  ].filter(Boolean).join(kinds.includes('dot') ? ', and ' : ' and ');
+    bases && `${starts ? '' : 'leaves out '}the base URL`,
+  ].filter(Boolean).reduce((all, x, i) => `${all}${!i ? '' : i === 1 && kinds.includes('dot') ? ', and ' : ' and '}${x}`, '');
 }

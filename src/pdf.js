@@ -1029,6 +1029,13 @@ export function writeMetadata(bytes, changes = {}) {
   const keyNames = new Map();
   const embedTargets = new Set();
   const collection = doc.resolve(catalog.get('Collection'));
+  // The catalog's /URI dictionary: its /Base (Acrobat's "Base URL") is what
+  // relative URI links resolve against. A local one goes, as a Launch
+  // action's start folder does: a base is a folder, with no file name to
+  // keep, and "." is no base URL. Relative links then resolve next to the
+  // document, where the shortened links point. A web base stays, as web
+  // links do.
+  const uriBase = doc.resolve(catalog.get('URI'));
   const marked = (b) => (b[0] === 0xfe && b[1] === 0xff) || (b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf);
   const textOf = (v) => (marked(v.bytes) ? decodeText(v.bytes) : bytesToBinary(v.bytes)).replace(/\0+$/, '').trim();
   const sameForm = (v, t) => (marked(v.bytes) ? encodeText(t) : new PDFString(binaryToBytes(t), false));
@@ -1083,6 +1090,7 @@ export function writeMetadata(bytes, changes = {}) {
       if (shortPath(v.get('D'), false, true)) out.set('D', null);
     }
     if (fileSpec && v.has('Desc')) set('Desc', v.get('Desc'), false);
+    if (v === uriBase && shortPath(v.get('Base'), true)) out.set('Base', null);
     return out;
   };
   // The keys of the EmbeddedFiles name tree name the attached files too,
