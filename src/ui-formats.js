@@ -273,6 +273,43 @@ const OFFICE_TEXT = {
     return `${plural(w.count, 'A field in the text shows', '# fields in the text show')} the author, who saved or printed the file last, or the sender${names ? `, such as ${names}` : ''}, as the app filled ${plural(w.count, 'it', 'them')} in. ${plural(w.count, 'It is', 'They are')} part of the text, so metaset keeps ${plural(w.count, 'it', 'them')}; change or remove ${plural(w.count, 'it', 'them')} in the app before you send the file.`;
   },
   'odf-macros': () => 'This file has macros (Basic or scripts), which can name the person who wrote them in their code or comments. metaset keeps them as they are; remove them in the app if you don’t need them.',
+  macros: (w) => {
+    // VBA, Excel 4.0 macro sheets or both, in the parts that hold them. A
+    // macro sheet in a sheet folder is a sheet, so Remove everything shortens
+    // the local paths of its HYPERLINK formulas as in the other sheets; the
+    // note says so only for those (w.shortened).
+    const parts = w.parts ?? [];
+    const sheets = w.sheets?.length ?? 0;
+    const vba = w.vba?.length ?? (sheets ? 0 : 1);
+    const sheetText = plural(sheets, 'an Excel 4.0 macro sheet', 'Excel 4.0 macro sheets');
+    const what = vba && sheets ? `VBA and ${sheetText}` : sheets ? sheetText : 'VBA';
+    const shown = parts.length > 3 ? `${qList(parts.slice(0, 3))} and ${plural(parts.length - 3, 'one more part', '# more parts')}` : listText(parts.map(q));
+    const shortened = w.shortened ?? w.sheets ?? [];
+    const where = shortened.length === sheets ? plural(sheets, 'the macro sheet', 'the macro sheets')
+      : shortened.length > 3 ? plural(shortened.length, 'one of the macro sheets', '# of the macro sheets') : listText(shortened.map(q));
+    const links = shortened.length ? `, except that Remove everything shortens the paths of links to local files in ${where}, as in other sheets` : '';
+    return `This file has macros (${what})${shown ? ` in ${shown}` : ''}, which can name the person who wrote them in their code or comments and keep the folders of the files they refer to. metaset keeps them as they are${links}; remove them in the app if you don’t need them.`;
+  },
+  'embedded-macros': (w) => {
+    // Documents embedded in this one (and in those) with macros: the first
+    // three by name, each with the parts that hold its macros (the first
+    // three, then a count), then a count of the other documents. Their macro
+    // sheets in a sheet folder have their local links shortened by Remove
+    // everything (w.shortened).
+    const files = w.files ?? (w.parts ?? []).map((file) => ({ file, parts: [] }));
+    const n = w.count ?? files.length;
+    const each = files.map((f) => {
+      const more = (f.count ?? f.parts.length) - f.parts.length;
+      const parts = more > 0 ? `${qList(f.parts)} and ${plural(more, 'one more part', '# more parts')}` : listText(f.parts.map(q));
+      return `${q(f.file)}${parts ? ` (macros in ${parts})` : ''}`;
+    });
+    const shown = n > files.length ? `${each.join(', ')} and ${plural(n - files.length, 'one more', '# more')}` : listText(each);
+    const shortened = w.shortened ?? [];
+    const where = shortened.length === (w.sheets ?? 0) ? plural(shortened.length, 'the macro sheet', 'the macro sheets')
+      : shortened.length > 3 ? plural(shortened.length, 'one of the macro sheets', '# of the macro sheets') : listText(shortened.map(q));
+    const links = shortened.length ? `, except that Remove everything shortens the paths of links to local files in ${where}, as in other sheets` : '';
+    return `${plural(n, 'A document embedded in this one', '# documents embedded in this one')}${shown ? `, ${shown},` : ''} ${plural(n, 'has', 'have')} macros, which can name the person who wrote them in their code or comments and keep the folders of the files they refer to. metaset keeps them as they are${links}; remove them in the app if you don’t need them.`;
+  },
   'odf-mail-merge': (w) => `The file remembers the data source of a mail merge${w.sources?.length ? `, ${listText(w.sources.slice(0, 2).map(q))},` : ''} which can name a database or an address list on the computer it was made on. metaset keeps it; remove the mail merge in the app if you don’t need it.`,
   'odf-encrypted': () => "This file is password-protected, so metaset can't read its text, comments or tracked changes and can't tell whether they name anyone. They stay as they are; the document properties can still be changed.",
   'embedded-custom-xml': (w) => {
@@ -547,6 +584,8 @@ const HIDDEN_LABEL = {
   'odf-objects': 'metadata of embedded objects',
   'odf-author-fields': 'author fields in the text',
   'odf-macros': 'macros',
+  macros: 'macros',
+  'embedded-macros': 'macros of embedded documents',
   'odf-mail-merge': 'mail merge data source',
   'embedded-custom-xml': 'custom XML parts of embedded documents',
   'bad-date': 'unreadable dates',

@@ -1345,6 +1345,7 @@ const onceEach = (found) => {
 // { part, found } (see connLogins).
 function localLinks(pkg, warnings, logins = []) {
   const out = [];
+  const macroRels = new Map(); // -> [part, 'vba' | 'sheet'], kept on pkg.macroRels
   for (const e of pkg.zip.entries) {
     if (APP_PARTS.test(e.name)) {
       // Copies of links the rels parts hold too: not counted twice in the note.
@@ -1426,11 +1427,21 @@ function localLinks(pkg, warnings, logins = []) {
       continue;
     }
     if (!RELS_PARTS.test(e.name)) continue;
+    // A rels part describes the part beside its _rels folder.
+    const dir = e.name.slice(0, e.name.search(/_rels\/[^/]*$/i));
     for (const tag of safeText(pkg, e, warnings).match(relationshipRe()) ?? []) {
       const a = relAttrs(tag);
-      if (a.TargetMode === 'External' && a.Target && isLocalTarget(a.Target)) out.push({ part: e.name, target: a.Target });
+      if (a.TargetMode === 'External') {
+        if (a.Target && isLocalTarget(a.Target)) out.push({ part: e.name, target: a.Target });
+        continue;
+      }
+      // The parts macros live in, for macroWarnings, from this same read.
+      const kind = a.Target ? macroRelKind(tag, a.Type) : null;
+      const key = kind && `${kind} ${dir}${a.Target}`; // each target resolved once
+      if (kind && !macroRels.has(key)) macroRels.set(key, [internalPart(dir, a.Target), kind]);
     }
   }
+  pkg.macroRels = macroRels;
   return out;
 }
 
@@ -1459,6 +1470,22 @@ function embeddedWarnings(pkg, depth, warnings) {
   const unreadKeep = new Set();
   let unreadMore = 0;
   let unreadPropsMore = 0;
+  // Embedded documents with macros: { file, parts (the note keeps the first
+  // EMBED_LIST), count }, also those embedded in them; the copy keeps the macros, except
+  // that Remove everything shortens the local links of macro sheets in a
+  // sheet folder (shortened), as the macros note of the document says.
+  // A package can hold one name twice: such a file is listed once, with the
+  // parts of each copy (addMacroDoc).
+  const macroDocs = [];
+  const addMacroDoc = (f) => {
+    const had = macroDocs.find((x) => x.file === f.file);
+    if (!had) return macroDocs.push(f);
+    had.parts = uniq([...had.parts, ...f.parts]);
+    had.count = Math.max(had.count, f.count, had.parts.length);
+  };
+  let macroMore = 0;
+  let macroSheets = 0;
+  const macroShortened = [];
   const links = localLinks(pkg, warnings, logins).map((l) => ({ ...l, shown: showTarget(l.target) }));
   let ole = 0;
   for (const e of pkg.zip.entries) {
@@ -1514,6 +1541,18 @@ function embeddedWarnings(pkg, depth, warnings) {
     ole += w['embedded-files']?.ole ?? 0;
     for (const l of w['local-file-links']?.links ?? []) links.push({ ...l, part: `${e.name} > ${l.part}` });
     for (const l of w['connection-logins']?.logins ?? []) logins.push({ ...l, part: `${e.name} > ${l.part}`, embedded: true });
+    if (w.macros) {
+      addMacroDoc({ file: e.name, parts: w.macros.parts, count: w.macros.parts.length });
+      macroSheets += w.macros.sheets?.length ?? 0;
+      macroShortened.push(...(w.macros.shortened ?? []).map((p) => `${e.name} > ${p}`));
+    }
+    const deeperMacros = w['embedded-macros'];
+    if (deeperMacros) {
+      for (const f of deeperMacros.files) addMacroDoc({ ...f, file: `${e.name} > ${f.file}` });
+      macroMore += deeperMacros.fileCount - deeperMacros.files.length;
+      macroSheets += deeperMacros.sheets;
+      macroShortened.push(...deeperMacros.shortened.map((p) => `${e.name} > ${p}`));
+    }
     // Its broken parts (already once each), and those of documents embedded
     // in it. Core and app properties alone are written anew when it is cleaned.
     const own = m.warnings.filter((x) => x.type === 'unreadable-part' && !x.embedded);
@@ -1632,6 +1671,25 @@ function embeddedWarnings(pkg, depth, warnings) {
       // For the note of a file this one is embedded in; a password's value
       // stays out.
       logins: logins.map((l) => ({ ...l, found: l.found.map((f) => (f.kind === 'password' ? { kind: f.kind } : f)) })),
+    });
+  }
+  // One note for all embedded documents with macros, naming the first few.
+  if (macroDocs.length) {
+    const files = macroDocs.slice(0, EMBED_LIST).map((f) => ({ ...f, parts: f.parts.slice(0, EMBED_LIST) }));
+    const fileCount = macroDocs.length + macroMore;
+    const listed = files.map((f) => `${f.file} (${f.parts.join(', ')}${f.count > f.parts.length ? ', ...' : ''})`);
+    const where = macroShortened.length === macroSheets ? 'their macro sheets' : `${macroShortened.slice(0, EMBED_LIST).join(', ')}${macroShortened.length > EMBED_LIST ? ', ...' : ''}`;
+    const links = macroShortened.length ? `, except that Remove everything shortens the paths of links to local files in ${where}, as in other sheets` : '';
+    out.push({
+      type: 'embedded-macros',
+      message: `${fileCount === 1 ? '1 embedded document has' : `${fileCount} embedded documents have`} macros: ${listed.join('; ')}${fileCount > listed.length ? '; ...' : ''}; metaset keeps them${links}.`,
+      parts: files.map((f) => f.file),
+      names: [],
+      files,
+      fileCount,
+      count: fileCount,
+      sheets: macroSheets,
+      shortened: macroShortened,
     });
   }
   // One note for all of them, naming the first few: a file can embed
@@ -1941,6 +1999,79 @@ function devmode(d) {
   return { name, size, extra };
 }
 
+// The macros of an Office file: the VBA project of a macro-enabled file
+// (word/vbaProject.bin, and the same in xl/ and ppt/), and the Excel 4.0
+// macro sheets of a workbook (xl/macrosheets/). Their code and comments can
+// name whoever wrote them, and they keep the folders of the files and
+// templates they refer to. A part counts by that name, by the relationship
+// that links it (from the main part, as Office writes it, or any other) or by
+// its own content type in [Content_Types].xml, so a project at another name
+// or folder counts too; each part is listed once. A Default content type
+// counts for no part: Office gives every .bin the VBA type that way, OLE
+// objects and print setups included. The copy keeps them as they are; a note
+// says so, as for the macros of an OpenDocument file. The one change: a macro
+// sheet in a sheet folder (FORMULA_PARTS) is a sheet, so Remove everything
+// (shortenLocalLinks) shortens the local paths of its HYPERLINK formulas as
+// in other sheets; the note says so only for those (shortened), not for one
+// found elsewhere by its relationship or content type.
+const VBA_PARTS = /^(?:word|xl|ppt)\/vbaProject\.bin$/i;
+const MACRO_SHEET_PARTS = /^xl\/macrosheets\/[^/]+\.xml$/i;
+const VBA_REL = /^http:\/\/schemas\.microsoft\.com\/office\/2006\/relationships\/vbaProject$/i;
+const MACRO_SHEET_REL = /^http:\/\/schemas\.microsoft\.com\/office\/2006\/relationships\/xl(?:Intl)?Macrosheet$/i;
+const VBA_TYPE = /^application\/vnd\.ms-office\.vbaProject$/i;
+const MACRO_SHEET_TYPE = /^application\/vnd\.ms-excel\.(?:intl)?macrosheet\+xml$/i;
+
+// 'vba', 'sheet' or null for a relationship's Type (or an Override's
+// ContentType); the tag's own text is checked first, which is cheaper.
+function macroRelKind(tag, type) {
+  if (!/vbaProject|Macrosheet/i.test(tag) || !type) return null;
+  if (VBA_REL.test(type) || VBA_TYPE.test(type)) return 'vba';
+  if (MACRO_SHEET_REL.test(type) || MACRO_SHEET_TYPE.test(type)) return 'sheet';
+  return null;
+}
+
+// The part an internal relationship target (or an Override's PartName)
+// names: backslashes count as slashes, a #fragment or ?query is no part of
+// the name, and a target without a leading / is relative to dir.
+function internalPart(dir, target) {
+  const t = target.replace(/\\/g, '/').replace(/[?#].*$/s, '');
+  return resolveTarget(t.startsWith('/') ? t : `${dir}${t}`);
+}
+
+// Runs after localLinks (from findPeople), which keeps the macro
+// relationships of the rels parts in pkg.macroRels, so no rels part is read twice.
+function macroWarnings(pkg) {
+  const found = new Map(); // lower-case part name -> 'vba' | 'sheet'
+  const add = (name, kind) => {
+    const e = pkg.get(name);
+    if (e && !e.name.endsWith('/') && !found.has(e.name.toLowerCase())) found.set(e.name.toLowerCase(), kind);
+  };
+  for (const e of pkg.zip.entries) {
+    if (VBA_PARTS.test(e.name)) add(e.name, 'vba');
+    else if (MACRO_SHEET_PARTS.test(e.name)) add(e.name, 'sheet');
+  }
+  for (const [name, kind] of pkg.macroRels?.values() ?? []) add(name, kind);
+  const ct = partText(pkg.get('[Content_Types].xml'))?.text ?? '';
+  if (/vbaProject|macrosheet/i.test(ct)) {
+    for (const tag of ct.match(tagRe('Override')) ?? []) {
+      if (!/vbaProject|macrosheet/i.test(tag)) continue;
+      const a = relAttrs(tag);
+      const kind = macroRelKind(tag, a.ContentType);
+      if (kind && a.PartName) add(internalPart('', a.PartName), kind);
+    }
+  }
+  if (!found.size) return [];
+  const parts = pkg.zip.entries.filter((e) => found.has(e.name.toLowerCase()) && pkg.get(e.name) === e).map((e) => e.name);
+  const vba = parts.filter((p) => found.get(p.toLowerCase()) === 'vba');
+  const sheets = parts.filter((p) => found.get(p.toLowerCase()) === 'sheet');
+  const sheetText = sheets.length === 1 ? 'an Excel 4.0 macro sheet' : 'Excel 4.0 macro sheets';
+  const what = vba.length && sheets.length ? `VBA and ${sheetText}` : vba.length ? 'VBA' : sheetText;
+  const shortened = sheets.filter((p) => FORMULA_PARTS.test(p));
+  const where = shortened.length === sheets.length ? 'macro sheets' : shortened.join(', ');
+  const links = shortened.length ? `, except that Remove everything shortens the paths of links to local files in ${where}, as in other sheets` : '';
+  return [{ type: 'macros', message: `The file has macros (${what}); metaset keeps them${links}.`, parts, vba, sheets, shortened, names: [], count: parts.length }];
+}
+
 function printerWarnings(pkg) {
   const parts = [];
   const printers = [];
@@ -2049,6 +2180,7 @@ export function readOfficeMetadata(bytes, { depth = 0 } = {}) {
   pushAll(warnings, refreshedByWarnings(pkg, warnings));
   pushAll(warnings, printerWarnings(pkg));
   pushAll(warnings, generatorWarnings(pkg, warnings));
+  pushAll(warnings, macroWarnings(pkg));
   return {
     kind,
     core,
