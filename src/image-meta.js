@@ -12,6 +12,7 @@
 //   jpegMetadata(bytes) -> ['EXIF', 'XMP', ...]  what a JPEG carries ([] if none)
 //   stripJpeg(bytes)    -> Uint8Array | null     without it; null: nothing to
 //                                                remove, or not a JPEG we can walk
+//   jpegEnd(bytes)      -> where the JPEG ends, or -1
 //   jpxMetadata(bytes), stripJpx(bytes)          the same for JPEG 2000
 //   pngMetadata(bytes), stripPng(bytes)          the same for PNG (whole chunks
 //                                                go; only a kept Orientation
@@ -236,6 +237,10 @@ function markC2pa(d, parts) {
 // Bytes after the end of the picture that are more than line breaks: phones
 // append a second picture there (a depth or gain map) with its own EXIF.
 const trailing = (d, end) => d.subarray(end).some((b) => b !== 0x0a && b !== 0x0d && b !== 0x20 && b !== 0x09 && b !== 0x00);
+
+// Where the JPEG at the start of d ends (after its end marker), or -1 when
+// it does not walk: for a JPEG inline in a PDF page, whose length nothing gives.
+export const jpegEnd = (d) => walkJpeg(d)?.end ?? -1;
 
 export function jpegMetadata(d) {
   const w = walkJpeg(d);
@@ -509,10 +514,17 @@ function walkWebp(d) {
 
 // The TIFF block of an EXIF chunk (some writers start it with "Exif\0\0").
 const webpTiff = (d, a, b) => (latin(d, a + 8, 6) === 'Exif\0\0' ? d.subarray(a + 14, b) : d.subarray(a + 8, b));
-const webpKind = (d, [a, b, t, cut]) => (t === 'EXIF' && !cut && orientationOnly(webpTiff(d, a, b)) ? null : WEBP_DROP[t] ?? null);
+// (A WebP may hold one EXIF chunk, and viewers read the first: any later one
+// is marked and goes whole, even with only an Orientation, as in a PNG.)
+const webpKind = (d, [a, b, t, cut, later]) => (t === 'EXIF' && !cut && !later && orientationOnly(webpTiff(d, a, b)) ? null : WEBP_DROP[t] ?? null);
+function walkWebpExif(d) {
+  const w = walkWebp(d);
+  if (w) w.parts.filter(([, , t]) => t === 'EXIF').slice(1).forEach((x) => { x[4] = true; });
+  return w;
+}
 
 export function webpMetadata(d) {
-  const w = walkWebp(d);
+  const w = walkWebpExif(d);
   if (!w) return [];
   const kinds = new Set(w.parts.map((x) => webpKind(d, x)).filter(Boolean));
   if (trailing(d, w.end)) kinds.add('appended data');
@@ -520,7 +532,7 @@ export function webpMetadata(d) {
 }
 
 export function stripWebp(d) {
-  const w = walkWebp(d);
+  const w = walkWebpExif(d);
   if (!w) return null;
   if (w.parts.every((x) => !webpKind(d, x)) && !trailing(d, w.end)) return null;
   const pieces = [];
@@ -535,7 +547,7 @@ export function stripWebp(d) {
       if (size % 2 === 1) pieces.push(new Uint8Array(1));
       exif ||= t === 'EXIF';
       xmp ||= t === 'XMP ';
-    } else if (t === 'EXIF' && !x[3]) {
+    } else if (t === 'EXIF' && !x[3] && !x[4]) {
       const v = orientation(webpTiff(d, a, b));
       if (v) {
         const tiff = orientationTiff(v);
@@ -653,8 +665,9 @@ export function stripGif(d) {
 // isUnreadableTiff tells those apart, so the caller can say so.
 const TIFF_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4 };
 // DocumentName, ImageDescription, Make, Model, PageName, Software, DateTime,
-// Artist, HostComputer, Copyright, and Windows' XPTitle to XPSubject.
-const TIFF_TEXT = new Set([269, 270, 271, 272, 285, 305, 306, 315, 316, 33432, 0x9c9b, 0x9c9c, 0x9c9d, 0x9c9e, 0x9c9f]);
+// Artist, HostComputer, OPI ImageID (the path of the original picture),
+// Copyright, and Windows' XPTitle to XPSubject.
+const TIFF_TEXT = new Set([269, 270, 271, 272, 285, 305, 306, 315, 316, 32781, 33432, 0x9c9b, 0x9c9c, 0x9c9d, 0x9c9e, 0x9c9f]);
 // DNG tags that name the camera or the raw file the picture was made from:
 // UniqueCameraModel, LocalizedCameraModel, CameraSerialNumber, RawDataUniqueID,
 // DNGPrivateData (a copy of the maker note), OriginalRawFileName and

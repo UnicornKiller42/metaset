@@ -15,9 +15,9 @@
 //
 // The shape follows readOfficeMetadata().warnings so the UI can render both.
 
-import { PDFDict, PDFName, PDFRef, PDFStream, PDFString } from './objects.js';
+import { Lexer, PDFDict, PDFName, PDFRef, PDFStream, PDFString, bytesToBinary, parseValue } from './objects.js';
 import { decodeText, parsePdfDate, partsToIso } from './text.js';
-import { imageCodec, imageDataMetadata, stripImageData } from './image-meta.js';
+import { imageCodec, imageDataMetadata, jpegEnd, stripImageData } from './image-meta.js';
 import { isLimitError } from './document.js';
 import { isHfsPath, isLocalTarget, removeAllDoes, pointsTo, shortKind, showTarget } from './local-paths.js';
 
@@ -63,6 +63,210 @@ export function imagePayload(doc, s) {
     if (isLimitError(err)) throw err;
     return null;
   }
+}
+
+// JPEG pictures inline in a content stream (BI, the image's dictionary, ID,
+// the data, EI). ReportLab's drawInlineImage puts a JPEG file there as it
+// is, EXIF and all: BI /W 1 /H 1 /BPC 8 /CS /DeviceRGB /F [/A85 /DCT] ID.
+// cleanInline(doc, content) -> { found: [{ kinds, left }], out, unchecked }: found
+// has an entry for each such picture with metadata (kinds), and what
+// cleaning leaves of it (left); out is the content with those pictures
+// cleaned, each written again under the filters it had (/DCT alone, or
+// under /A85 or /AHx), or null when nothing changes; unchecked is true
+// when the walk stopped before inline images it didn't look at. Everything else stays
+// byte for byte. An unfiltered image's data is as long as its size says,
+// ceil(W * BPC * colours / 8) * H, when white space and EI follow and no EI
+// before them could be taken for the end. The walk stops at an inline image
+// whose data it can't measure (another filter and no /L): what follows
+// could be read wrongly. Then the list's unchecked is true when another BI
+// follows, so a note can say those images were not checked.
+// ASCII85 data ends at its first ~, and readers allow white space before
+// the > after it: ReportLab writes ~ and > on two lines when its lines of
+// 60 break between them. ASCIIHex data ends at its first >.
+const INLINE_FILTERS = { A85: 'A85', ASCII85Decode: 'A85', AHx: 'AHx', ASCIIHexDecode: 'AHx', DCT: 'DCT', DCTDecode: 'DCT' };
+const isWhite = (c) => c === 0 || c === 9 || c === 10 || c === 12 || c === 13 || c === 32;
+const ENDS_EI = new Set([...'()<>[]{}/%'].map((c) => c.charCodeAt(0)));
+const hasBI = (d) => {
+  for (let i = d.indexOf(0x42); i >= 0; i = d.indexOf(0x42, i + 1)) if (d[i + 1] === 0x49) return true;
+  return false;
+};
+// BI as a word somewhere from `from` on.
+const isEdge = (c) => c === undefined || isWhite(c) || ENDS_EI.has(c);
+function moreBI(d, from) {
+  for (let i = d.indexOf(0x42, from); i >= 0; i = d.indexOf(0x42, i + 1)) {
+    if (d[i + 1] === 0x49 && (i === 0 || isEdge(d[i - 1])) && isEdge(d[i + 2])) return true;
+  }
+  return false;
+}
+// The data length of an unfiltered inline image, or -1 when its size or
+// colour space (one named in the resources, say) doesn't give it.
+const COLOURS = { G: 1, DeviceGray: 1, RGB: 3, DeviceRGB: 3, CMYK: 4, DeviceCMYK: 4 };
+function rawLength(dict) {
+  const get = (a, b) => dict.get(a) ?? dict.get(b);
+  const w = get('W', 'Width');
+  const h = get('H', 'Height');
+  const mask = get('IM', 'ImageMask') === true;
+  const bpc = get('BPC', 'BitsPerComponent') ?? (mask ? 1 : undefined);
+  const cs = get('CS', 'ColorSpace');
+  let colours = 1;
+  if (!mask) {
+    if (cs instanceof PDFName) colours = COLOURS[cs.name];
+    else if (Array.isArray(cs) && cs[0] instanceof PDFName && (cs[0].name === 'I' || cs[0].name === 'Indexed')) colours = 1;
+    else return -1;
+  }
+  if (!colours || !Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || ![1, 2, 4, 8, 16].includes(bpc) || (mask && bpc !== 1)) return -1;
+  return Math.ceil((w * bpc * colours) / 8) * h;
+}
+function inlineJpegs(content) {
+  const out = [];
+  out.unchecked = false;
+  if (!hasBI(content)) return out;
+  const lx = new Lexer(content);
+  let from = 0;
+  const stop = () => {
+    out.unchecked = moreBI(content, from);
+    return out;
+  };
+  for (;;) {
+    const tk = lx.next();
+    if (tk.t === 'eof') return out;
+    if (tk.t !== 'kw' || tk.v !== 'BI') continue;
+    from = lx.pos;
+    const dict = new Map();
+    for (;;) {
+      const k = lx.next();
+      if (k.t === 'kw' && k.v === 'ID') break;
+      if (k.t !== 'name') return stop();
+      try {
+        dict.set(k.v, parseValue(lx));
+      } catch {
+        return stop();
+      }
+    }
+    // One white-space character after ID, then the data. JPEG bytes as they
+    // are may follow \r\n: readers take the \n as data, and pdf.js's DCT
+    // decoder skips to the JPEG's start (FF D8), so here the JPEG starts there.
+    if (!isWhite(content[lx.pos])) return stop();
+    let start = lx.pos + 1;
+    const f = dict.get('F') ?? dict.get('Filter');
+    const filters = (Array.isArray(f) ? f : f == null ? [] : [f]).map((x) => (x instanceof PDFName ? INLINE_FILTERS[x.name] ?? x.name : null));
+    if (filters.length === 1 && filters[0] === 'DCT' && content[lx.pos] === 13 && content[start] === 10 && content[start + 1] === 0xff && content[start + 2] === 0xd8) start++;
+    const length = dict.get('L') ?? dict.get('Length');
+    let end = -1;
+    let mark = -1;
+    if (filters[0] === 'A85') {
+      mark = content.indexOf(0x7e, start);
+      let e = mark + 1;
+      while (mark >= 0 && e < content.length && isWhite(content[e])) e++;
+      if (mark < 0 || content[e] !== 0x3e) return stop();
+      end = e + 1;
+    } else if (filters[0] === 'AHx') {
+      mark = content.indexOf(0x3e, start);
+      end = mark < 0 ? -1 : mark + 1;
+    } else if (typeof length === 'number') end = start + length;
+    else if (filters.length === 1 && filters[0] === 'DCT') {
+      const e = jpegEnd(content.subarray(start));
+      end = e < 0 ? -1 : start + e;
+    } else if (!filters.length) {
+      const n = rawLength(dict);
+      end = n < 0 || !isWhite(content[start + n]) ? -1 : start + n;
+    }
+    if (end < start || end > content.length) return stop();
+    // EI, after any white space, then white space, a delimiter or the end.
+    let p = end;
+    while (p < content.length && isWhite(content[p])) p++;
+    if (content[p] !== 0x45 || content[p + 1] !== 0x49 || !isEdge(content[p + 2])) return stop();
+    // A length worked out from the size: no EI before that one may end in
+    // white space or a delimiter, as a reader that looks for EI would stop there.
+    if (!filters.length && typeof length !== 'number') {
+      for (let q = content.indexOf(0x45, start); q >= 0 && q < p; q = content.indexOf(0x45, q + 1)) {
+        if (content[q + 1] === 0x49 && isEdge(content[q + 2])) return stop();
+      }
+    }
+    lx.pos = p + 2;
+    if (filters.at(-1) === 'DCT' && filters.slice(0, -1).every((x) => x === 'A85' || x === 'AHx') && typeof length !== 'number') out.push({ start, end, mark, filters });
+  }
+}
+
+function encodeA85(b) {
+  let s = '';
+  for (let i = 0; i < b.length; i += 4) {
+    const k = Math.min(4, b.length - i);
+    let n = 0;
+    for (let j = 0; j < 4; j++) n = n * 256 + (j < k ? b[i + j] : 0);
+    if (n === 0 && k === 4) {
+      s += 'z';
+      continue;
+    }
+    const d = [];
+    for (let j = 0; j < 5; j++) {
+      d.unshift(String.fromCharCode(33 + (n % 85)));
+      n = Math.floor(n / 85);
+    }
+    s += d.join('').slice(0, k + 1);
+  }
+  return `${s}~>`;
+}
+const encodeAHx = (b) => `${Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')}>`;
+const latinBytes = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+
+// Where the first filter's decoder stops reading: ASCII85 at its first ~,
+// ASCIIHex at its first >.
+const decoderStop = (content, x) => (x.filters[0] === 'A85' ? content.indexOf(0x7e, x.start) : x.filters[0] === 'AHx' ? content.indexOf(0x3e, x.start) : -1);
+
+export function cleanInline(doc, content) {
+  const found = [];
+  const pieces = [];
+  const images = inlineJpegs(content);
+  const { unchecked } = images;
+  let at = 0;
+  for (const x of images) {
+    const wrap = x.filters.slice(0, -1);
+    // The decoder and the walk must agree on where the data ends, or the
+    // copy would lose or repeat what lies between: then nothing changes.
+    if (wrap.length && decoderStop(content, x) !== x.mark) return { found, out: null, unchecked };
+    let jpeg;
+    try {
+      jpeg = wrap.length
+        ? doc.decodeStream(new PDFStream(new PDFDict(new Map([['Filter', wrap.map((n) => new PDFName(n))]])), content.subarray(x.start, x.end)))
+        : content.subarray(x.start, x.end);
+    } catch (err) {
+      if (isLimitError(err)) throw err;
+      continue;
+    }
+    const kinds = imageDataMetadata('jpeg', jpeg);
+    if (!kinds.length) continue;
+    const clean = stripImageData('jpeg', jpeg);
+    found.push({ kinds, left: clean ? imageDataMetadata('jpeg', clean) : kinds });
+    if (!clean) continue;
+    let data = clean;
+    for (const n of [...wrap].reverse()) data = latinBytes(n === 'A85' ? encodeA85(data) : encodeAHx(data));
+    pieces.push(content.subarray(at, x.start), data);
+    at = x.end;
+  }
+  if (!pieces.length) return { found, out: null, unchecked };
+  pieces.push(content.subarray(at));
+  const out = new Uint8Array(pieces.reduce((n, b) => n + b.length, 0));
+  let o = 0;
+  for (const b of pieces) {
+    out.set(b, o);
+    o += b.length;
+  }
+  return { found, out: sameAround(content, images, out) ? out : null, unchecked };
+}
+
+// The new content, walked again, must hold the same inline images, with
+// the same bytes before, between and after them (the EI included) as the
+// original.
+const sameBytes = (a, b) => a.length === b.length && a.every((c, i) => c === b[i]);
+function sameAround(content, images, out) {
+  const again = inlineJpegs(out);
+  if (again.length !== images.length) return false;
+  for (let i = 0; i <= images.length; i++) {
+    const gap = (list, d) => d.subarray(i ? list[i - 1].end : 0, i < list.length ? list[i].start : d.length);
+    if (!sameBytes(gap(images, content), gap(again, out))) return false;
+  }
+  return true;
 }
 
 const uniq = (a) => [...new Set(a.filter((x) => x != null && x !== ''))];
@@ -370,8 +574,48 @@ function webCaptureFindings(doc, catalog) {
   return { urls: uniq(urls), dates: uniq(dates).sort() };
 }
 
+// The XMP packet of an XFA form (/AcroForm /XFA). Designer and LiveCycle
+// write the form's XML as packets, often as an array of names and streams
+// ([(preamble) s (template) s (xmpmeta) s ...]), one of them an
+// <x:xmpmeta> copy of the document's XMP. A packet is known by its root
+// element, not its name; an XML declaration, comments, other processing
+// instructions and white space may come before it. { drop, kept, whole,
+// unreadable }: drop, the indexes in the array of each xmpmeta packet's
+// name and stream; kept, how many packets hold XMP that can't be taken
+// out alone (XFA as one stream, whole, or XMP inside another packet);
+// unreadable, how many packets couldn't be decoded, copied as they are.
+// null when the form has none of these.
+const XFA_XMP_ROOT = /^(?:\xef\xbb\xbf)?(?:\s|<\?(?:[^?]|\?(?!>))*\?>|<!--(?:[^-]|-(?!->))*-->)*<(?:[\w.-]+:)?xmpmeta[\s>/]/;
+const XFA_XMP_ANY = /<(?:[\w.-]+:)?xmpmeta[\s>/]/;
+export function xfaXmp(doc, catalog) {
+  const form = doc.resolve(catalog.get('AcroForm'));
+  const xfa = form instanceof PDFDict ? doc.resolve(form.get('XFA')) : null;
+  let unreadable = 0;
+  const text = (v) => {
+    const s = doc.resolve(v);
+    if (!(s instanceof PDFStream)) return '';
+    try {
+      return bytesToBinary(doc.decodeStream(s));
+    } catch {
+      unreadable++; // unreadable or too large: copied as it is
+      return '';
+    }
+  };
+  const drop = new Set();
+  let kept = 0;
+  const whole = !Array.isArray(xfa);
+  if (!whole) {
+    for (let i = 0; i + 1 < xfa.length && i < MAX_NODES; i += 2) {
+      const t = text(xfa[i + 1]);
+      if (XFA_XMP_ROOT.test(t)) drop.add(i).add(i + 1);
+      else if (XFA_XMP_ANY.test(t)) kept++;
+    }
+  } else if (XFA_XMP_ANY.test(text(xfa))) kept++;
+  return drop.size || kept || unreadable ? { drop, kept, whole, unreadable } : null;
+}
+
 // Every page dictionary, in order, with a guard against loops.
-function pageDicts(doc, catalog) {
+export function pageDicts(doc, catalog) {
   const out = [];
   const seen = new Set();
   const walk = (node, depth) => {
@@ -556,7 +800,9 @@ function countOtherScripts(doc, catalog, pages) {
 // figures: forms with pdfTeX's /PTEX.* keys, figureNames: the authors in
 // their /PTEX.InfoDict, figureFiles: their /PTEX.FileName, fontXmp: fonts
 // with an XMP packet on the font, its descriptor or its font file,
-// appearanceXmp: annotations with one on an appearance stream }. The
+// appearanceXmp: annotations with one on an appearance stream, unchecked:
+// content streams whose inline images after an unreadable one were not
+// looked at }. The
 // resources of annotation appearances are walked as a page's are.
 function imageFindings(doc, pages) {
   const found = new Set();
@@ -567,6 +813,7 @@ function imageFindings(doc, pages) {
   const figureNames = [];
   const figureFiles = [];
   const camera = new Set();
+  const unchecked = new Set();
   const kinds = new Set();
   const kept = new Set();
   const keptKinds = new Set();
@@ -587,6 +834,27 @@ function imageFindings(doc, pages) {
     }
     camera.add(id);
     for (const x of k) kinds.add(x);
+  };
+  // JPEG pictures inline in a content stream, each counted on its own.
+  const inlineIn = (s, id) => {
+    let data;
+    try {
+      data = doc.decodeStream(s);
+    } catch {
+      return; // unreadable or too large: copied as it is
+    }
+    const r = cleanInline(doc, data);
+    if (r.unchecked) unchecked.add(id);
+    r.found.forEach(({ kinds: k, left }, i) => {
+      const key = `${id}#inline${i}`;
+      if (left.length) {
+        kept.add(key);
+        for (const x of left) keptKinds.add(x);
+        if (left.length === k.length) return;
+      }
+      camera.add(key);
+      for (const x of k) kinds.add(x);
+    });
   };
   const hasXmp = (d) => {
     d = doc.resolve(d);
@@ -639,6 +907,7 @@ function imageFindings(doc, pages) {
           if (info instanceof PDFDict) figureNames.push(textOf(doc, info.get('Author')));
           figureFiles.push(textOf(doc, s.dict.get('PTEX.FileName')));
         }
+        inlineIn(s, id ?? `${camera.size}#direct`);
         visitResources(s.dict.get('Resources'), depth + 1);
       }
     }
@@ -658,6 +927,7 @@ function imageFindings(doc, pages) {
         const st = doc.resolve(ref);
         if (!(st instanceof PDFStream)) continue;
         if (hasXmp(st)) appearances.add(id);
+        if (st.dict.nameOf('Subtype') === 'Form') inlineIn(st, sid ?? `${id}#${k}`);
         visitResources(st.dict.get('Resources'), 1);
       }
     }
@@ -670,7 +940,16 @@ function imageFindings(doc, pages) {
     return null;
   };
   let budget = MAX_NODES;
-  for (const p of pages) {
+  for (const [n, p] of pages.entries()) {
+    const c = p.get('Contents');
+    const list = doc.resolve(c);
+    (Array.isArray(list) ? list : [c]).forEach((r, i) => {
+      const sid = r instanceof PDFRef ? r.key : null;
+      if (sid && seen.has(sid)) return;
+      if (sid) seen.add(sid);
+      const st = doc.resolve(r);
+      if (st instanceof PDFStream) inlineIn(st, sid ?? `${n}#contents${i}`);
+    });
     visitResources(resourcesOf(p), 0);
     const thumb = p.get('Thumb');
     const t = doc.resolve(thumb);
@@ -685,7 +964,7 @@ function imageFindings(doc, pages) {
   }
   return {
     xmp: found.size, formXmp: forms.size, camera: camera.size, kinds: [...kinds].sort(), kept: kept.size, keptKinds: [...keptKinds].sort(), figures: figures.size, figureNames: uniq(figureNames), figureFiles: uniq(figureFiles),
-    fontXmp: fonts.size, appearanceXmp: appearances.size,
+    fontXmp: fonts.size, appearanceXmp: appearances.size, unchecked: unchecked.size,
   };
 }
 
@@ -869,9 +1148,19 @@ export function pdfWarnings(doc) {
   const ocgList = ocProps instanceof PDFDict ? doc.resolve(ocProps.get('OCGs')) : null;
   const layerApps = [];
   let nLayers = 0;
+  // The people, job titles or organisations a layer is meant for (/Usage
+  // /User /Name, one text or an array; kept unless Remove everything).
+  const layerUsers = [];
+  let nUserLayers = 0;
   for (const ref of Array.isArray(ocgList) ? ocgList.slice(0, MAX_NODES) : []) {
     const ocg = doc.resolve(ref);
     const usage = ocg instanceof PDFDict ? doc.resolve(ocg.get('Usage')) : null;
+    const user = usage instanceof PDFDict ? doc.resolve(usage.get('User')) : null;
+    if (user instanceof PDFDict) {
+      nUserLayers++;
+      const name = doc.resolve(user.get('Name'));
+      for (const n of Array.isArray(name) ? name.slice(0, MAX_NODES) : [name]) layerUsers.push(textOf(doc, n));
+    }
     const info = usage instanceof PDFDict ? doc.resolve(usage.get('CreatorInfo')) : null;
     if (!(info instanceof PDFDict)) continue;
     nLayers++;
@@ -885,6 +1174,51 @@ export function pdfWarnings(doc) {
       names,
       count: nLayers,
       dropped: true,
+    });
+  }
+
+  if (nUserLayers) {
+    const names = uniq(layerUsers);
+    const one = nUserLayers === 1;
+    // A /User with no usable /Name is still an entry, and still goes.
+    const what = names.length ? `${nUserLayers} layer${one ? ' names' : 's name'} the people or organisation`
+      : `${nUserLayers} layer${one ? ' has an entry' : 's have entries'} for the people or organisation`;
+    warnings.push({
+      type: 'layer-users',
+      message: `${what} ${one ? 'it is' : 'they are'} meant for (/Usage /User)${names.length ? '' : ', without a name'}; "Remove everything" leaves this out and keeps the layers.`,
+      names,
+      count: nUserLayers,
+    });
+  }
+
+  // ---- the XMP packet of an XFA form: dropped on save when it is a
+  // packet of its own; XMP inside another packet or in XFA written as one
+  // stream is kept, and so are packets that couldn't be read. One note for
+  // each, so neither says the wrong thing about the other.
+  const xfa = xfaXmp(doc, catalog);
+  if (xfa?.drop.size) {
+    const n = xfa.drop.size / 2;
+    warnings.push({
+      type: 'xfa-xmp',
+      message: `The form's XFA data has ${n === 1 ? 'its own XMP metadata packet' : `${n} XMP metadata packets`}; metaset leaves ${n === 1 ? 'it' : 'them'} out of the new copy.`,
+      names: [],
+      count: n,
+      dropped: true,
+    });
+  }
+  if (xfa && (xfa.kept || xfa.unreadable)) {
+    const parts = [];
+    if (xfa.kept) parts.push("holds XMP metadata that metaset can't take out without rewriting the form; it is copied as it is");
+    if (xfa.unreadable) parts.push(`has ${xfa.unreadable === 1 ? 'a packet' : `${xfa.unreadable} packets`} that couldn't be read, copied as ${xfa.unreadable === 1 ? 'it is' : 'they are'}`);
+    warnings.push({
+      type: 'xfa-xmp-kept',
+      message: `The form's XFA data ${parts.join(', and ')}.`,
+      names: [],
+      count: xfa.kept,
+      unreadable: xfa.unreadable,
+      whole: xfa.whole,
+      also: xfa.drop.size > 0,
+      dropped: false,
     });
   }
 
@@ -968,6 +1302,17 @@ export function pdfWarnings(doc) {
       names: [],
       count: nKept,
       kinds: images.keptKinds,
+    });
+  }
+
+  // ---- inline images after one the walk can't read (kept as they are)
+  const nUnchecked = images.unchecked;
+  if (nUnchecked) {
+    warnings.push({
+      type: 'inline-images-unchecked',
+      message: `${nUnchecked === 1 ? '1 page content or drawing has' : `${nUnchecked} page contents or drawings have`} an inline image metaset can't read; inline images after the first unreadable one were not checked for camera or editing data and are copied as they are.`,
+      names: [],
+      count: nUnchecked,
     });
   }
 

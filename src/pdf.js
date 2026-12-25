@@ -24,7 +24,7 @@ import {
 import { DATE_STYLES, decodeText, encodeText, isOddPdfDate, parsePdfDate, partsToIso, partsToPdf, toDateParts } from './text.js';
 import { buildXmp, decodeXmpBytes, parseXmp, uuid } from './xmp.js';
 import { markFresh } from './verify.js';
-import { FILESPEC_KEYS, MARKUP, PATH_ACTIONS, imagePayload, isLocalPdfPath, pdfWarnings, shortWinArgs, unquote } from './pdf-warnings.js';
+import { FILESPEC_KEYS, MARKUP, PATH_ACTIONS, cleanInline, imagePayload, isLocalPdfPath, pageDicts, pdfWarnings, shortWinArgs, unquote, xfaXmp } from './pdf-warnings.js';
 import { isLocalTarget, shortTarget } from './local-paths.js';
 import { stripImageData } from './image-meta.js';
 
@@ -794,6 +794,7 @@ const randomHex = (n) => {
  *                          // LuaTeX copy from an included PDF figure, and the
  *                          // EXIF, XMP, Photoshop and comment segments inside
  *                          // JPEG images (XML and UUID boxes in JPEG 2000)
+ *                          // and the xmpmeta packet of an XFA form
  *   keepPieceInfo: false,  // keep /PieceInfo (app private data, e.g. Illustrator's
  *                          // editing copy) and /LastModified on pages and forms,
  *                          // the file links of placed images and forms
@@ -983,12 +984,18 @@ export function writeMetadata(bytes, changes = {}) {
 
   // Layers (optional content groups, in /OCProperties /OCGs or marked
   // /Type /OCG where content uses them): /Usage /CreatorInfo names the app
-  // and version that made each one. It goes with the app private data; the
-  // rest of /Usage (Print, View, Export...) says how the layer shows.
+  // and version that made each one. It goes with the app private data;
+  // /Usage /User, the people or organisation a layer is meant for, goes
+  // with Remove everything. The rest of /Usage (Print, View, Export...)
+  // says how the layer shows, and the layer's /Name is what readers show.
   const ocProps = doc.resolve(catalog.get('OCProperties'));
   const ocgList = ocProps instanceof PDFDict ? doc.resolve(ocProps.get('OCGs')) : null;
   const ocgs = new Set(Array.isArray(ocgList) ? ocgList.map((g) => doc.resolve(g)) : []);
   const isOCG = (d) => ocgs.has(d) || isName(d.get('Type'), 'OCG');
+  // An XFA form's xmpmeta packet, a copy of the document's XMP: it goes
+  // with the other nested XMP, its name with it; the other packets stay.
+  const acroForm = doc.resolve(catalog.get('AcroForm'));
+  const xfaDrop = keepNestedXmp ? null : xfaXmp(doc, catalog)?.drop;
 
   // ---- objects reachable from the new catalog
   const dropped = new Set();
@@ -1162,7 +1169,17 @@ export function writeMetadata(bytes, changes = {}) {
   // references it makes. xobject: v is the dictionary of an image or form
   // XObject.
   const queue = [];
-  const prune = (v, depth = 0, xobject = false) => {
+  // Page content streams, where a JPEG picture can sit inline (form
+  // XObjects are content streams too, known by their /Subtype).
+  const contentKeys = new Set();
+  if (!keepNestedXmp) {
+    for (const p of pageDicts(doc, catalog)) {
+      const c = p.get('Contents');
+      const list = doc.resolve(c);
+      for (const r of Array.isArray(list) ? list : [c]) if (r instanceof PDFRef) contentKeys.add(r.key);
+    }
+  }
+  const prune = (v, depth = 0, xobject = false, content = false) => {
     if (depth > 256) throw new PDFError('object graph too deep');
     if (v instanceof PDFRef) {
       if (dropped.has(v.key) || v.key === rootKey) return v;
@@ -1188,6 +1205,10 @@ export function writeMetadata(bytes, changes = {}) {
           continue;
         }
         if (k === 'Metadata' && !keepNestedXmp) continue;
+        if (k === 'XFA' && v === acroForm && xfaDrop?.size) {
+          out.set(k, prune(doc.resolve(x).filter((_, i) => !xfaDrop.has(i)), depth + 1));
+          continue;
+        }
         // pdfTeX/LuaTeX: an included PDF figure's own Info and file name
         if (k.startsWith('PTEX.') && !keepNestedXmp) continue;
         if ((k === 'PieceInfo' || k === 'LastModified') && !keepPieceInfo) continue;
@@ -1199,10 +1220,11 @@ export function writeMetadata(bytes, changes = {}) {
         // Links to the files an image or form was placed from (OPI, reference
         // XObjects, Web Capture IDs): not drawn, often a folder path.
         if (xobject && (k === 'OPI' || k === 'Ref' || k === 'ID') && !keepPieceInfo) continue;
-        if (k === 'Usage' && !keepPieceInfo && isOCG(v)) {
+        if (k === 'Usage' && (!keepPieceInfo || removeAll) && isOCG(v)) {
           const usage = doc.resolve(x);
           if (usage instanceof PDFDict) {
-            const kept = new PDFDict(new Map([...usage.map].filter(([key]) => key !== 'CreatorInfo')));
+            const gone = (key) => (key === 'CreatorInfo' && !keepPieceInfo) || (key === 'User' && removeAll);
+            const kept = new PDFDict(new Map([...usage.map].filter(([key]) => !gone(key))));
             if (kept.keys().length) out.set(k, prune(kept, depth + 1));
             continue;
           }
@@ -1271,6 +1293,21 @@ export function writeMetadata(bytes, changes = {}) {
             if (pic.parms != null) map.set('DecodeParms', pic.parms);
           }
         }
+        // JPEG pictures inline in a content stream: the content is written
+        // unfiltered when one of them loses something, else copied as it is.
+        if (content || sub === 'Form') {
+          let decoded = null;
+          try {
+            decoded = doc.decodeStream(v);
+          } catch {
+            decoded = null; // unreadable or too large: copied as it is
+          }
+          const inline = decoded ? cleanInline(doc, decoded).out : null;
+          if (inline) {
+            data = inline;
+            for (const k of ['Filter', 'DecodeParms', 'DP', 'DL']) map.delete(k);
+          }
+        }
       }
       const d = prune(new PDFDict(map), depth + 1, sub === 'Image' || sub === 'Form');
       d.set('Length', data.length);
@@ -1318,7 +1355,7 @@ export function writeMetadata(bytes, changes = {}) {
   // with 100,000 objects would take seconds.
   for (let qi = 0; qi < queue.length; qi++) {
     const [key, target] = queue[qi];
-    values.set(key, prune(target));
+    values.set(key, prune(target, 0, false, contentKeys.has(key)));
   }
 
   let infoNum = null;

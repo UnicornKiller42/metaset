@@ -11,7 +11,9 @@ export class UnsupportedError extends Error {}
 export class OfficeComingSoon extends Error {}
 export class CutOffError extends Error {}
 
-const OFFICE_EXT = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
+// Add-ins (.xlam, .ppam) are a workbook or presentation like the others,
+// whose main part has the add-in content type.
+const OFFICE_EXT = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|xlam|pptx|pptm|potx|potm|ppsx|ppsm|ppam)$/i;
 const OFFICE_KIND = (name) => {
   const e = (/\.(\w+)$/.exec(name)?.[1] ?? '').toLowerCase();
   if (e.startsWith('d')) return 'docx';
@@ -539,6 +541,29 @@ const PDF_TEXT = {
       ? `This PDF keeps Web Capture data from Acrobat, with the ${plural(w.count, 'web address', '# web addresses')} it was made from${list}${dated ? `,${dated}` : ''}. metaset leaves this out of the new copy.`
       : `This PDF keeps Web Capture data from Acrobat, which can name the web pages it was made from and when. metaset leaves this out of the new copy.`;
   },
+  // A /User with no usable /Name still says the layer is meant for someone.
+  'layer-users': (w) => {
+    const names = namesOf(w);
+    const what = names
+      ? `${plural(w.count, 'A layer in this PDF names', '# layers in this PDF name')} the people or organisation ${plural(w.count, 'it is', 'they are')} meant for: ${names}`
+      : `${plural(w.count, 'A layer in this PDF has an entry', '# layers in this PDF have entries')} for the people or organisation ${plural(w.count, 'it is', 'they are')} meant for, without a name`;
+    return `${what}. “Remove everything” leaves this out and keeps the layers and their names.`;
+  },
+  'xfa-xmp': (w) => `The form in this PDF (XFA) keeps its own copy of the XMP metadata${w.count > 1 ? ` (${w.count} packets)` : ''}, which can name a person, an editing app and dates. metaset leaves this out of the new copy and keeps the form.`,
+  // XMP the form keeps (inside another packet, or XFA written as one
+  // stream) and packets that couldn't be read; w.also: an xmpmeta packet
+  // was left out, and has its own note.
+  'xfa-xmp-kept': (w) => {
+    const out = [];
+    if (w.count) {
+      const where = w.whole ? 'The form in this PDF (XFA) is written as one piece that holds'
+        : `${plural(w.count, 'Another part of the form', '# other parts of the form')} in this PDF (XFA) ${w.also ? 'also ' : ''}${plural(w.count, 'holds', 'hold')}`;
+      out.push(`${where} a copy of the XMP metadata, which can name a person, an editing app and dates. metaset can't take it out without rewriting the form, so it stays in the new copy.`);
+    }
+    if (w.unreadable) out.push(`${plural(w.unreadable, 'An XFA packet of the form', '# XFA packets of the form')} couldn't be read, so metaset couldn't check ${plural(w.unreadable, 'it', 'them')} for XMP metadata; ${plural(w.unreadable, 'it stays', 'they stay')} in the new copy as ${plural(w.unreadable, 'it is', 'they are')}.`);
+    out.push('Check the form in a PDF editor before you send the file.');
+    return out.join(' ');
+  },
   'image-xmp': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries its', 'carry their')} own XMP metadata, which can name a camera, an editing app or a person. metaset leaves this out of the new copy.`,
   'local-file-links': (w) => OFFICE_TEXT['local-file-links'](w),
   'drawing-xmp': (w) => {
@@ -553,6 +578,7 @@ const PDF_TEXT = {
     return `${what.replace(/^\w/, (c) => c.toUpperCase())} in this PDF ${one ? 'carries its' : 'carry their'} own XMP metadata${w.drawings || w.pages ? ', such as that of a file placed into the layout,' : ','} which can name a person, an editing app and dates. metaset leaves this out of the new copy.`;
   },
   'image-kept-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'keeps', 'keep')} camera or editing data, such as XML inside another box of a JPEG 2000 image, that metaset can't take out without rewriting the image, so it stays in the new copy. Check ${plural(w.count, 'it', 'them')} in an image editor before you send the file.`,
+  'inline-images-unchecked': (w) => `${plural(w.count, 'A page or drawing in this PDF draws', '# pages or drawings in this PDF draw')} an inline image that metaset can't read, so the inline images after it were not checked for camera data and stay in the new copy as they are. Check ${plural(w.count, 'it', 'them')} in a PDF editor before you send the file.`,
   'image-camera-data': (w) => `${plural(w.count, 'An image', '# images')} in this PDF ${plural(w.count, 'carries', 'carry')} camera data inside the picture file, such as EXIF or Photoshop data, which can name a camera and its serial number, a place, an editing app or a person. metaset leaves this out of the new copy.`,
   'thread-info': (w) => {
     const names = namesOf(w);
@@ -571,8 +597,10 @@ const PDF_TEXT = {
 const HIDDEN_LABEL = {
   'page-app-data': 'app private data on pages',
   'layer-creator-info': 'app named on layers',
+  'layer-users': 'people named on layers',
   'web-capture': 'Web Capture data',
   'image-xmp': 'XMP metadata on images',
+  'xfa-xmp': 'XMP metadata of the form',
   'drawing-xmp': 'XMP metadata on pages, drawings, fonts and annotations',
   'image-camera-data': 'camera data in images',
   'figure-info': 'details of included figures',
@@ -964,14 +992,14 @@ export function searchErrorText(err) {
 const KIND_EXT = {
   pdf: /^pdf$/i,
   docx: /^(docx|docm|dotx|dotm)$/i,
-  xlsx: /^(xlsx|xlsm|xltx|xltm)$/i,
-  pptx: /^(pptx|pptm|potx|potm|ppsx|ppsm)$/i,
+  xlsx: /^(xlsx|xlsm|xltx|xltm|xlam)$/i,
+  pptx: /^(pptx|pptm|potx|potm|ppsx|ppsm|ppam)$/i,
   odt: /^(odt|ott|odm|otm)$/i,
   ods: /^(ods|ots)$/i,
   odp: /^(odp|otp)$/i,
   odg: /^(odg|otg)$/i,
 };
-const DOC_EXT = /^(pdf|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm|doc|xls|ppt|odt|ods|odp|odg|ott|ots|otp|otg|odm|otm)$/i;
+const DOC_EXT = /^(pdf|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|xlam|pptx|pptm|potx|potm|ppsx|ppsm|ppam|doc|xls|ppt|odt|ods|odp|odg|ott|ots|otp|otg|odm|otm)$/i;
 
 export function saveName(name, kind) {
   // Trailing dots and spaces are dropped (Windows drops them anyway), and a
